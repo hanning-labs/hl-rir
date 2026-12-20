@@ -31,9 +31,6 @@ hl-rir html urban_street_canyon --robot --out canyon_3d.html
 # Run standalone verification suites (from repo checkout)
 .venv/bin/python tests/test_envs.py -v
 .venv/bin/python tests/test_viz.py
-
-# Explore the pre-rendered demo gallery (10/10 wavefront MP4s, sheets, orbits, offline 3D HTML)
-open docs/figures/rir_viz/index.html
 ```
 
 ---
@@ -170,17 +167,3 @@ hl-rir gen-robot --out_dir ../hl-sed/data/rir_robot_v2 --rooms 2000 --fs 32000 -
 .venv/bin/python scripts/render_rir_env_demos.py --out_dir docs/figures/rir_viz
 .venv/bin/python scripts/render_rir_env_demos.py --quick --out_dir /tmp/hlrir_demos
 ```
-
----
-
-## Demo Gallery & Documentation
-
-- **Interactive gallery:** [`docs/figures/rir_viz/index.html`](https://github.com/hanning-labs/hl-rir/blob/main/docs/figures/rir_viz/index.html)
-  — pre-rendered showcase containing **10/10** realistic-environment wavefront
-  propagation MP4s + keyframe previews (plus custom pentagon wavefront), **14**
-  diagnostic sheets, **3** 3D cutaway orbits, and **4** zero-CDN offline
-  interactive 3D HTML viewers.
-- **Historical sanity-check audit:**
-  [`docs/rir-env-sanity-check.md`](https://github.com/hanning-labs/hl-rir/blob/main/docs/rir-env-sanity-check.md) — full
-  quantitative audit of the legacy `v2` / `robot_v1` generators (5 Critical, 6
-  High, 5 Medium, 4 Low findings) that motivated `hlrir` and `robot_v2`.
