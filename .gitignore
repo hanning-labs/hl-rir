@@ -13,6 +13,7 @@ dist/
 
 # Generated data banks (large)
 data/
+docs/
 
 # OS
 .DS_Store
