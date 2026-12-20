@@ -2,8 +2,7 @@
 
 Standalone Hanning Labs Room Impulse Response (`hlrir`) library for generating
 physically coherent mono and spatially coherent N-channel robot microphone-array
-RIR banks and visualizing or animating acoustic wave
-propagation in arbitrary 2D/3D environments.
+RIR banks and visualizing or animating acoustic wave propagation in arbitrary 2D/3D environments.
 
 Built on `pyroomacoustics` (>=0.11.0), `numpy`, `scipy`, `matplotlib`, and
 `pillow` (`requires-python >= 3.12`).
@@ -26,11 +25,7 @@ open docs/figures/rir_viz/index.html
 
 ---
 
-## The 10 Realistic Architectural Environments (`hlrir.envs`)
-
-All 10 legacy ShoeBox presets were retired after the
-[2026-12-20 sanity-check audit](docs/rir-env-sanity-check.md) and replaced by 10
-realistic non-convex, cluttered, distinct-regime, and semi-outdoor scenes:
+## About Environments (`hlrir.envs`)
 
 | Environment | Category | Geometry & Acoustic Character |
 |---|---|---|
@@ -47,8 +42,7 @@ realistic non-convex, cluttered, distinct-regime, and semi-outdoor scenes:
 
 ### Key Physics & Robot-Array Guarantees (`robot_v2`)
 
-Every scene and robot-array overlay enforces the fixes established in
-[`docs/rir-env-sanity-check.md`](docs/rir-env-sanity-check.md):
+Every scene and robot-array overlay enforces:
 
 - **Oriented 3D obstacles with `libroom`-correct normals:** Robot chassis,
   turret, and all internal obstacles rotate cleanly by `yaw_rad` with closed
@@ -177,40 +171,3 @@ file existence, and emit WAV/NPZ/manifest schemas directly consumable by
   [`docs/rir-env-sanity-check.md`](docs/rir-env-sanity-check.md) — full
   quantitative audit of the legacy `v2` / `robot_v1` generators (5 Critical, 6
   High, 5 Medium, 4 Low findings) that motivated `hlrir` and `robot_v2`.
-
----
-
-## Repository Layout
-
-```text
-hl-rir/
-├── hlrir/
-│   ├── __init__.py               # Top-level re-exports (hlrir.envs + hlrir.viz)
-│   ├── envs/                     # 7 modules: architectural builders & robot array
-│   │   ├── __init__.py
-│   │   ├── builders.py           # 10 realistic architectural environment builders
-│   │   ├── geometry.py           # 2D polygons, OrientedBox, inward-normal walls, RT config
-│   │   ├── materials.py          # Presets + pra DB, flat 16 kHz clamp, alpha=1.0 sky
-│   │   ├── registry.py           # ALL_ENVS (10), list_envs, build_scene, build_robot_scene
-│   │   ├── robot.py              # Rotated chassis/turret, CavityFilterSpec, onset DSP
-│   │   └── schema.py             # SceneSpec, EnvironmentScene, RT60/DRR, diffraction floor
-│   └── viz/                      # 8 modules: universal 2D/3D viz & animation
-│       ├── __init__.py
-│       ├── acoustics.py          # Schroeder RT60/EDT, ITD/ILD, ray wavefront tracing
-│       ├── animate.py            # Wavefront & 3D orbit MP4/GIF (AVFoundation fallback)
-│       ├── geometry.py           # Ear-clipping triangulation, non-overlapping floor labels
-│       ├── interactive.py        # Self-contained zero-CDN offline 3D HTML viewer
-│       ├── palette.py            # Material/absorption color palette
-│       ├── scene.py              # Universal normalizer (pra.Room, SceneSpec, bank npz)
-│       └── static_sheet.py       # Publication-grade multi-panel diagnostic sheets
-├── scripts/
-│   ├── gen_synth_rir_bank.py     # Mono RIR bank CLI (DESIGN_VERSION=3)
-│   ├── gen_robot_rir_bank.py     # Robot N-mic RIR bank CLI (robot_v2, DESIGN_VERSION=2)
-│   └── render_rir_env_demos.py   # Gallery & wavefront demo renderer
-├── tests/
-│   ├── test_envs.py              # 15/15 standalone env, physics, robot & CLI tests
-│   └── test_viz.py               # 34/34 standalone viz, animation & HTML tests
-└── docs/
-    ├── rir-env-sanity-check.md   # 2026-12-20 RIR audit report
-    └── figures/rir_viz/          # Pre-rendered gallery (index.html, MP4s, PNGs, HTMLs)
-```
