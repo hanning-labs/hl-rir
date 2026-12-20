@@ -1,5 +1,7 @@
 # hl-rir — Realistic Architectural RIR Synthesis, Robot Mic Arrays & Acoustic Visualization
 
+<video src="https://github.com/hanning-labs/hl-rir/raw/main/assets/hl_rir_showcase.mp4" controls autoplay loop muted playsinline width="100%"></video>
+
 Standalone Hanning Labs Room Impulse Response (`hlrir`) library for generating
 physically coherent mono and spatially coherent N-channel robot microphone-array
 RIR banks and visualizing or animating acoustic wave propagation in arbitrary 2D/3D environments.
@@ -38,30 +40,14 @@ uv sync
 | `stairwell_atrium` | `acoustic_regime` | Tall multi-story concrete/masonry shaft with staggered horizontal landing slabs (vertical acoustic chimney). |
 | `urban_street_canyon` | `semi_outdoor` | Ray-traced street canyon with reflective facades, true anechoic sky (`α=1.0`), loading canopy, and delivery truck (robot-compatible). |
 
-### Key Physics & Robot-Array Guarantees (`robot_v2`)
+### Key Physics & Robot-Array Guarantees
 
 Every scene and robot-array overlay enforces:
 
-- **Oriented 3D obstacles with `libroom`-correct normals:** Robot chassis,
-  turret, and all internal obstacles rotate cleanly by `yaw_rad` with closed
-  6-face **inward-into-solid** (= air-outward) normals so diffuse Lambertian
-  scattering stays in room air and polygonal ISM computes obstacle occlusion &
-  reflections accurately.
-- **Open-air underbody ego-noise path:** The robot chassis sits on realistic
-  wheel clearance (`z0 ~ U(0.06, 0.10) m`, closed bottom face) with `ego_src` in
-  the open underbody air gap so `ego_rir` couples naturally to room acoustics.
-- **Physically coherent per-robot cavity/mesh DSP:** `sample_cavity_filter`
-  draws one per-channel capsule filter bank (`CavityFilterSpec`) per robot and
-  applies it identically across `event_rir`, `noise_rir`, and `ego_rir`.
-- **Geometric onset & diffraction floor:** Deterministic `t_min` onset alignment
-  preserves full `fdl2` fractional-delay pre-ringing with a `9 ms` direct window
-  and a causal low-pass diffraction bypass floor so optically shadowed outdoor
-  channels never degenerate to all-zero waveforms.
-- **Calibrated materials & ray tracing:** Flat 16 kHz high-frequency extension
-  with post-resample `[0.01, 0.98]` clamping (zero `α=0.000` mirror bands),
-  true `α=1.0` anechoic sky/portals, robot `receiver_radius <= 0.20 m`,
-  volume-scaled `n_rays`, dynamic `time_thres`, and strict yaw/OBB/polygon
-  clearance guards.
+- Oriented 3D obstacles with `libroom`-correct normals
+- The robot chassis sits on realistic wheel clearance (`z0 ~ U(0.06, 0.10) m`, closed bottom face) with `ego_src` in air gap so `ego_rir` couples naturally to room acoustics.
+- Physically coherent per-robot cavity/mesh DSP
+- Calibrated materials & ray tracing
 
 ---
 
