@@ -5,32 +5,20 @@ physically coherent mono and spatially coherent N-channel robot microphone-array
 RIR banks and visualizing or animating acoustic wave propagation in arbitrary 2D/3D environments.
 
 Built on `pyroomacoustics` (>=0.11.0), `numpy`, `scipy`, `matplotlib`, and
-`pillow` (`requires-python >= 3.11`).
+`pillow` (`requires-python >= 3.12`).
 
 ---
 
 ## Quickstart
 
 ```bash
-# Install from PyPI
-pip install hl-rir
+# You can pip install: 
+uv pip install hl-rir
 
-# Or install directly from GitHub
-pip install git+https://github.com/hanning-labs/hl-rir.git
-
-# Local development install (uv or editable pip)
+# Or git clone and sync from source:
+gh repo clone hanning-labs/hl-rir (or however else you clone)
+cd hl-rir
 uv sync
-# or: pip install -e ".[dev]"
-
-# Quick CLI checks
-hl-rir list
-hl-rir viz l_shaped_apartment --robot --out apartment_sheet.png
-hl-rir animate warehouse_aisles --mode wavefront --robot --out warehouse_wf.gif
-hl-rir html urban_street_canyon --robot --out canyon_3d.html
-
-# Run standalone verification suites (from repo checkout)
-.venv/bin/python tests/test_envs.py -v
-.venv/bin/python tests/test_viz.py
 ```
 
 ---
@@ -137,33 +125,3 @@ hlrir.export_interactive_html(scene, out="apartment_viewer.html")
 ```
 
 ---
-
-## CLI Bank Generation (`hl-sed`-Compatible)
-
-Both bank generators are available via the installed `hl-rir` CLI (`hl-rir gen-mono`,
-`hl-rir gen-robot`) as well as the repo wrapper scripts (`scripts/gen_synth_rir_bank.py`,
-`scripts/gen_robot_rir_bank.py`). They are deterministic per `(seed, idx)`,
-resumable by output file existence, and emit WAV/NPZ/manifest schemas directly
-consumable by `../hl-sed/hlsed/spatial.py` (`load_n_ch_rirs`, `load_ego_rir`,
-`augment_mono_with_n_ch_rir`) and `hlsed.onthe_fly.OpenEndedSEDataset`:
-
-```bash
-# Mono multi-environment RIR bank (DESIGN_VERSION=3, default out: data/rir_synth_v3)
-hl-rir gen-mono --out_dir data/rir_synth_v3 --fs 32000 --workers 8 --seed 2026
-# (or: .venv/bin/python scripts/gen_synth_rir_bank.py --out_dir data/rir_synth_v3 --fs 32000 --workers 8 --seed 2026)
-
-# Generate a single category or subset
-hl-rir gen-mono --out_dir data/rir_synth_v3 --only_envs cluttered --workers 8
-
-# Robot N-mic array RIR bank (robot_v2, DESIGN_VERSION=2, default out: data/rir_robot_v2)
-# Emits npz/robot_<idx:05d>.npz with event_rir, noise_rir, ego_rir (N, L) + geometry
-hl-rir gen-robot --out_dir data/rir_robot_v2 --rooms 2000 --fs 32000 --workers 8 --seed 2027
-# (or: .venv/bin/python scripts/gen_robot_rir_bank.py --out_dir data/rir_robot_v2 --rooms 2000 --fs 32000 --workers 8 --seed 2027)
-
-# Point directly into sibling hl-sed when regenerating robot_v2 training/holdout banks:
-hl-rir gen-robot --out_dir ../hl-sed/data/rir_robot_v2 --rooms 2000 --fs 32000 --workers 8 --seed 2027
-
-# Render full visualization & animation gallery (or --quick for a fast 4-env smoke render)
-.venv/bin/python scripts/render_rir_env_demos.py --out_dir docs/figures/rir_viz
-.venv/bin/python scripts/render_rir_env_demos.py --quick --out_dir /tmp/hlrir_demos
-```
