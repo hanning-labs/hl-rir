@@ -1,19 +1,61 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
-name = "hlrir"
+name = "hl-rir"
 version = "0.1.0"
 description = "Realistic architectural RIR environments, robot mic-array synthesis, and acoustic visualization/animation"
-requires-python = ">=3.12"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Hanning Labs" }]
+requires-python = ">=3.11"
+keywords = [
+    "acoustics",
+    "rir",
+    "room-impulse-response",
+    "pyroomacoustics",
+    "spatial-audio",
+    "microphone-array",
+    "robotics",
+    "audio-simulation",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Sound/Audio",
+    "Topic :: Multimedia :: Sound/Audio :: Analysis",
+    "Topic :: Scientific/Engineering",
+]
 dependencies = [
-    "numpy",
-    "scipy",
+    "numpy>=1.24",
+    "scipy>=1.11",
     "pyroomacoustics>=0.11.0",
-    "matplotlib",
-    "pillow",
+    "matplotlib>=3.8",
+    "pillow>=10.0",
 ]
 
-[build-system]
-requires = ["setuptools>=68.0", "wheel"]
-build-backend = "setuptools.build_meta"
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "build>=1.2",
+    "twine>=6.1",
+]
+
+[project.scripts]
+hl-rir = "hlrir.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/hanning-labs/hl-rir"
+Repository = "https://github.com/hanning-labs/hl-rir"
+Issues = "https://github.com/hanning-labs/hl-rir/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]

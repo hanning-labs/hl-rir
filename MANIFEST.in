@@ -1,0 +1,12 @@
+include README.md
+include LICENSE
+include pyproject.toml
+recursive-include hlrir *.py
+recursive-include tests *.py
+recursive-include scripts *.py
+prune docs
+prune data
+prune dist
+prune build
+prune .venv
+global-exclude __pycache__ *.py[cod] .DS_Store

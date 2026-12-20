@@ -1,0 +1,259 @@
+"""Command-line interface for `hl-rir` (`hlrir`).
+
+Subcommands:
+    hl-rir list       [--category ...] [--json]
+    hl-rir gen-mono   [bank generation flags]
+    hl-rir gen-robot  [robot bank generation flags]
+    hl-rir viz        <env> --out <png> [--seed ...] [--robot] [--n-mics ...] [--layout ...]
+    hl-rir animate    <env> --out <mp4|gif> [--mode wavefront|orbit] [--seed ...] [--robot] ...
+    hl-rir html       <env> --out <html> [--seed ...] [--robot] [--n-mics ...] [--layout ...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from typing import Sequence
+
+from hlrir import __version__
+from hlrir.banks import add_robot_args, add_synth_args, run_robot, run_synth
+from hlrir.envs import (
+    ALL_ENVS,
+    ENV_CATEGORIES,
+    ROBOT_LAYOUTS,
+    build_scene,
+    get_env_info,
+    list_envs,
+)
+from hlrir.viz import (
+    animate_orbit,
+    animate_wavefront,
+    export_interactive_html,
+    visualize_env,
+)
+
+
+def _add_scene_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "env",
+        choices=list(ALL_ENVS),
+        help="Registered realistic architectural environment name",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default 42)")
+    parser.add_argument("--fs", type=int, default=32000, help="Sample rate in Hz (default 32000)")
+    parser.add_argument(
+        "--robot",
+        action="store_true",
+        help="Attach rotated robot chassis + N-mic array + ego-noise source",
+    )
+    parser.add_argument(
+        "--n-mics",
+        "--n_mics",
+        dest="n_mics",
+        type=int,
+        default=None,
+        help="Number of robot mics when --robot is set (default Uniform{2..8})",
+    )
+    parser.add_argument(
+        "--layout",
+        choices=list(ROBOT_LAYOUTS),
+        default=None,
+        help="Robot mic array layout when --robot is set",
+    )
+    parser.add_argument(
+        "--no-rir",
+        action="store_true",
+        help="Skip RIR computation (geometry-only render)",
+    )
+
+
+def _cmd_list(args: argparse.Namespace) -> None:
+    envs = list_envs(args.category)
+    if args.json:
+        payload = [
+            {
+                "name": name,
+                "title": get_env_info(name).title,
+                "category": get_env_info(name).category,
+                "is_semi_outdoor": get_env_info(name).is_semi_outdoor,
+                "description": get_env_info(name).description,
+            }
+            for name in envs
+        ]
+        print(json.dumps(payload, indent=2))
+        return
+    for name in envs:
+        info = get_env_info(name)
+        print(f"{info.name:22s}  [{info.category:15s}]  {info.title}")
+
+
+def _cmd_viz(args: argparse.Namespace) -> None:
+    scene = build_scene(
+        args.env,
+        seed=args.seed,
+        fs=args.fs,
+        robot=args.robot,
+        n_mics=args.n_mics,
+        layout=args.layout,
+        compute_rir=not args.no_rir,
+    )
+    visualize_env(scene, out=args.out, dpi=args.dpi)
+    print(f"[viz] wrote {args.out}")
+
+
+def _cmd_animate(args: argparse.Namespace) -> None:
+    scene = build_scene(
+        args.env,
+        seed=args.seed,
+        fs=args.fs,
+        robot=args.robot,
+        n_mics=args.n_mics,
+        layout=args.layout,
+        compute_rir=not args.no_rir,
+    )
+    if args.mode == "wavefront":
+        duration_s = (args.t_max_ms / 1000.0) if args.t_max_ms is not None else None
+        out = animate_wavefront(
+            scene,
+            out=args.out,
+            fps=args.fps,
+            n_frames=args.n_frames,
+            duration_s=duration_s,
+            view=args.view,
+            preview_out=args.preview_out,
+        )
+    else:
+        out = animate_orbit(
+            scene,
+            out=args.out,
+            fps=args.fps,
+            n_frames=args.n_frames,
+            preview_out=args.preview_out,
+        )
+    print(f"[animate:{args.mode}] wrote {out}")
+
+
+def _cmd_html(args: argparse.Namespace) -> None:
+    scene = build_scene(
+        args.env,
+        seed=args.seed,
+        fs=args.fs,
+        robot=args.robot,
+        n_mics=args.n_mics,
+        layout=args.layout,
+        compute_rir=not args.no_rir,
+    )
+    out = export_interactive_html(scene, out=args.out)
+    print(f"[html] wrote {out}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="hl-rir",
+        description=(
+            "Hanning Labs Room Impulse Response (hl-rir) CLI: realistic "
+            "architectural RIR synthesis, robot mic-array banks, and acoustic "
+            "visualization/animation."
+        ),
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"hl-rir {__version__}",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # list
+    p_list = sub.add_parser("list", help="List available realistic architectural environments")
+    p_list.add_argument(
+        "--category",
+        choices=list(ENV_CATEGORIES),
+        default=None,
+        help="Optional environment category filter",
+    )
+    p_list.add_argument("--json", action="store_true", help="Output JSON array")
+    p_list.set_defaults(func=_cmd_list)
+
+    # gen-mono
+    p_mono = sub.add_parser(
+        "gen-mono",
+        help="Generate multi-environment mono RIR bank (WAV + NPZ + manifest)",
+    )
+    add_synth_args(p_mono)
+    p_mono.set_defaults(func=lambda a: run_synth(a, parser=p_mono))
+
+    # gen-robot
+    p_robot = sub.add_parser(
+        "gen-robot",
+        help="Generate spatially coherent N-channel robot mic-array RIR bank (robot_v2)",
+    )
+    add_robot_args(p_robot)
+    p_robot.set_defaults(func=lambda a: run_robot(a, parser=p_robot))
+
+    # viz
+    p_viz = sub.add_parser(
+        "viz",
+        help="Render a multi-panel architectural & acoustic diagnostic sheet (PNG)",
+    )
+    _add_scene_args(p_viz)
+    p_viz.add_argument("--out", "-o", required=True, help="Output image path (e.g. sheet.png)")
+    p_viz.add_argument("--dpi", type=int, default=150, help="Output DPI (default 150)")
+    p_viz.set_defaults(func=_cmd_viz)
+
+    # animate
+    p_anim = sub.add_parser(
+        "animate",
+        help="Render a synchronized wavefront propagation or 3D cutaway orbit animation (MP4/GIF)",
+    )
+    _add_scene_args(p_anim)
+    p_anim.add_argument("--out", "-o", required=True, help="Output animation path (.mp4 or .gif)")
+    p_anim.add_argument(
+        "--mode",
+        choices=["wavefront", "orbit"],
+        default="wavefront",
+        help="Animation type (default wavefront)",
+    )
+    p_anim.add_argument("--fps", type=int, default=24, help="Frames per second (default 24)")
+    p_anim.add_argument("--n-frames", dest="n_frames", type=int, default=64, help="Frame count (default 64)")
+    p_anim.add_argument(
+        "--t-max-ms",
+        dest="t_max_ms",
+        type=float,
+        default=None,
+        help="Wavefront propagation window in ms (wavefront mode only)",
+    )
+    p_anim.add_argument(
+        "--view",
+        choices=["auto", "xy", "xz", "yz"],
+        default="auto",
+        help="Wavefront projection plane (default auto)",
+    )
+    p_anim.add_argument(
+        "--preview-out",
+        dest="preview_out",
+        default=None,
+        help="Optional PNG path to save a representative keyframe preview",
+    )
+    p_anim.set_defaults(func=_cmd_animate)
+
+    # html
+    p_html = sub.add_parser(
+        "html",
+        help="Export a self-contained zero-CDN interactive 3D HTML viewer",
+    )
+    _add_scene_args(p_html)
+    p_html.add_argument("--out", "-o", required=True, help="Output HTML path (e.g. viewer.html)")
+    p_html.set_defaults(func=_cmd_html)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

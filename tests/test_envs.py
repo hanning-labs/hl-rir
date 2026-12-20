@@ -737,6 +737,204 @@ class TestRirEnvs(unittest.TestCase):
             ray_warns = [w for w in ws if "100000" in str(w.message)]
             self.assertEqual(ray_warns, [], f"Unexpected >100k ray warnings: {ray_warns}")
 
+    def test_package_version_and_hl_rir_cli_subcommands(self):
+        """Verify `hlrir.__version__`, top-level exports, and all `hl-rir` CLI subcommands."""
+        self.assertIsInstance(hlrir.__version__, str)
+        self.assertTrue(len(hlrir.__version__) > 0)
+        for sym in (
+            "build_scene",
+            "list_envs",
+            "visualize_env",
+            "animate_wavefront",
+            "animate_orbit",
+            "export_interactive_html",
+        ):
+            self.assertTrue(hasattr(hlrir, sym), f"hlrir missing top-level export {sym}")
+
+        # Prefer installed console script in the active venv, falling back to `python -m hlrir.cli`
+        cli_bin = Path(sys.executable).parent / "hl-rir"
+        cli_cmd = [str(cli_bin)] if cli_bin.exists() else [sys.executable, "-m", "hlrir.cli"]
+
+        r_ver = subprocess.run(cli_cmd + ["--version"], capture_output=True, text=True, check=False)
+        self.assertEqual(r_ver.returncode, 0, r_ver.stderr + r_ver.stdout)
+        self.assertIn(hlrir.__version__, r_ver.stdout)
+
+        r_list = subprocess.run(cli_cmd + ["list"], capture_output=True, text=True, check=False)
+        self.assertEqual(r_list.returncode, 0, r_list.stderr + r_list.stdout)
+        for env_name in EXPECTED_ACTIVE_ENVS:
+            self.assertIn(env_name, r_list.stdout)
+
+        r_json = subprocess.run(
+            cli_cmd + ["list", "--category", "cluttered", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_json.returncode, 0, r_json.stderr + r_json.stdout)
+        rows = json.loads(r_json.stdout)
+        self.assertEqual(len(rows), len(list_envs("cluttered")))
+        self.assertTrue(all(r["category"] == "cluttered" for r in rows))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            # gen-mono
+            mono_dir = td_path / "mono"
+            r_mono = subprocess.run(
+                cli_cmd
+                + [
+                    "gen-mono",
+                    "--out_dir",
+                    str(mono_dir),
+                    "--fs",
+                    "16000",
+                    "--only_envs",
+                    "domestic_kitchen",
+                    "--domestic_kitchen",
+                    "1",
+                    "--workers",
+                    "1",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_mono.returncode, 0, r_mono.stderr + r_mono.stdout)
+            self.assertTrue((mono_dir / "wav" / "domestic_kitchen" / "domestic_kitchen_00000.wav").exists())
+
+            # gen-robot
+            robot_dir = td_path / "robot"
+            r_robot = subprocess.run(
+                cli_cmd
+                + [
+                    "gen-robot",
+                    "--out_dir",
+                    str(robot_dir),
+                    "--fs",
+                    "16000",
+                    "--rooms",
+                    "1",
+                    "--envs",
+                    "l_shaped_apartment",
+                    "--workers",
+                    "1",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_robot.returncode, 0, r_robot.stderr + r_robot.stdout)
+            self.assertTrue((robot_dir / "manifest.jsonl").exists())
+
+            # viz
+            sheet_png = td_path / "sheet.png"
+            r_viz = subprocess.run(
+                cli_cmd
+                + [
+                    "viz",
+                    "domestic_kitchen",
+                    "--seed",
+                    "42",
+                    "--fs",
+                    "16000",
+                    "--robot",
+                    "--n-mics",
+                    "4",
+                    "--dpi",
+                    "90",
+                    "--out",
+                    str(sheet_png),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_viz.returncode, 0, r_viz.stderr + r_viz.stdout)
+            self.assertTrue(sheet_png.exists() and sheet_png.stat().st_size > 10_000)
+            self.assertIn(str(sheet_png), r_viz.stdout)
+
+            # animate (wavefront GIF)
+            wf_gif = td_path / "wf.gif"
+            r_anim = subprocess.run(
+                cli_cmd
+                + [
+                    "animate",
+                    "domestic_kitchen",
+                    "--mode",
+                    "wavefront",
+                    "--seed",
+                    "42",
+                    "--fs",
+                    "16000",
+                    "--n-frames",
+                    "6",
+                    "--fps",
+                    "10",
+                    "--t-max-ms",
+                    "30",
+                    "--out",
+                    str(wf_gif),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_anim.returncode, 0, r_anim.stderr + r_anim.stdout)
+            self.assertTrue(wf_gif.exists() and wf_gif.stat().st_size > 5_000)
+
+            # animate (orbit GIF)
+            orb_gif = td_path / "orbit.gif"
+            r_orb = subprocess.run(
+                cli_cmd
+                + [
+                    "animate",
+                    "domestic_kitchen",
+                    "--mode",
+                    "orbit",
+                    "--seed",
+                    "42",
+                    "--fs",
+                    "16000",
+                    "--n-frames",
+                    "6",
+                    "--fps",
+                    "10",
+                    "--no-rir",
+                    "--out",
+                    str(orb_gif),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_orb.returncode, 0, r_orb.stderr + r_orb.stdout)
+            self.assertTrue(orb_gif.exists() and orb_gif.stat().st_size > 5_000)
+
+            # html (zero-CDN interactive 3D viewer)
+            viewer_html = td_path / "viewer.html"
+            r_html = subprocess.run(
+                cli_cmd
+                + [
+                    "html",
+                    "l_shaped_apartment",
+                    "--seed",
+                    "42",
+                    "--fs",
+                    "16000",
+                    "--robot",
+                    "--out",
+                    str(viewer_html),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_html.returncode, 0, r_html.stderr + r_html.stdout)
+            html_txt = viewer_html.read_text()
+            self.assertGreater(len(html_txt), 20_000)
+            self.assertNotIn("https://cdn", html_txt)
+            self.assertNotIn("unpkg.com", html_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

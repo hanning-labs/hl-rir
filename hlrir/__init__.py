@@ -9,6 +9,13 @@ Top-level re-exports for:
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("hl-rir")
+except PackageNotFoundError:
+    __version__ = "0.1.0"
+
 from hlrir.envs import (
     ALL_ENVS,
     ENV_CATEGORIES,
@@ -28,8 +35,18 @@ from hlrir.envs import (
     process_n_ch_rir,
     sample_cavity_filter,
 )
+from hlrir.viz import (
+    animate_orbit,
+    animate_wavefront,
+    compute_acoustic_metrics,
+    export_interactive_html,
+    load_manifest_scene,
+    normalize_scene,
+    visualize_env,
+)
 
 __all__ = [
+    "__version__",
     # Environments & robot array
     "ALL_ENVS",
     "ENV_CATEGORIES",
@@ -48,27 +65,12 @@ __all__ = [
     "process_mono_rir",
     "process_n_ch_rir",
     "sample_cavity_filter",
+    # Visualization, animation & interactive HTML
+    "animate_orbit",
+    "animate_wavefront",
+    "compute_acoustic_metrics",
+    "export_interactive_html",
+    "load_manifest_scene",
+    "normalize_scene",
+    "visualize_env",
 ]
-
-try:
-    from hlrir.viz import (
-        animate_orbit,
-        animate_wavefront,
-        compute_acoustic_metrics,
-        export_interactive_html,
-        load_manifest_scene,
-        normalize_scene,
-        visualize_env,
-    )
-
-    __all__ += [
-        "animate_orbit",
-        "animate_wavefront",
-        "compute_acoustic_metrics",
-        "export_interactive_html",
-        "load_manifest_scene",
-        "normalize_scene",
-        "visualize_env",
-    ]
-except ImportError:
-    pass
