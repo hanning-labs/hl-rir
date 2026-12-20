@@ -1,0 +1,833 @@
+"""High-quality acoustic animations (`animate_wavefront` and `animate_orbit`).
+
+Outputs universal H.264 `.mp4` (via ffmpeg) or crisp `.gif` (via Pillow)
+directly from Matplotlib frames with zero external Python video dependencies.
+"""
+
+from __future__ import annotations
+
+import math
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Sequence
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.collections import LineCollection
+from matplotlib.gridspec import GridSpec
+from matplotlib.lines import Line2D
+from matplotlib.patches import Circle, Polygon
+import numpy as np
+from PIL import Image
+
+from .acoustics import (
+    compute_acoustic_metrics,
+    evaluate_polyline_at_dist,
+    sabine_rt60_estimate,
+    synthetic_echogram_rir,
+    trace_specular_paths,
+    trace_wavefront_rays,
+)
+from .geometry import format_distance
+from .palette import (
+    ABSORPTION_CMAP,
+    ORDER_COLORS,
+    ROLE_COLORS,
+    THEME,
+    source_marker,
+)
+from .scene import VizScene, normalize_scene
+from .static_sheet import draw_3d_room, draw_elevation, draw_floor_plan
+
+
+# ---------------------------------------------------------------------------
+# Fast canvas -> RGB -> MP4 / GIF encoder
+# ---------------------------------------------------------------------------
+
+def _fig_to_rgb(fig: plt.Figure) -> np.ndarray:
+    """Grab an even-dimension (H, W, 3) uint8 RGB frame from a Matplotlib figure."""
+    fig.canvas.draw()
+    buf = np.asarray(fig.canvas.buffer_rgba())
+    rgb = buf[:, :, :3].copy()
+    h, w, _ = rgb.shape
+    # libx264 yuv420p requires even width and height
+    if h % 2 == 1:
+        rgb = rgb[:-1, :, :]
+    if w % 2 == 1:
+        rgb = rgb[:, :-1, :]
+    return rgb
+
+
+_FFMPEG_OK: bool | None = None
+_AVF_HELPER_CACHE = Path(tempfile.gettempdir()) / "hlrir_avf_mp4_enc_v1"
+
+_OBJC_AVF_ENCODER = r"""
+#import <Foundation/Foundation.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreVideo/CoreVideo.h>
+#import <CoreMedia/CoreMedia.h>
+
+int main(int argc, const char * argv[]) {
+    @autoreleasepool {
+        if (argc != 6) { fprintf(stderr, "usage: raw_bgra mp4_out width height fps\n"); return 2; }
+        NSString *rawPath = [NSString stringWithUTF8String:argv[1]];
+        NSString *outPath = [NSString stringWithUTF8String:argv[2]];
+        int width = atoi(argv[3]), height = atoi(argv[4]), fps = atoi(argv[5]);
+        NSURL *outURL = [NSURL fileURLWithPath:outPath];
+        [[NSFileManager defaultManager] removeItemAtURL:outURL error:nil];
+
+        NSError *err = nil;
+        AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:outURL fileType:AVFileTypeMPEG4 error:&err];
+        if (!writer || err) { fprintf(stderr, "writer init err: %s\n", err.localizedDescription.UTF8String); return 1; }
+        NSInteger bitrate = (NSInteger)width * (NSInteger)height * 6;
+        if (bitrate < 1500000) bitrate = 1500000;
+        NSDictionary *settings = @{
+            AVVideoCodecKey: AVVideoCodecTypeH264,
+            AVVideoWidthKey: @(width),
+            AVVideoHeightKey: @(height),
+            AVVideoCompressionPropertiesKey: @{
+                AVVideoAverageBitRateKey: @(bitrate),
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+            }
+        };
+        AVAssetWriterInput *input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:settings];
+        input.expectsMediaDataInRealTime = NO;
+        NSDictionary *attrs = @{
+            (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+            (NSString *)kCVPixelBufferWidthKey: @(width),
+            (NSString *)kCVPixelBufferHeightKey: @(height),
+        };
+        AVAssetWriterInputPixelBufferAdaptor *adaptor =
+            [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:input sourcePixelBufferAttributes:attrs];
+        [writer addInput:input];
+        if (![writer startWriting]) { fprintf(stderr, "startWriting failed\n"); return 1; }
+        [writer startSessionAtSourceTime:kCMTimeZero];
+
+        FILE *fp = fopen(rawPath.UTF8String, "rb");
+        if (!fp) { fprintf(stderr, "fopen failed\n"); return 1; }
+        size_t frameBytes = (size_t)width * (size_t)height * 4;
+        uint8_t *buf = (uint8_t *)malloc(frameBytes);
+        int64_t idx = 0;
+        while (fread(buf, 1, frameBytes, fp) == frameBytes) {
+            while (!input.isReadyForMoreMediaData) { [NSThread sleepForTimeInterval:0.002]; }
+            CVPixelBufferRef pb = NULL;
+            CVPixelBufferPoolCreatePixelBuffer(NULL, adaptor.pixelBufferPool, &pb);
+            if (!pb) { free(buf); fclose(fp); return 1; }
+            CVPixelBufferLockBaseAddress(pb, 0);
+            uint8_t *dst = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
+            size_t dstStride = CVPixelBufferGetBytesPerRow(pb);
+            size_t srcStride = (size_t)width * 4;
+            if (dstStride == srcStride) {
+                memcpy(dst, buf, frameBytes);
+            } else {
+                for (int r = 0; r < height; r++) {
+                    memcpy(dst + r * dstStride, buf + r * srcStride, srcStride);
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pb, 0);
+            [adaptor appendPixelBuffer:pb withPresentationTime:CMTimeMake(idx, fps)];
+            CVPixelBufferRelease(pb);
+            idx++;
+        }
+        free(buf); fclose(fp);
+        [input markAsFinished];
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(sem); }];
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        return (writer.status == AVAssetWriterStatusCompleted) ? 0 : 1;
+    }
+}
+"""
+
+
+def _ffmpeg_working() -> str | None:
+    global _FFMPEG_OK
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        _FFMPEG_OK = False
+        return None
+    if _FFMPEG_OK is None:
+        try:
+            r = subprocess.run([ff, "-version"], capture_output=True, timeout=5)
+            _FFMPEG_OK = (r.returncode == 0)
+        except Exception:
+            _FFMPEG_OK = False
+    return ff if _FFMPEG_OK else None
+
+
+def _encode_mp4_macos_avfoundation(frames: Sequence[np.ndarray], out_path: Path, fps: int) -> Path:
+    """Encode H.264 MP4 via Apple's first-party AVFoundation framework."""
+    clang = shutil.which("clang")
+    if sys.platform != "darwin" or not clang:
+        raise RuntimeError("No working ffmpeg found and macOS AVFoundation fallback unavailable.")
+    if not _AVF_HELPER_CACHE.exists():
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "enc.m"
+            tmp_exe = Path(td) / "enc"
+            src.write_text(_OBJC_AVF_ENCODER, encoding="utf-8")
+            comp = subprocess.run(
+                [
+                    clang, "-O2", "-fobjc-arc", str(src),
+                    "-framework", "Foundation",
+                    "-framework", "AVFoundation",
+                    "-framework", "CoreMedia",
+                    "-framework", "CoreVideo",
+                    "-o", str(tmp_exe),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if comp.returncode != 0:
+                raise RuntimeError(f"AVFoundation helper build failed: {comp.stderr}")
+            shutil.copy2(tmp_exe, _AVF_HELPER_CACHE)
+
+    h, w, _ = frames[0].shape
+    with tempfile.NamedTemporaryFile(suffix=".bgra", delete=False) as tf:
+        raw_path = Path(tf.name)
+        alpha = np.full((h, w, 1), 255, dtype=np.uint8)
+        for rgb in frames:
+            bgra = np.concatenate([rgb[:, :, ::-1], alpha], axis=2)
+            tf.write(np.ascontiguousarray(bgra).tobytes())
+    try:
+        res = subprocess.run(
+            [str(_AVF_HELPER_CACHE), str(raw_path), str(out_path), str(w), str(h), str(fps)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"AVFoundation MP4 encoding failed: {res.stderr}")
+    finally:
+        raw_path.unlink(missing_ok=True)
+    return out_path
+
+
+def _save_video_or_gif(
+    frames: Sequence[np.ndarray],
+    out_path: Path,
+    fps: int = 24,
+) -> Path:
+    if not frames:
+        raise ValueError("Cannot save animation with zero frames.")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ext = out_path.suffix.lower()
+
+    if ext == ".gif":
+        pil_frames = [
+            Image.fromarray(f).quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+            for f in frames
+        ]
+        duration_ms = max(int(round(1000.0 / max(fps, 1))), 20)
+        pil_frames[0].save(
+            out_path,
+            save_all=True,
+            append_images=pil_frames[1:],
+            duration=duration_ms,
+            loop=0,
+            optimize=True,
+        )
+        return out_path
+
+    if ext in (".webp", ".apng"):
+        pil_frames = [Image.fromarray(f) for f in frames]
+        duration_ms = max(int(round(1000.0 / max(fps, 1))), 20)
+        save_kw: dict[str, Any] = dict(save_all=True, append_images=pil_frames[1:], duration=duration_ms, loop=0)
+        if ext == ".webp":
+            save_kw["quality"] = 86
+        pil_frames[0].save(out_path, **save_kw)
+        return out_path
+
+    if ext in (".mp4", ".mov", ".webm", ".mkv"):
+        ffmpeg = _ffmpeg_working()
+        if ffmpeg:
+            h, w, _ = frames[0].shape
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-loglevel", "error",
+                "-f", "rawvideo",
+                "-vcodec", "rawvideo",
+                "-pix_fmt", "rgb24",
+                "-s", f"{w}x{h}",
+                "-r", str(fps),
+                "-i", "-",
+            ]
+            if ext == ".webm":
+                cmd += ["-c:v", "libvpx-vp9", "-crf", "28", "-b:v", "0", str(out_path)]
+            else:
+                cmd += [
+                    "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p",
+                    "-crf", "18",
+                    "-preset", "fast",
+                    "-movflags", "+faststart",
+                    str(out_path),
+                ]
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+            assert proc.stdin is not None
+            for f in frames:
+                proc.stdin.write(np.ascontiguousarray(f).tobytes())
+            proc.stdin.close()
+            stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            rc = proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"ffmpeg encoding failed (rc={rc}): {stderr}")
+            return out_path
+        if ext in (".mp4", ".mov") and sys.platform == "darwin":
+            return _encode_mp4_macos_avfoundation(frames, out_path, fps=fps)
+        raise RuntimeError(
+            f"A working ffmpeg binary is required to encode {ext} animations (or pass a .gif/.webp output path)."
+        )
+
+    raise ValueError(f"Unsupported animation format {ext!r}. Use .mp4, .gif, or .webp.")
+
+
+# ---------------------------------------------------------------------------
+# Public API: animate_wavefront
+# ---------------------------------------------------------------------------
+
+def animate_wavefront(
+    env: Any,
+    out: str | Path,
+    *,
+    source_idx: int = 0,
+    duration_s: float | None = None,
+    n_frames: int = 96,
+    fps: int = 24,
+    n_rays: int = 96,
+    max_bounces: int = 3,
+    view: str = "auto",
+    dpi: int = 100,
+    figsize: tuple[float, float] = (12.8, 7.2),
+    title: str | None = None,
+    npz_path: str | Path | None = None,
+    preview_out: str | Path | None = None,
+    preview_fraction: float = 0.42,
+) -> Path:
+    """Render an acoustic wavefront propagation animation synced with RIR & EDC.
+
+    Shows:
+      - Left: Architectural floor plan (XY) — or automatically Side Elevation
+        (XZ/YZ) on tall vertical shafts such as stairwells/atriums when
+        `view="auto"` — with expanding direct wavefront arcs (blocking/deforming
+        cleanly around obstacles & walls), bouncing 1st/2nd/3rd-order reflected
+        wavefronts, wall-impact flashes, specular source->wall->mic paths
+        lighting up progressively, and mic arrival rings.
+      - Right: Synchronized RIR waveform (with live time-cursor), Schroeder
+        Energy Decay Curve (with moving energy marker), and per-mic live
+        impulse arrival / energy bars!
+
+    Automatically works even when `room.rir` has not been computed (uses a
+    geometric specular impulse echogram on the right panels).
+    """
+    scene = normalize_scene(env, npz_path=npz_path, title=title)
+    out_path = Path(out)
+    src = scene.primary_source(source_idx)
+    if src is None:
+        raise ValueError("animate_wavefront requires at least one sound source in the scene.")
+
+    c = scene.sound_speed
+    paths = trace_specular_paths(scene, source_idx=source_idx, max_order=2)
+    dims = scene.dims
+    diag = float(np.linalg.norm(dims))
+
+    # Choose optimal 2D projection plane ("xy" top-down, or "xz"/"yz" for tall vertical shafts)
+    view_l = (view or "auto").lower()
+    if view_l == "auto":
+        if dims[2] / max(dims[0], dims[1], 1e-6) > 1.25:
+            plane = "xz" if dims[0] >= dims[1] else "yz"
+        else:
+            plane = "xy"
+    elif view_l in ("xy", "xz", "yz"):
+        plane = view_l
+    else:
+        raise ValueError(f"Unsupported view={view!r}; expected 'auto', 'xy', 'xz', or 'yz'.")
+
+    if plane == "xy":
+        ax0, ax1 = 0, 1
+    elif plane == "xz":
+        ax0, ax1 = 0, 2
+    else:
+        ax0, ax1 = 1, 2
+
+    # Determine acoustic simulation time window to animate
+    if duration_s is None:
+        direct_arrs = [p.arrival_time_s for p in paths if p.order == 0]
+        refl_arrs = [p.arrival_time_s for p in paths if p.order > 0]
+        t_ref = max(refl_arrs) if refl_arrs else (max(direct_arrs) * 2.5 if direct_arrs else diag / c * 1.5)
+        t_max = max(t_ref * 1.25, (diag / c) * 1.55, 0.036)
+        t_max = min(t_max, 0.35)
+    else:
+        t_max = max(float(duration_s), 0.005)
+
+    max_dist = c * t_max * 1.05
+    rays = trace_wavefront_rays(
+        scene, source_idx=source_idx, n_rays=n_rays, max_bounces=max_bounces,
+        mode_3d=False, plane=plane, max_dist_m=max_dist,
+    )
+
+    # Prepare RIR signal (real or geometric echogram fallback)
+    rir = scene.rir_for_source(source_idx)
+    if rir is not None and rir.size > 0 and scene.rirs is not None:
+        fs = scene.rirs.fs
+        rir_data = np.asarray(rir, dtype=np.float64)
+        if rir_data.ndim == 1:
+            rir_data = rir_data[None, :]
+        is_real_rir = True
+    else:
+        fs = 16000
+        rir_data = synthetic_echogram_rir(paths, max(scene.mics.count, 1), fs=fs, duration_s=max(t_max * 1.25, 0.08)).astype(np.float64)
+        is_real_rir = False
+
+    metrics = compute_acoustic_metrics(
+        rir_data, fs,
+        mic_positions=scene.mics.positions if scene.mics.count == rir_data.shape[0] else None,
+        sound_speed=c,
+    )
+
+    n_mics_rir = rir_data.shape[0]
+    pk = float(np.max(np.abs(rir_data))) or 1.0
+    rir_norm = rir_data / pk
+    n_win = min(rir_norm.shape[1], max(int(round(t_max * fs)), 32))
+    step = max(1, n_win // 1200)
+    t_rir_ms = np.arange(0, n_win, step) / float(fs) * 1000.0
+    rir_ds = rir_norm[:, :n_win:step]
+
+    # Align geometric time t=0 to RIR time axis (handle post-processed onset-trimmed bank RIRs!)
+    direct_t0 = min((p.arrival_time_s for p in paths if p.order == 0), default=0.0)
+    rir_t0 = float(metrics.onset_times_s.min())
+    # If the RIR was onset-trimmed to ~0 ms (like robot_v1 bank npzs), align RIR cursor smoothly
+    rir_time_offset_s = 0.0
+    if is_real_rir and direct_t0 > 0.004 and rir_t0 < 0.35 * direct_t0:
+        rir_time_offset_s = rir_t0 - direct_t0
+
+    # Precompute cumulative RMS envelope per mic for live arrival meter
+    env_win = max(1, int(round(0.0025 * fs)))
+    kernel = np.ones(env_win) / env_win
+    mic_env = np.zeros((n_mics_rir, len(t_rir_ms)), dtype=np.float64)
+    for m in range(n_mics_rir):
+        sq = np.convolve(rir_norm[m, :n_win] ** 2, kernel, mode="same")
+        mic_env[m] = np.sqrt(np.maximum(sq[::step], 0.0))
+    env_max = float(np.max(mic_env)) or 1.0
+    mic_env /= env_max
+
+    # --- Build static figure skeleton ---
+    fig = plt.figure(figsize=figsize, dpi=dpi, facecolor=THEME["fig_bg"])
+
+    short_title = scene.title if len(scene.title) <= 52 else scene.title[:49] + "..."
+    sub_full = f"Acoustic Wavefront Propagation · {scene.subtitle}"
+    short_sub = sub_full if len(sub_full) <= 116 else sub_full[:113] + "..."
+    fig.text(
+        0.02, 0.974, short_title,
+        fontsize=13.0, fontweight="bold", color=THEME["ink"], va="top", ha="left",
+    )
+    fig.text(
+        0.02, 0.936, short_sub,
+        fontsize=8.3, color=THEME["ink_muted"], va="top", ha="left",
+    )
+    hud_text = fig.text(
+        0.98, 0.968, "",
+        fontsize=8.6, fontweight="bold", family="monospace", color=THEME["accent_dark"],
+        va="top", ha="right",
+        bbox=dict(boxstyle="round,pad=0.30", fc="white", ec=THEME["badge_border"], lw=0.8),
+    )
+
+    gs = GridSpec(
+        3, 12, figure=fig,
+        left=0.048, right=0.975, top=0.888, bottom=0.075,
+        hspace=0.42, wspace=0.52,
+        height_ratios=[1.1, 1.0, 0.92],
+    )
+    ax_room = fig.add_subplot(gs[:, 0:7])
+    ax_wv = fig.add_subplot(gs[0, 7:12])
+    ax_edc = fig.add_subplot(gs[1, 7:12])
+    ax_bar = fig.add_subplot(gs[2, 7:12])
+
+    # Static room base (floor plan for XY, elevation for vertical shafts)
+    if plane == "xy":
+        draw_floor_plan(ax_room, scene, paths=None, show_paths=False, show_labels=True, show_title=False)
+        plane_label = "Plan XY"
+    else:
+        draw_elevation(
+            ax_room, scene, paths=None,
+            axis_idx=ax0, show_labels=True, show_title=False, equal_aspect=True,
+        )
+        plane_label = f"Elevation {plane.upper()}"
+    ax_room.set_title(
+        f"Wavefront & Early Reflections · {plane_label} ({src.name} · c = {c:.0f} m/s)",
+        fontsize=10.0, fontweight="bold", color=THEME["ink"], pad=5, loc="left",
+    )
+
+    # Legend in room panel
+    leg_h = [
+        Line2D([0], [0], color=ORDER_COLORS[0], lw=2.2, label="Direct wavefront"),
+        Line2D([0], [0], color=ORDER_COLORS[1], lw=1.8, label="1st reflection"),
+        Line2D([0], [0], color=ORDER_COLORS[2], lw=1.4, label="2nd reflection"),
+        Line2D([0], [0], color=ORDER_COLORS[3], lw=1.2, label="3rd reflection"),
+    ]
+    ax_room.legend(
+        handles=leg_h, loc="upper right", fontsize=7.2,
+        frameon=True, facecolor="white", edgecolor=THEME["grid"], framealpha=0.92,
+    )
+
+    # Dynamic artists in room panel
+    lc_direct_arc = LineCollection([], colors=ORDER_COLORS[0], linewidths=2.4, alpha=0.92, zorder=12)
+    lc_tails = LineCollection([], linewidths=1.3, zorder=11)
+    lc_spec = LineCollection([], linewidths=1.5, zorder=13)
+    ax_room.add_collection(lc_direct_arc)
+    ax_room.add_collection(lc_tails)
+    ax_room.add_collection(lc_spec)
+
+    sc_tips = ax_room.scatter([], [], s=18, zorder=14)
+    sc_hits = ax_room.scatter([], [], s=45, facecolors="none", edgecolors="#F59E0B", linewidths=1.6, zorder=15)
+    sc_mic_pulse = ax_room.scatter([], [], s=130, facecolors="none", edgecolors=ROLE_COLORS["mic"], linewidths=2.2, zorder=16)
+
+    # --- Static RIR waveform panel ---
+    ax_wv.set_facecolor(THEME["panel_bg"])
+    t_disp_ms = t_rir_ms - rir_time_offset_s * 1000.0
+    for m in range(1, n_mics_rir):
+        ax_wv.plot(t_disp_ms, rir_ds[m], color="#CBD5E1", lw=0.5, alpha=0.45, zorder=1)
+    ax_wv.plot(t_disp_ms, rir_ds[0], color="#CBD5E1", lw=0.85, zorder=2)
+    (line_wv_active,) = ax_wv.plot([], [], color=ROLE_COLORS["mic"], lw=1.1, zorder=4)
+    cursor_wv = ax_wv.axvline(0.0, color=ORDER_COLORS[0], lw=1.6, zorder=6)
+    ax_wv.axhline(0.0, color=THEME["grid"], lw=0.6)
+    ax_wv.set_xlim(0.0, t_max * 1000.0)
+    ax_wv.set_ylim(-1.12, 1.15)
+    ax_wv.grid(True, color=THEME["grid"], lw=0.5)
+    ax_wv.tick_params(labelsize=7.5, colors=THEME["ink_subtle"])
+    ax_wv.set_ylabel("Norm. amp", fontsize=8, color=THEME["ink_muted"])
+    for sp in ax_wv.spines.values():
+        sp.set_edgecolor(THEME["panel_border"])
+        sp.set_linewidth(0.8)
+    wv_tag = "Measured RIR" if is_real_rir else "Geometric Echogram (no RIR)"
+    ax_wv.set_title(f"{wv_tag} (M1 highlighted)", fontsize=9.5, fontweight="bold", color=THEME["ink"], pad=3, loc="left")
+
+    # --- Static Schroeder EDC panel ---
+    ax_edc.set_facecolor(THEME["panel_bg"])
+    edc_t_disp_ms = (metrics.edc_time_s - rir_time_offset_s) * 1000.0
+    ax_edc.plot(edc_t_disp_ms, metrics.edc_db[0], color=ROLE_COLORS["mic"], lw=1.4, zorder=3)
+    if metrics.rt60_fit_line is not None and metrics.rt60_s is not None:
+        tl, yl = metrics.rt60_fit_line
+        ax_edc.plot((tl - rir_time_offset_s) * 1000.0, yl, color="#94A3B8", lw=1.1, ls="--", zorder=2)
+    cursor_edc = ax_edc.axvline(0.0, color=ORDER_COLORS[0], lw=1.4, zorder=5)
+    (dot_edc,) = ax_edc.plot([], [], marker="o", ms=7, color=ORDER_COLORS[0], mec="white", mew=0.9, zorder=7)
+    ax_edc.set_xlim(0.0, t_max * 1000.0)
+    in_win = (edc_t_disp_ms >= 0.0) & (edc_t_disp_ms <= t_max * 1000.0)
+    min_edc_win = float(np.min(metrics.edc_db[0, in_win])) if np.any(in_win) else -30.0
+    edc_ymin = max(-62.0, min(min_edc_win - 8.0, -20.0))
+    ax_edc.set_ylim(edc_ymin, 3.0)
+    ax_edc.grid(True, color=THEME["grid"], lw=0.5)
+    ax_edc.tick_params(labelsize=7.5, colors=THEME["ink_subtle"])
+    ax_edc.set_xlabel("Propagation Time (ms)", fontsize=8, color=THEME["ink_muted"])
+    ax_edc.set_ylabel("EDC (dB)", fontsize=8, color=THEME["ink_muted"])
+    for sp in ax_edc.spines.values():
+        sp.set_edgecolor(THEME["panel_border"])
+        sp.set_linewidth(0.8)
+    rt_str = f"RT60 {metrics.rt60_s:.2f} s" if metrics.rt60_s is not None else "Early Decay"
+    ax_edc.set_title(f"Schroeder Energy Decay ({rt_str})", fontsize=9.5, fontweight="bold", color=THEME["ink"], pad=3, loc="left")
+
+    # --- Live Per-Mic Impulse / Arrival Meter ---
+    ax_bar.set_facecolor(THEME["panel_bg"])
+    n_show_mics = min(n_mics_rir, 8)
+    y_pos = np.arange(n_show_mics)
+    bars = ax_bar.barh(y_pos, np.zeros(n_show_mics), height=0.62, color=ROLE_COLORS["mic"], alpha=0.85, zorder=4)
+    ax_bar.set_yticks(y_pos)
+    ax_bar.set_yticklabels([f"M{i + 1}" for i in range(n_show_mics)], fontsize=7.8, color=THEME["ink"])
+    ax_bar.invert_yaxis()
+    ax_bar.set_xlim(0.0, 1.08)
+    ax_bar.set_xlabel("Live Channel Energy (norm.)", fontsize=8, color=THEME["ink_muted"])
+    ax_bar.grid(True, axis="x", color=THEME["grid"], lw=0.5)
+    ax_bar.tick_params(labelsize=7.5, colors=THEME["ink_subtle"])
+    for sp in ax_bar.spines.values():
+        sp.set_edgecolor(THEME["panel_border"])
+        sp.set_linewidth(0.8)
+    ax_bar.set_title("Per-Mic Live Arrival & Energy", fontsize=9.5, fontweight="bold", color=THEME["ink"], pad=3, loc="left")
+
+    # Pre-split specular paths for fast lookup
+    direct_paths = [p for p in paths if p.order == 0]
+    m0_spec = [p for p in paths if p.mic_idx == 0 and p.order <= 1][:10]
+
+    # --- Render frames ---
+    times_s = np.linspace(0.0, t_max, n_frames)
+    tail_m = max(diag * 0.09, 0.45)
+    flash_m = max(diag * 0.055, 0.28)
+    frames: list[np.ndarray] = []
+    preview_idx = int(np.clip(round(preview_fraction * (n_frames - 1)), 0, n_frames - 1))
+
+    for fi, t_now in enumerate(times_s):
+        d_now = c * t_now
+        t_ms_now = t_now * 1000.0
+
+        # 1. Wavefront rays -> direct arcs + reflected tails + wall impact flashes
+        direct_pts: list[np.ndarray | None] = []
+        tail_segs: list[np.ndarray] = []
+        tail_cols: list[tuple[float, float, float, float]] = []
+        tip_xy: list[np.ndarray] = []
+        tip_cols: list[tuple[float, float, float, float]] = []
+        hit_xy: list[np.ndarray] = []
+        hit_sizes: list[float] = []
+        active_bounces = 0
+
+        for ray in rays:
+            if d_now <= 1e-4 or d_now > ray.cum_dist_m[-1]:
+                direct_pts.append(None)
+                continue
+            pos, seg = evaluate_polyline_at_dist(ray.points, ray.cum_dist_m, d_now)
+            pos2 = np.array([pos[ax0], pos[ax1]])
+            if seg == 0:
+                direct_pts.append(pos2)
+            else:
+                direct_pts.append(None)
+                active_bounces += 1
+                # Trailing segment behind wavefront tip along current bounce
+                d_back = max(d_now - tail_m, float(ray.cum_dist_m[seg]))
+                p_back, _ = evaluate_polyline_at_dist(ray.points, ray.cum_dist_m, d_back)
+                p_back2 = np.array([p_back[ax0], p_back[ax1]])
+                amp = float(ray.amplitudes[min(seg, len(ray.amplitudes) - 1)])
+                col_hex = ORDER_COLORS.get(min(seg, 3), ORDER_COLORS[3])
+                r, g, b = matplotlib.colors.to_rgb(col_hex)
+                alpha_v = float(np.clip(0.82 * amp, 0.14, 0.85))
+                tail_segs.append(np.array([p_back2, pos2]))
+                tail_cols.append((r, g, b, alpha_v))
+                tip_xy.append(pos2)
+                tip_cols.append((r, g, b, min(alpha_v + 0.12, 0.95)))
+
+            # Check wall impact flashes
+            for b_i in range(1, len(ray.cum_dist_m) - 1):
+                dd = d_now - float(ray.cum_dist_m[b_i])
+                if 0.0 <= dd <= flash_m:
+                    hit_xy.append(np.array([ray.points[b_i, ax0], ray.points[b_i, ax1]]))
+                    frac = dd / flash_m
+                    hit_sizes.append(20.0 + 75.0 * frac)
+
+        # Stitch consecutive direct-wavefront rays into smooth arcs (breaks naturally at walls/obstacles!)
+        arc_segs: list[np.ndarray] = []
+        max_arc_gap = max(2.0 * math.pi * d_now / max(n_rays, 8) * 2.2, 0.25)
+        for i in range(len(direct_pts)):
+            p_a = direct_pts[i]
+            p_b = direct_pts[(i + 1) % len(direct_pts)]
+            if p_a is not None and p_b is not None:
+                if float(np.linalg.norm(p_b - p_a)) <= max_arc_gap:
+                    arc_segs.append(np.array([p_a, p_b]))
+        lc_direct_arc.set_segments(arc_segs)
+        lc_tails.set_segments(tail_segs)
+        if tail_cols:
+            lc_tails.set_color(tail_cols)
+
+        if tip_xy:
+            sc_tips.set_offsets(np.asarray(tip_xy))
+            sc_tips.set_facecolors(tip_cols)
+        else:
+            sc_tips.set_offsets(np.zeros((0, 2)))
+
+        if hit_xy:
+            # Subsample densely clustered hit ripples to keep crisp
+            sc_hits.set_offsets(np.asarray(hit_xy[::2]))
+            sc_hits.set_sizes(np.asarray(hit_sizes[::2]))
+        else:
+            sc_hits.set_offsets(np.zeros((0, 2)))
+
+        # 2. Progressive specular paths (direct + 1st order to M1)
+        spec_segs: list[np.ndarray] = []
+        spec_cols: list[tuple[float, float, float, float]] = []
+        for p in m0_spec:
+            if d_now <= 1e-4:
+                continue
+            pts = p.points
+            cum = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
+            d_clamped = min(d_now, float(cum[-1]))
+            col_hex = ORDER_COLORS.get(p.order, ORDER_COLORS[1])
+            r, g, b = matplotlib.colors.to_rgb(col_hex)
+            al = 0.85 if p.order == 0 else (0.60 if d_now >= cum[-1] else 0.78)
+            for k in range(len(pts) - 1):
+                if d_clamped <= cum[k]:
+                    break
+                p0 = np.array([pts[k, ax0], pts[k, ax1]])
+                p1_full = np.array([pts[k + 1, ax0], pts[k + 1, ax1]])
+                if d_clamped >= cum[k + 1]:
+                    p1 = p1_full
+                else:
+                    frac = (d_clamped - cum[k]) / max(cum[k + 1] - cum[k], 1e-9)
+                    p1 = p0 + frac * (p1_full - p0)
+                spec_segs.append(np.array([p0, p1]))
+                spec_cols.append((r, g, b, al))
+        lc_spec.set_segments(spec_segs)
+        if spec_cols:
+            lc_spec.set_color(spec_cols)
+
+        # 3. Mic arrival pulse rings
+        pulse_xy = []
+        pulse_sz = []
+        arrived_mics = 0
+        for p in direct_paths:
+            dt = t_now - p.arrival_time_s
+            if dt >= 0.0:
+                arrived_mics += 1
+                if dt <= 0.015:
+                    frac = dt / 0.015
+                    mp = scene.mics.positions[p.mic_idx]
+                    pulse_xy.append(np.array([mp[ax0], mp[ax1]]))
+                    pulse_sz.append(45.0 + 210.0 * frac)
+        if pulse_xy:
+            sc_mic_pulse.set_offsets(np.asarray(pulse_xy))
+            sc_mic_pulse.set_sizes(np.asarray(pulse_sz))
+        else:
+            sc_mic_pulse.set_offsets(np.zeros((0, 2)))
+
+        # 4. Synced RIR waveform + EDC + Per-Mic energy bars
+        mask_wv = t_disp_ms <= t_ms_now
+        if np.any(mask_wv):
+            line_wv_active.set_data(t_disp_ms[mask_wv], rir_ds[0, mask_wv])
+        else:
+            line_wv_active.set_data([], [])
+        cursor_wv.set_xdata([t_ms_now, t_ms_now])
+        cursor_edc.set_xdata([t_ms_now, t_ms_now])
+
+        # EDC dot interpolation
+        if len(edc_t_disp_ms) > 1 and t_ms_now >= edc_t_disp_ms[0]:
+            edc_y = float(np.interp(t_ms_now, edc_t_disp_ms, metrics.edc_db[0]))
+            dot_edc.set_data([t_ms_now], [edc_y])
+        else:
+            dot_edc.set_data([t_ms_now], [0.0])
+
+        # Per-mic energy bars at current time
+        idx_t = int(np.clip(np.searchsorted(t_disp_ms, t_ms_now), 0, len(t_disp_ms) - 1))
+        for m in range(n_show_mics):
+            val = float(mic_env[m, idx_t]) if t_ms_now >= t_disp_ms[0] else 0.0
+            bars[m].set_width(val)
+            bars[m].set_color(ORDER_COLORS[0] if val > 0.55 else ROLE_COLORS["mic"])
+
+        hud_text.set_text(
+            f"t = {t_ms_now:5.1f} ms  |  r = {format_distance(d_now):>6s}  |  "
+            f"mics arrived: {arrived_mics}/{scene.mics.count}  |  refl rays: {active_bounces:2d}"
+        )
+
+        frame_rgb = _fig_to_rgb(fig)
+        frames.append(frame_rgb)
+        if preview_out is not None and fi == preview_idx:
+            p_path = Path(preview_out)
+            p_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(frame_rgb).save(p_path)
+
+    plt.close(fig)
+    return _save_video_or_gif(frames, out_path, fps=fps)
+
+
+# ---------------------------------------------------------------------------
+# Public API: animate_orbit
+# ---------------------------------------------------------------------------
+
+def animate_orbit(
+    env: Any,
+    out: str | Path,
+    *,
+    source_idx: int = 0,
+    n_frames: int = 72,
+    fps: int = 24,
+    elev_base: float = 25.0,
+    elev_swing: float = 6.0,
+    start_azim: float = -55.0,
+    show_paths: bool = True,
+    dpi: int = 100,
+    figsize: tuple[float, float] = (11.2, 6.8),
+    title: str | None = None,
+    npz_path: str | Path | None = None,
+    preview_out: str | Path | None = None,
+    preview_fraction: float = 0.25,
+) -> Path:
+    """Render a smooth 360° 3D architectural turntable animation (MP4 or GIF).
+
+    Dynamically applies smart front-wall cutaway on every frame so interior
+    obstacles, robot chassis, microphones, sources, and specular paths remain
+    100% unobstructed from every viewing angle!
+    """
+    scene = normalize_scene(env, npz_path=npz_path, title=title)
+    out_path = Path(out)
+    paths = trace_specular_paths(scene, source_idx=source_idx, max_order=1) if show_paths else []
+
+    # Summary HUD stats
+    dims = scene.dims
+    rt_val: float | None = None
+    if scene.rirs is not None:
+        if scene.rirs.rt60_reported is not None:
+            rt_val = scene.rirs.rt60_reported
+        else:
+            m = compute_acoustic_metrics(scene.rirs.primary[:1], scene.rirs.fs)
+            rt_val = m.rt60_s
+    if rt_val is None:
+        rt_val = sabine_rt60_estimate(scene)
+
+    pills = [
+        f"{dims[0]:.1f}×{dims[1]:.1f}×{dims[2]:.1f} m",
+        f"{scene.volume_m3:.0f} m³",
+        f"{scene.mics.count} mic{'s' if scene.mics.count != 1 else ''}",
+    ]
+    non_robot_obs = [o for o in scene.obstacles if o.kind not in ("robot_chassis", "robot_turret")]
+    if non_robot_obs:
+        n_ob = len(non_robot_obs)
+        pills.append(f"{n_ob} obstacle{'s' if n_ob != 1 else ''}")
+    if rt_val is not None:
+        pills.append(f"RT60 {rt_val:.2f} s")
+
+    fig = plt.figure(figsize=figsize, dpi=dpi, facecolor=THEME["fig_bg"])
+    fig.text(
+        0.025, 0.965, f"{scene.title} — 3D Architectural Orbit",
+        fontsize=13.5, fontweight="bold", color=THEME["ink"], va="top", ha="left",
+    )
+    fig.text(
+        0.025, 0.928, scene.subtitle,
+        fontsize=8.8, color=THEME["ink_muted"], va="top", ha="left",
+    )
+    fig.text(
+        0.975, 0.960, "  ·  ".join(pills),
+        fontsize=8.6, fontweight="bold", color=THEME["accent_dark"], va="top", ha="right",
+        bbox=dict(boxstyle="round,pad=0.34", fc="white", ec=THEME["badge_border"], lw=0.8),
+    )
+    angle_text = fig.text(
+        0.975, 0.032, "",
+        fontsize=8.2, family="monospace", color=THEME["ink_muted"], va="bottom", ha="right",
+    )
+
+    # Absorption colorbar bottom-left
+    cax = fig.add_axes([0.04, 0.042, 0.22, 0.018])
+    sm = plt.cm.ScalarMappable(cmap=ABSORPTION_CMAP, norm=plt.Normalize(0.0, 1.0))
+    cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
+    cb.set_ticks([0.0, 0.5, 1.0])
+    cb.set_ticklabels(["0.0 reflective", "0.5 medium", "1.0 open"], fontsize=7.2, color=THEME["ink_muted"])
+    cb.ax.set_title("Wall absorption α (auto-cutaway active)", fontsize=7.5, color=THEME["ink_muted"], pad=2.5)
+    cb.outline.set_edgecolor(THEME["panel_border"])
+
+    ax = fig.add_axes([0.04, 0.11, 0.92, 0.77], projection="3d")
+    z_tall = dims[2] / max(dims[0], dims[1], 1e-6)
+    orbit_zoom = 0.80 if z_tall > 1.15 else 0.96
+
+    frames: list[np.ndarray] = []
+    preview_idx = int(np.clip(round(preview_fraction * (n_frames - 1)), 0, n_frames - 1))
+
+    for fi in range(n_frames):
+        theta = 2.0 * math.pi * fi / float(n_frames)
+        az = start_azim + 360.0 * fi / float(n_frames)
+        el = elev_base + elev_swing * math.sin(theta)
+
+        ax.cla()
+        draw_3d_room(
+            ax, scene, elev=el, azim=az, paths=paths,
+            max_paths_drawn=8, cutaway=True, show_stems=True, show_title=False,
+            zoom=orbit_zoom,
+        )
+        ax.set_facecolor(THEME["fig_bg"])
+        angle_text.set_text(f"Azim {az % 360:5.1f}°  |  Elev {el:4.1f}°")
+        frame_rgb = _fig_to_rgb(fig)
+        frames.append(frame_rgb)
+        if preview_out is not None and fi == preview_idx:
+            p_path = Path(preview_out)
+            p_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(frame_rgb).save(p_path)
+
+    plt.close(fig)
+    return _save_video_or_gif(frames, out_path, fps=fps)

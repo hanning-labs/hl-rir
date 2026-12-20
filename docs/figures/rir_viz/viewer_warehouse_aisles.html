@@ -1,0 +1,834 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Warehouse Fulfillment Aisles — Interactive 3D Acoustic Viewer</title>
+<style>
+:root {
+  --bg: #f1f5f9; --surface: #ffffff; --surface2: #f8fafc; --ink: #0f172a;
+  --muted: #475569; --subtle: #64748b; --border: #cbd5e1; --accent: #0d9488;
+  --accent-bg: #ccfbf1; --danger: #dc2626; --canvas-bg: #ffffff;
+}
+body.dark {
+  --bg: #0b1120; --surface: #111827; --surface2: #1e293b; --ink: #f1f5f9;
+  --muted: #cbd5e1; --subtle: #94a3b8; --border: #334155; --accent: #2dd4bf;
+  --accent-bg: #134e4a; --danger: #f87171; --canvas-bg: #0f172a;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
+  font: 13.5px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+.app { display: grid; grid-template-rows: auto 1fr; height: 100vh; min-height: 640px; }
+header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 10px 18px; padding: 10px 16px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.brand h1 { margin: 0; font-size: 16.5px; font-weight: 700; letter-spacing: -0.01em; }
+.brand .sub { font-size: 12px; color: var(--muted); }
+.pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.pill { background: var(--surface2); border: 1px solid var(--border); border-radius: 999px;
+  padding: 3px 9px; font-size: 11.5px; font-weight: 600; color: var(--accent); white-space: nowrap; }
+.main { display: grid; grid-template-columns: 1fr 310px; gap: 10px; padding: 10px; min-height: 0; }
+.left-col { display: grid; grid-template-rows: 1fr 185px; gap: 10px; min-height: 0; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  overflow: hidden; display: flex; flex-direction: column; min-height: 0; position: relative; }
+.viewport-wrap { flex: 1; position: relative; min-height: 260px; background: var(--canvas-bg); }
+#gl3d { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+#gl3d:active { cursor: grabbing; }
+.overlay-top { position: absolute; top: 8px; left: 10px; display: flex; flex-wrap: wrap; gap: 5px; pointer-events: none; }
+.overlay-top button { pointer-events: auto; background: var(--surface); color: var(--ink);
+  border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; font-size: 11.5px;
+  font-weight: 600; cursor: pointer; opacity: 0.92; }
+.overlay-top button:hover { border-color: var(--accent); color: var(--accent); }
+.overlay-hint { position: absolute; bottom: 8px; left: 10px; font-size: 11px; color: var(--subtle);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; opacity: 0.88; pointer-events: none; }
+.overlay-hud { position: absolute; top: 8px; right: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px; font-weight: 600; color: var(--accent); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 6px; padding: 4px 9px; opacity: 0.93; pointer-events: none; }
+.scrubber-bar { display: flex; align-items: center; gap: 8px; padding: 7px 12px;
+  border-bottom: 1px solid var(--border); background: var(--surface2); flex-wrap: wrap; }
+.btn { background: var(--surface); color: var(--ink); border: 1px solid var(--border);
+  border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.btn:hover { filter: brightness(0.96); }
+#timeSlider { flex: 1; min-width: 140px; accent-color: var(--accent); cursor: pointer; }
+.time-readout { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+  font-weight: 600; min-width: 150px; text-align: right; color: var(--ink); }
+.rir-wrap { flex: 1; position: relative; background: var(--canvas-bg); }
+#rirCanvas { width: 100%; height: 100%; display: block; cursor: ew-resize; }
+.sidebar { display: flex; flex-direction: column; gap: 10px; overflow-y: auto; min-height: 0; padding-right: 2px; }
+.sec { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+.sec h2 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+.ctrl-row { display: flex; align-items: center; justify-content: space-between; margin: 5px 0; font-size: 12.5px; gap: 8px; }
+.ctrl-row select { background: var(--surface2); color: var(--ink); border: 1px solid var(--border);
+  border-radius: 5px; padding: 3px 6px; font-size: 12px; }
+.ctrl-row input[type=checkbox] { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; font-size: 12px; }
+.kv .k { color: var(--subtle); }
+.kv .v { font-weight: 600; text-align: right; word-break: break-word; }
+.band-chart { width: 100%; height: 76px; display: block; margin-top: 8px; background: var(--surface2); border-radius: 6px; border: 1px solid var(--border); }
+.mic-table { width: 100%; border-collapse: collapse; font-size: 11.5px; margin-top: 6px; }
+.mic-table th, .mic-table td { padding: 3px 4px; border-bottom: 1px solid var(--border); text-align: right; }
+.mic-table th:first-child, .mic-table td:first-child { text-align: left; }
+.legend-list { display: flex; flex-wrap: wrap; gap: 6px 10px; font-size: 11.5px; color: var(--muted); margin-top: 6px; }
+.sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+@media (max-width: 920px) { .main { grid-template-columns: 1fr; } .sidebar { max-height: 360px; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <h1 id="hdrTitle"></h1>
+      <div class="sub" id="hdrSub"></div>
+    </div>
+    <div class="pills" id="hdrPills"></div>
+  </header>
+  <div class="main">
+    <div class="left-col">
+      <div class="card">
+        <div class="viewport-wrap">
+          <canvas id="gl3d"></canvas>
+          <div class="overlay-top">
+            <button data-view="iso">Isometric</button>
+            <button data-view="top">Top-Down</button>
+            <button data-view="front">Front XZ</button>
+            <button data-view="side">Side YZ</button>
+            <button data-view="robot" id="btnRobotView">Mic / Robot</button>
+          </div>
+          <div class="overlay-hud" id="viewHud">Azim -54° · Elev 26°</div>
+          <div class="overlay-hint">Drag: Orbit · Scroll: Zoom · Shift+Drag: Pan · Click surface: Inspect</div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="scrubber-bar">
+          <button class="btn primary" id="btnPlay">Play</button>
+          <button class="btn" id="btnResetTime">0 ms</button>
+          <select id="speedSel" class="btn" style="padding:3px 6px;">
+            <option value="0.15">0.15× slow</option>
+            <option value="0.35" selected>0.35× slow</option>
+            <option value="0.75">0.75×</option>
+            <option value="1.5">1.5×</option>
+          </select>
+          <input id="timeSlider" type="range" min="0" max="1000" value="280">
+          <div class="time-readout" id="timeReadout">t = 0.0 ms</div>
+        </div>
+        <div class="rir-wrap"><canvas id="rirCanvas"></canvas></div>
+      </div>
+    </div>
+    <div class="sidebar">
+      <div class="sec">
+        <h2>Display Controls</h2>
+        <div class="ctrl-row">
+          <label for="cutawaySel">Wall Cutaway</label>
+          <select id="cutawaySel">
+            <option value="smart" selected>Smart Auto-Cutaway</option>
+            <option value="wire">Wireframe Shell</option>
+            <option value="solid">Solid Enclosure</option>
+          </select>
+        </div>
+        <div class="ctrl-row">
+          <label for="colorSel">Surface Shading</label>
+          <select id="colorSel">
+            <option value="absorption" selected>By Absorption α</option>
+            <option value="role">By Semantic Role</option>
+          </select>
+        </div>
+        <div class="ctrl-row"><label for="chkObs">Show Obstacles / Robot</label><input id="chkObs" type="checkbox" checked></div>
+        <div class="ctrl-row"><label for="chkPaths">Show Specular Paths</label><input id="chkPaths" type="checkbox" checked></div>
+        <div class="ctrl-row"><label for="chkWave">Show 3D Wavefront Rays</label><input id="chkWave" type="checkbox" checked></div>
+        <div class="ctrl-row"><label for="chkGrid">Show Floor Metric Grid</label><input id="chkGrid" type="checkbox" checked></div>
+        <div class="ctrl-row"><label for="chkDark">Dark CAD Theme</label><input id="chkDark" type="checkbox"></div>
+        <div class="legend-list">
+          <span><i class="sw" style="background:#dc2626"></i>Event / Direct</span>
+          <span><i class="sw" style="background:#0d9488"></i>Mics</span>
+          <span><i class="sw" style="background:#ea580c"></i>1st Refl</span>
+          <span><i class="sw" style="background:#0284c7"></i>2nd Refl</span>
+          <span><i class="sw" style="background:#d97706"></i>Obstacles</span>
+        </div>
+      </div>
+      <div class="sec">
+        <h2>Surface &amp; Material Inspector</h2>
+        <div id="inspEmpty" style="font-size:12px;color:var(--subtle);">Hover or click any wall or obstacle in 3D to inspect its material absorption spectrum.</div>
+        <div id="inspBody" style="display:none;">
+          <div class="kv" id="inspKV"></div>
+          <canvas id="bandCanvas" class="band-chart"></canvas>
+        </div>
+      </div>
+      <div class="sec">
+        <h2>Acoustic Diagnostics</h2>
+        <div class="kv" id="acKV"></div>
+        <div id="micTableWrap"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+const SCENE = {"title":"Warehouse Fulfillment Aisles","subtitle":"High-bay industrial warehouse populated with parallel rows of tall stocked steel pallet racks split by a cross-aisle \u2014 aisle flutter & occlusion.","env_type":"warehouse_aisles","bbox":[[0.0,0.0,0.0],[30.2332,20.4366,10.6709]],"center":[15.1166,10.2183,5.3354],"dims":[30.2332,20.4366,10.6709],"volume":6103.61,"sound_speed":343.0,"t_max_ms":160.73,"octave_freqs":[125,250,500,1000,2000,4000,8000],"walls":[{"id":0,"name":"south","role":"room_wall","is_shell":true,"is_obstacle":false,"group":"south","material":"corridor_painted_block","area":322.615,"mean_alpha":0.121,"mean_scatter":0.371,"alpha_bands":[0.076,0.09,0.089,0.133,0.137,0.163,0.162],"normal":[0.0,-1.0,0.0],"vertices":[[0.0,0.0,0.0],[30.2332,0.0,0.0],[30.2332,0.0,10.6709],[0.0,0.0,10.6709]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#9db1c8","col_role":"#CBD5E1","edge_col":"#334155"},{"id":1,"name":"east","role":"room_wall","is_shell":true,"is_obstacle":false,"group":"east","material":"corridor_painted_block","area":218.076,"mean_alpha":0.132,"mean_scatter":0.426,"alpha_bands":[0.082,0.106,0.096,0.117,0.179,0.164,0.183],"normal":[1.0,-0.0,0.0],"vertices":[[30.2332,0.0,0.0],[30.2332,20.4366,0.0],[30.2332,20.4366,10.6709],[30.2332,0.0,10.6709]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#9fb3ca","col_role":"#CBD5E1","edge_col":"#334155"},{"id":2,"name":"north","role":"room_wall","is_shell":true,"is_obstacle":false,"group":"north","material":"corridor_painted_block","area":322.615,"mean_alpha":0.11,"mean_scatter":0.261,"alpha_bands":[0.059,0.092,0.09,0.104,0.121,0.16,0.142],"normal":[0.0,1.0,0.0],"vertices":[[30.2332,20.4366,0.0],[0.0,20.4366,0.0],[0.0,20.4366,10.6709],[30.2332,20.4366,10.6709]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#9aaec6","col_role":"#CBD5E1","edge_col":"#334155"},{"id":3,"name":"west","role":"room_wall","is_shell":true,"is_obstacle":false,"group":"west","material":"corridor_painted_block","area":218.076,"mean_alpha":0.123,"mean_scatter":0.442,"alpha_bands":[0.059,0.091,0.116,0.115,0.175,0.14,0.165],"normal":[-1.0,-0.0,0.0],"vertices":[[0.0,20.4366,0.0],[0.0,0.0,0.0],[0.0,0.0,10.6709],[0.0,20.4366,10.6709]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#9db1c8","col_role":"#CBD5E1","edge_col":"#334155"},{"id":4,"name":"floor","role":"floor","is_shell":true,"is_obstacle":false,"group":"floor","material":"industrial_concrete_floor","area":617.862,"mean_alpha":0.113,"mean_scatter":0.445,"alpha_bands":[0.055,0.068,0.092,0.125,0.115,0.175,0.157],"normal":[0.0,0.0,-1.0],"vertices":[[0.0,20.4366,0.0],[30.2332,20.4366,0.0],[30.2332,0.0,0.0],[0.0,0.0,0.0]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#bdcada","col_role":"#E2E8F0","edge_col":"#334155"},{"id":5,"name":"ceiling","role":"ceiling","is_shell":true,"is_obstacle":false,"group":"ceiling","material":"acoustic_decking_perforated","area":617.862,"mean_alpha":0.375,"mean_scatter":0.286,"alpha_bands":[0.169,0.358,0.547,0.43,0.392,0.41,0.319],"normal":[0.0,0.0,1.0],"vertices":[[0.0,0.0,10.6709],[30.2332,0.0,10.6709],[30.2332,20.4366,10.6709],[0.0,20.4366,10.6709]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#d9d3bd","col_role":"#CBD5E1","edge_col":"#475569"},{"id":6,"name":"storage_rack_0_bottom","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_0","material":"painted_steel_rack","area":13.095,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-0.0,0.0,1.0],"vertices":[[13.4239,2.3419,0.002],[13.4239,3.6581,0.002],[3.4744,3.6581,0.002],[3.4744,2.3419,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":7,"name":"storage_rack_0_top","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_0","material":"painted_steel_rack","area":13.095,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[0.0,0.0,-1.0],"vertices":[[3.4744,3.6581,6.2296],[13.4239,3.6581,6.2296],[13.4239,2.3419,6.2296],[3.4744,2.3419,6.2296]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":8,"name":"storage_rack_0_side_ny","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_0","material":"painted_steel_rack","area":61.962,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-0.0,1.0,0.0],"vertices":[[3.4744,2.3419,6.2296],[13.4239,2.3419,6.2296],[13.4239,2.3419,0.002],[3.4744,2.3419,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":9,"name":"storage_rack_0_side_py","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_0","material":"painted_steel_rack","area":61.962,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[0.0,-1.0,0.0],"vertices":[[13.4239,3.6581,6.2296],[3.4744,3.6581,6.2296],[3.4744,3.6581,0.002],[13.4239,3.6581,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":10,"name":"storage_rack_0_side_nx","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_0","material":"painted_steel_rack","area":8.197,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[1.0,0.0,-0.0],"vertices":[[3.4744,3.6581,6.2296],[3.4744,2.3419,6.2296],[3.4744,2.3419,0.002],[3.4744,3.6581,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":11,"name":"storage_rack_0_side_px","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_0","material":"painted_steel_rack","area":8.197,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-1.0,0.0,0.0],"vertices":[[13.4239,2.3419,6.2296],[13.4239,3.6581,6.2296],[13.4239,3.6581,0.002],[13.4239,2.3419,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":12,"name":"storage_rack_1_bottom","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_1","material":"painted_steel_rack","area":13.095,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-0.0,0.0,1.0],"vertices":[[26.7588,2.3419,0.002],[26.7588,3.6581,0.002],[16.8093,3.6581,0.002],[16.8093,2.3419,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":13,"name":"storage_rack_1_top","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_1","material":"painted_steel_rack","area":13.095,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[0.0,0.0,-1.0],"vertices":[[16.8093,3.6581,6.2296],[26.7588,3.6581,6.2296],[26.7588,2.3419,6.2296],[16.8093,2.3419,6.2296]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":14,"name":"storage_rack_1_side_ny","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_1","material":"painted_steel_rack","area":61.962,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-0.0,1.0,0.0],"vertices":[[16.8093,2.3419,6.2296],[26.7588,2.3419,6.2296],[26.7588,2.3419,0.002],[16.8093,2.3419,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":15,"name":"storage_rack_1_side_py","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_1","material":"painted_steel_rack","area":61.962,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[0.0,-1.0,0.0],"vertices":[[26.7588,3.6581,6.2296],[16.8093,3.6581,6.2296],[16.8093,3.6581,0.002],[26.7588,3.6581,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":16,"name":"storage_rack_1_side_nx","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_1","material":"painted_steel_rack","area":8.197,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[1.0,0.0,-0.0],"vertices":[[16.8093,3.6581,6.2296],[16.8093,2.3419,6.2296],[16.8093,2.3419,0.002],[16.8093,3.6581,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":17,"name":"storage_rack_1_side_px","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_1","material":"painted_steel_rack","area":8.197,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-1.0,0.0,0.0],"vertices":[[26.7588,2.3419,6.2296],[26.7588,3.6581,6.2296],[26.7588,3.6581,0.002],[26.7588,2.3419,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":18,"name":"storage_rack_2_bottom","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_2","material":"painted_steel_rack","area":13.095,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-0.0,0.0,1.0],"vertices":[[13.4239,9.5602,0.002],[13.4239,10.8764,0.002],[3.4744,10.8764,0.002],[3.4744,9.5602,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":19,"name":"storage_rack_2_top","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_2","material":"painted_steel_rack","area":13.095,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[0.0,0.0,-1.0],"vertices":[[3.4744,10.8764,6.2296],[13.4239,10.8764,6.2296],[13.4239,9.5602,6.2296],[3.4744,9.5602,6.2296]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":20,"name":"storage_rack_2_side_ny","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_2","material":"painted_steel_rack","area":61.962,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-0.0,1.0,0.0],"vertices":[[3.4744,9.5602,6.2296],[13.4239,9.5602,6.2296],[13.4239,9.5602,0.002],[3.4744,9.5602,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":21,"name":"storage_rack_2_side_py","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_2","material":"painted_steel_rack","area":61.962,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[0.0,-1.0,0.0],"vertices":[[13.4239,10.8764,6.2296],[3.4744,10.8764,6.2296],[3.4744,10.8764,0.002],[13.4239,10.8764,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":22,"name":"storage_rack_2_side_nx","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_2","material":"painted_steel_rack","area":8.197,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[1.0,0.0,-0.0],"vertices":[[3.4744,10.8764,6.2296],[3.4744,9.5602,6.2296],[3.4744,9.5602,0.002],[3.4744,10.8764,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":23,"name":"storage_rack_2_side_px","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_2","material":"painted_steel_rack","area":8.197,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-1.0,0.0,0.0],"vertices":[[13.4239,9.5602,6.2296],[13.4239,10.8764,6.2296],[13.4239,10.8764,0.002],[13.4239,9.5602,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":24,"name":"storage_rack_3_bottom","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_3","material":"painted_steel_rack","area":13.095,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-0.0,0.0,1.0],"vertices":[[26.7588,9.5602,0.002],[26.7588,10.8764,0.002],[16.8093,10.8764,0.002],[16.8093,9.5602,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":25,"name":"storage_rack_3_top","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_3","material":"painted_steel_rack","area":13.095,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[0.0,0.0,-1.0],"vertices":[[16.8093,10.8764,6.2296],[26.7588,10.8764,6.2296],[26.7588,9.5602,6.2296],[16.8093,9.5602,6.2296]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":26,"name":"storage_rack_3_side_ny","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_3","material":"painted_steel_rack","area":61.962,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-0.0,1.0,0.0],"vertices":[[16.8093,9.5602,6.2296],[26.7588,9.5602,6.2296],[26.7588,9.5602,0.002],[16.8093,9.5602,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":27,"name":"storage_rack_3_side_py","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_3","material":"painted_steel_rack","area":61.962,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[0.0,-1.0,0.0],"vertices":[[26.7588,10.8764,6.2296],[16.8093,10.8764,6.2296],[16.8093,10.8764,0.002],[26.7588,10.8764,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":28,"name":"storage_rack_3_side_nx","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_3","material":"painted_steel_rack","area":8.197,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[1.0,0.0,-0.0],"vertices":[[16.8093,10.8764,6.2296],[16.8093,9.5602,6.2296],[16.8093,9.5602,0.002],[16.8093,10.8764,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":29,"name":"storage_rack_3_side_px","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_3","material":"painted_steel_rack","area":8.197,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-1.0,0.0,0.0],"vertices":[[26.7588,9.5602,6.2296],[26.7588,10.8764,6.2296],[26.7588,10.8764,0.002],[26.7588,9.5602,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":30,"name":"storage_rack_4_bottom","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_4","material":"painted_steel_rack","area":13.095,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-0.0,0.0,1.0],"vertices":[[13.4239,16.7785,0.002],[13.4239,18.0947,0.002],[3.4744,18.0947,0.002],[3.4744,16.7785,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":31,"name":"storage_rack_4_top","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_4","material":"painted_steel_rack","area":13.095,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[0.0,0.0,-1.0],"vertices":[[3.4744,18.0947,6.2296],[13.4239,18.0947,6.2296],[13.4239,16.7785,6.2296],[3.4744,16.7785,6.2296]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":32,"name":"storage_rack_4_side_ny","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_4","material":"painted_steel_rack","area":61.962,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-0.0,1.0,0.0],"vertices":[[3.4744,16.7785,6.2296],[13.4239,16.7785,6.2296],[13.4239,16.7785,0.002],[3.4744,16.7785,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":33,"name":"storage_rack_4_side_py","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_4","material":"painted_steel_rack","area":61.962,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[0.0,-1.0,0.0],"vertices":[[13.4239,18.0947,6.2296],[3.4744,18.0947,6.2296],[3.4744,18.0947,0.002],[13.4239,18.0947,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":34,"name":"storage_rack_4_side_nx","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_4","material":"painted_steel_rack","area":8.197,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[1.0,0.0,-0.0],"vertices":[[3.4744,18.0947,6.2296],[3.4744,16.7785,6.2296],[3.4744,16.7785,0.002],[3.4744,18.0947,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":35,"name":"storage_rack_4_side_px","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_4","material":"painted_steel_rack","area":8.197,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-1.0,0.0,0.0],"vertices":[[13.4239,16.7785,6.2296],[13.4239,18.0947,6.2296],[13.4239,18.0947,0.002],[13.4239,16.7785,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":36,"name":"storage_rack_5_bottom","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_5","material":"painted_steel_rack","area":13.095,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-0.0,0.0,1.0],"vertices":[[26.7588,16.7785,0.002],[26.7588,18.0947,0.002],[16.8093,18.0947,0.002],[16.8093,16.7785,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":37,"name":"storage_rack_5_top","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_5","material":"painted_steel_rack","area":13.095,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[0.0,0.0,-1.0],"vertices":[[16.8093,18.0947,6.2296],[26.7588,18.0947,6.2296],[26.7588,16.7785,6.2296],[16.8093,16.7785,6.2296]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":38,"name":"storage_rack_5_side_ny","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_5","material":"painted_steel_rack","area":61.962,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-0.0,1.0,0.0],"vertices":[[16.8093,16.7785,6.2296],[26.7588,16.7785,6.2296],[26.7588,16.7785,0.002],[16.8093,16.7785,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":39,"name":"storage_rack_5_side_py","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_5","material":"painted_steel_rack","area":61.962,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[0.0,-1.0,0.0],"vertices":[[26.7588,18.0947,6.2296],[16.8093,18.0947,6.2296],[16.8093,18.0947,0.002],[26.7588,18.0947,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":40,"name":"storage_rack_5_side_nx","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_5","material":"painted_steel_rack","area":8.197,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[1.0,0.0,-0.0],"vertices":[[16.8093,18.0947,6.2296],[16.8093,16.7785,6.2296],[16.8093,16.7785,0.002],[16.8093,18.0947,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":41,"name":"storage_rack_5_side_px","role":"rack","is_shell":false,"is_obstacle":true,"group":"storage_rack_5","material":"painted_steel_rack","area":8.197,"mean_alpha":0.219,"mean_scatter":0.522,"alpha_bands":[0.105,0.123,0.176,0.226,0.287,0.341,0.278],"normal":[-1.0,0.0,0.0],"vertices":[[26.7588,16.7785,6.2296],[26.7588,18.0947,6.2296],[26.7588,18.0947,0.002],[26.7588,16.7785,0.002]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#da7d12","col_role":"#D97706","edge_col":"#78350F"},{"id":42,"name":"robot_chassis_bottom","role":"robot_chassis","is_shell":false,"is_obstacle":true,"group":"robot_chassis","material":"robot_chassis_metal","area":0.406,"mean_alpha":0.061,"mean_scatter":0.202,"alpha_bands":[0.029,0.042,0.051,0.062,0.069,0.084,0.09],"normal":[0.0,-0.0,1.0],"vertices":[[8.2913,6.3368,0.0687],[8.7391,6.6366,0.0687],[8.3205,7.2621,0.0687],[7.8726,6.9623,0.0687]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#475569","col_role":"#475569","edge_col":"#0F172A"},{"id":43,"name":"robot_chassis_top","role":"robot_chassis","is_shell":false,"is_obstacle":true,"group":"robot_chassis","material":"robot_chassis_metal","area":0.406,"mean_alpha":0.061,"mean_scatter":0.202,"alpha_bands":[0.029,0.042,0.051,0.062,0.069,0.084,0.09],"normal":[0.0,0.0,-1.0],"vertices":[[8.3205,7.2621,0.5989],[8.7391,6.6366,0.5989],[8.2913,6.3368,0.5989],[7.8726,6.9623,0.5989]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#475569","col_role":"#475569","edge_col":"#0F172A"},{"id":44,"name":"robot_chassis_side_ny","role":"robot_chassis","is_shell":false,"is_obstacle":true,"group":"robot_chassis","material":"robot_chassis_metal","area":0.399,"mean_alpha":0.061,"mean_scatter":0.202,"alpha_bands":[0.029,0.042,0.051,0.062,0.069,0.084,0.09],"normal":[0.831,0.5562,0.0],"vertices":[[7.8726,6.9623,0.5989],[8.2913,6.3368,0.5989],[8.2913,6.3368,0.0687],[7.8726,6.9623,0.0687]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#475569","col_role":"#475569","edge_col":"#0F172A"},{"id":45,"name":"robot_chassis_side_py","role":"robot_chassis","is_shell":false,"is_obstacle":true,"group":"robot_chassis","material":"robot_chassis_metal","area":0.399,"mean_alpha":0.061,"mean_scatter":0.202,"alpha_bands":[0.029,0.042,0.051,0.062,0.069,0.084,0.09],"normal":[-0.831,-0.5562,0.0],"vertices":[[8.7391,6.6366,0.5989],[8.3205,7.2621,0.5989],[8.3205,7.2621,0.0687],[8.7391,6.6366,0.0687]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#475569","col_role":"#475569","edge_col":"#0F172A"},{"id":46,"name":"robot_chassis_side_nx","role":"robot_chassis","is_shell":false,"is_obstacle":true,"group":"robot_chassis","material":"robot_chassis_metal","area":0.286,"mean_alpha":0.061,"mean_scatter":0.202,"alpha_bands":[0.029,0.042,0.051,0.062,0.069,0.084,0.09],"normal":[0.5562,-0.831,0.0],"vertices":[[8.3205,7.2621,0.5989],[7.8726,6.9623,0.5989],[7.8726,6.9623,0.0687],[8.3205,7.2621,0.0687]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#475569","col_role":"#475569","edge_col":"#0F172A"},{"id":47,"name":"robot_chassis_side_px","role":"robot_chassis","is_shell":false,"is_obstacle":true,"group":"robot_chassis","material":"robot_chassis_metal","area":0.286,"mean_alpha":0.061,"mean_scatter":0.202,"alpha_bands":[0.029,0.042,0.051,0.062,0.069,0.084,0.09],"normal":[-0.5562,0.831,0.0],"vertices":[[8.2913,6.3368,0.5989],[8.7391,6.6366,0.5989],[8.7391,6.6366,0.0687],[8.2913,6.3368,0.0687]],"triangles":[[3,0,1],[1,2,3]],"col_abs":"#475569","col_role":"#475569","edge_col":"#0F172A"}],"n_obstacles":6,"sources":[{"name":"Target event","role":"event","pos":[15.3943,18.0723,2.1198],"color":"#DC2626"},{"name":"Background noise","role":"noise","pos":[26.2774,3.9652,0.9887],"color":"#2563EB"},{"name":"Robot ego noise","role":"ego","pos":[8.1933,6.7271,0.0367],"color":"#16A34A"}],"mics":[{"label":"M1","pos":[8.5235,6.4742,0.4264]},{"label":"M2","pos":[8.5423,6.9577,0.4264]},{"label":"M3","pos":[8.0882,7.1246,0.4264]},{"label":"M4","pos":[8.0695,6.6412,0.4264]}],"robot":{"center":[8.3059,6.7994],"lwh":[0.753,0.539,0.599],"yaw_deg":303.8,"layout":"perimeter_faces"},"paths":[{"mic":0,"order":0,"pts":[[15.3943,18.0723,2.1198],[8.5235,6.4742,0.4264]],"cum":[0.0,13.5864],"t_arr":0.03961,"amp":0.0184,"occluded":true},{"mic":0,"order":2,"pts":[[15.3943,18.0723,2.1198],[12.2684,10.2333,10.6709],[9.6465,3.6581,3.4984],[8.5235,6.4742,0.4264]],"cum":[0.0,12.0142,22.0916,26.4077],"t_arr":0.07699,"amp":0.0264,"occluded":false},{"mic":1,"order":0,"pts":[[15.3943,18.0723,2.1198],[8.5423,6.9577,0.4264]],"cum":[0.0,13.1664],"t_arr":0.038386,"amp":0.019,"occluded":true},{"mic":2,"order":0,"pts":[[15.3943,18.0723,2.1198],[8.0882,7.1246,0.4264]],"cum":[0.0,13.2702],"t_arr":0.038689,"amp":0.0188,"occluded":true},{"mic":3,"order":0,"pts":[[15.3943,18.0723,2.1198],[8.0695,6.6412,0.4264]],"cum":[0.0,13.6817],"t_arr":0.039888,"amp":0.0183,"occluded":true}],"rays_ring":[{"pts":[[15.394,18.072,0.85],[16.809,18.072,0.85],[13.424,18.072,0.85],[16.809,18.072,0.85],[13.424,18.072,0.85]],"cum":[0.0,1.415,4.798,8.182,11.565],"amps":[1.0,0.883,0.781,0.69]},{"pts":[[15.394,18.072,0.85],[30.233,19.534,0.85],[21.065,20.437,0.85],[0.0,18.36,0.85],[3.474,18.018,0.85]],"cum":[0.0,14.911,24.121,45.288,48.777],"amps":[1.0,0.932,0.879,0.823]},{"pts":[[15.394,18.072,0.85],[27.28,20.437,0.85],[30.233,19.847,0.85],[21.421,18.095,0.85],[9.657,20.437,0.85]],"cum":[0.0,12.119,15.13,24.113,36.107],"amps":[1.0,0.943,0.879,0.776]},{"pts":[[15.394,18.072,0.85],[23.188,20.437,0.85],[30.233,18.297,0.85],[26.759,17.244,0.85],[30.233,16.191,0.85]],"cum":[0.0,8.145,15.507,19.135,22.764],"amps":[1.0,0.943,0.879,0.776]},{"pts":[[15.394,18.072,0.85],[21.102,20.437,0.85],[26.751,18.095,0.85],[30.233,19.539,0.85],[28.064,20.437,0.85]],"cum":[0.0,6.178,12.293,16.062,18.407],"amps":[1.0,0.943,0.834,0.776]},{"pts":[[15.394,18.072,0.85],[19.817,20.437,0.85],[24.195,18.095,0.85],[28.573,20.437,0.85],[30.233,19.547,0.85]],"cum":[0.0,5.015,9.979,14.943,16.826],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[18.933,20.437,0.85],[22.435,18.095,0.85],[25.936,20.437,0.85],[30.233,17.564,0.85]],"cum":[0.0,4.256,8.467,12.679,17.847],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[18.275,20.437,0.85],[21.126,18.095,0.85],[23.977,20.437,0.85],[30.233,15.301,0.85]],"cum":[0.0,3.727,7.415,11.104,19.196],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[17.759,20.437,0.85],[20.098,18.095,0.85],[22.438,20.437,0.85],[24.778,18.095,0.85]],"cum":[0.0,3.344,6.653,9.962,13.271],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[17.335,20.437,0.85],[19.255,18.095,0.85],[21.175,20.437,0.85],[23.095,18.095,0.85]],"cum":[0.0,3.059,6.086,9.113,12.14],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[16.974,20.437,0.85],[18.537,18.095,0.85],[20.101,20.437,0.85],[21.664,18.095,0.85]],"cum":[0.0,2.843,5.658,8.472,11.286],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[16.658,20.437,0.85],[17.909,18.095,0.85],[19.159,20.437,0.85],[20.41,18.095,0.85]],"cum":[0.0,2.681,5.334,7.987,10.64],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[16.374,20.437,0.85],[17.343,18.095,0.85],[18.312,20.437,0.85],[19.281,18.095,0.85]],"cum":[0.0,2.559,5.092,7.624,10.157],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[16.111,20.437,0.85],[16.821,18.095,0.85],[17.531,20.437,0.85],[18.241,18.095,0.85]],"cum":[0.0,2.471,4.916,7.361,9.806],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[15.865,20.437,0.85],[17.766,10.876,0.85],[18.939,16.778,0.85],[20.113,10.876,0.85]],"cum":[0.0,2.411,12.156,18.172,24.187],"amps":[1.0,0.943,0.834,0.736]},{"pts":[[15.394,18.072,0.85],[15.627,20.437,0.85],[17.279,3.658,0.85],[17.861,9.56,0.85],[18.442,3.658,0.85]],"cum":[0.0,2.376,19.233,25.162,31.091],"amps":[1.0,0.943,0.834,0.736]},{"pts":[[15.394,18.072,0.85],[15.394,20.437,0.85],[15.394,0.0,0.85],[15.394,20.437,0.85],[15.394,5.782,0.85]],"cum":[0.0,2.364,22.799,43.233,57.886],"amps":[1.0,0.943,0.884,0.834]},{"pts":[[15.394,18.072,0.85],[15.161,20.437,0.85],[13.424,2.794,0.85],[13.701,-0.0,0.85],[15.714,20.437,0.85]],"cum":[0.0,2.376,20.102,22.909,43.443],"amps":[1.0,0.943,0.834,0.781]},{"pts":[[15.394,18.072,0.85],[14.924,20.437,0.85],[13.023,10.876,0.85],[11.849,16.778,0.85],[10.676,10.876,0.85]],"cum":[0.0,2.411,12.156,18.172,24.187],"amps":[1.0,0.943,0.834,0.736]},{"pts":[[15.394,18.072,0.85],[14.677,20.437,0.85],[11.778,10.876,0.85],[9.988,16.778,0.85],[8.198,10.876,0.85]],"cum":[0.0,2.471,12.459,18.624,24.79],"amps":[1.0,0.943,0.834,0.736]},{"pts":[[15.394,18.072,0.85],[14.415,20.437,0.85],[13.424,18.042,0.85],[16.809,9.874,0.85],[12.717,0.0,0.85]],"cum":[0.0,2.559,5.149,13.99,24.677],"amps":[1.0,0.943,0.834,0.736]},{"pts":[[15.394,18.072,0.85],[14.131,20.437,0.85],[12.88,18.095,0.85],[11.629,20.437,0.85],[10.378,18.095,0.85]],"cum":[0.0,2.681,5.334,7.987,10.64],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[13.815,20.437,0.85],[12.251,18.095,0.85],[10.688,20.437,0.85],[9.124,18.095,0.85]],"cum":[0.0,2.843,5.658,8.472,11.286],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[13.454,20.437,0.85],[11.534,18.095,0.85],[9.613,20.437,0.85],[7.693,18.095,0.85]],"cum":[0.0,3.059,6.086,9.113,12.14],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[13.03,20.437,0.85],[10.69,18.095,0.85],[8.35,20.437,0.85],[6.01,18.095,0.85]],"cum":[0.0,3.344,6.653,9.962,13.271],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[12.513,20.437,0.85],[9.662,18.095,0.85],[6.811,20.437,0.85],[3.96,18.095,0.85]],"cum":[0.0,3.727,7.415,11.104,14.792],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[11.856,20.437,0.85],[8.354,18.095,0.85],[4.852,20.437,0.85],[-0.0,17.193,0.85]],"cum":[0.0,4.256,8.467,12.679,18.515],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[10.971,20.437,0.85],[6.593,18.095,0.85],[2.216,20.437,0.85],[0.0,19.25,0.85]],"cum":[0.0,5.015,9.979,14.943,17.455],"amps":[1.0,0.943,0.834,0.786]},{"pts":[[15.394,18.072,0.85],[9.686,20.437,0.85],[4.037,18.095,0.85],[-0.0,19.769,0.85],[1.614,20.437,0.85]],"cum":[0.0,6.178,12.293,16.663,18.407],"amps":[1.0,0.943,0.834,0.781]},{"pts":[[15.394,18.072,0.85],[7.6,20.437,0.85],[-0.0,18.129,0.85],[3.474,17.076,0.85],[-0.0,16.022,0.85]],"cum":[0.0,8.145,16.087,19.716,23.344],"amps":[1.0,0.943,0.884,0.781]},{"pts":[[15.394,18.072,0.85],[3.508,20.437,0.85],[0.0,19.737,0.85],[8.257,18.095,0.85],[20.021,20.437,0.85]],"cum":[0.0,12.119,15.696,24.113,36.107],"amps":[1.0,0.943,0.884,0.781]},{"pts":[[15.394,18.072,0.85],[0.0,19.589,0.85],[8.612,20.437,0.85],[30.233,18.305,0.85],[26.759,17.963,0.85]],"cum":[0.0,15.469,24.121,45.846,49.335],"amps":[1.0,0.937,0.884,0.823]},{"pts":[[15.394,18.072,0.85],[13.424,18.072,0.85],[16.809,18.072,0.85],[13.424,18.072,0.85],[16.809,18.072,0.85]],"cum":[0.0,1.97,5.354,8.737,12.12],"amps":[1.0,0.883,0.781,0.69]},{"pts":[[15.394,18.072,0.85],[13.424,17.878,0.85],[16.809,17.545,0.85],[13.424,17.212,0.85],[16.809,16.879,0.85]],"cum":[0.0,1.98,5.38,8.779,12.179],"amps":[1.0,0.883,0.781,0.69]},{"pts":[[15.394,18.072,0.85],[13.424,17.68,0.85],[16.809,17.007,0.85],[0.0,13.664,0.85],[16.809,10.321,0.85]],"cum":[0.0,2.009,5.459,22.595,39.732],"amps":[1.0,0.883,0.781,0.731]},{"pts":[[15.394,18.072,0.85],[13.424,17.475,0.85],[30.233,12.376,0.85],[25.287,10.876,0.85],[5.837,16.778,0.85]],"cum":[0.0,2.059,19.623,24.789,45.114],"amps":[1.0,0.883,0.823,0.727]},{"pts":[[15.394,18.072,0.85],[13.424,17.256,0.85],[30.233,10.294,0.85],[13.424,3.333,0.85],[21.471,0.0,0.85]],"cum":[0.0,2.133,20.325,38.517,47.225],"amps":[1.0,0.883,0.823,0.727]},{"pts":[[15.394,18.072,0.85],[13.424,17.019,0.85],[24.918,10.876,0.85],[30.233,13.719,0.85],[24.508,16.778,0.85]],"cum":[0.0,2.234,15.265,21.292,27.781],"amps":[1.0,0.883,0.781,0.727]},{"pts":[[15.394,18.072,0.85],[4.625,10.876,0.85],[-0.0,13.969,0.85],[4.207,16.778,0.85],[13.037,10.876,0.85]],"cum":[0.0,12.952,18.515,23.572,34.192],"amps":[1.0,0.883,0.827,0.731]},{"pts":[[15.394,18.072,0.85],[6.626,10.876,0.85],[0.0,16.316,0.85],[5.023,20.437,0.85],[7.874,18.095,0.85]],"cum":[0.0,11.343,19.915,26.41,30.098],"amps":[1.0,0.883,0.827,0.781]},{"pts":[[15.394,18.072,0.85],[8.198,10.876,0.85],[0.0,19.077,0.85],[1.362,20.437,0.85],[3.702,18.095,0.85]],"cum":[0.0,10.177,21.771,23.694,27.003],"amps":[1.0,0.883,0.827,0.781]},{"pts":[[15.394,18.072,0.85],[9.489,10.876,0.85],[4.647,16.778,0.85],[0.0,11.115,0.85],[6.121,3.658,0.85]],"cum":[0.0,9.309,16.942,24.266,33.912],"amps":[1.0,0.883,0.781,0.731]},{"pts":[[15.394,18.072,0.85],[10.586,10.876,0.85],[6.644,16.778,0.85],[0.0,6.833,0.85],[4.568,0.0,0.85]],"cum":[0.0,8.654,15.75,27.709,35.927],"amps":[1.0,0.883,0.781,0.731]},{"pts":[[15.394,18.072,0.85],[11.548,10.876,0.85],[8.394,16.778,0.85],[5.241,10.876,0.85],[0.132,20.437,0.85]],"cum":[0.0,8.159,14.849,21.539,32.377],"amps":[1.0,0.883,0.781,0.69]},{"pts":[[15.394,18.072,0.85],[12.414,10.876,0.85],[9.97,16.778,0.85],[7.526,10.876,0.85],[5.082,16.778,0.85]],"cum":[0.0,7.789,14.175,20.561,26.947],"amps":[1.0,0.883,0.781,0.69]},{"pts":[[15.394,18.072,0.85],[13.211,10.876,0.85],[11.422,16.778,0.85],[9.632,10.876,0.85],[7.842,16.778,0.85]],"cum":[0.0,7.52,13.685,19.851,26.016],"amps":[1.0,0.883,0.781,0.69]},{"pts":[[15.394,18.072,0.85],[12.527,3.658,0.85],[11.353,9.56,0.85],[10.18,3.658,0.85],[9.006,9.56,0.85]],"cum":[0.0,14.697,20.712,26.728,32.744],"amps":[1.0,0.883,0.781,0.69]},{"pts":[[15.394,18.072,0.85],[13.614,-0.0,0.85],[13.384,2.342,0.85],[13.153,-0.0,0.85],[12.923,2.342,0.85]],"cum":[0.0,18.16,20.511,22.862,25.213],"amps":[1.0,0.937,0.828,0.776]},{"pts":[[15.394,18.072,0.85],[15.394,0.0,0.85],[15.394,20.437,0.85],[15.394,1.055,0.85]],"cum":[0.0,18.072,38.507,57.886],"amps":[1.0,0.937,0.884]},{"pts":[[15.394,18.072,0.85],[16.814,3.658,0.85],[17.395,9.56,0.85],[17.976,3.658,0.85],[18.557,9.56,0.85]],"cum":[0.0,14.484,20.413,26.341,32.27],"amps":[1.0,0.883,0.781,0.69]},{"pts":[[15.394,18.072,0.85],[16.826,10.876,0.85],[17.999,16.778,0.85],[19.173,10.876,0.85],[20.346,16.778,0.85]],"cum":[0.0,7.337,13.353,19.368,25.384],"amps":[1.0,0.883,0.781,0.69]},{"pts":[[15.394,18.072,0.85],[17.577,10.876,0.85],[19.367,16.778,0.85],[21.157,10.876,0.85],[22.946,16.778,0.85]],"cum":[0.0,7.52,13.685,19.851,26.016],"amps":[1.0,0.883,0.781,0.69]},{"pts":[[15.394,18.072,0.85],[18.375,10.876,0.85],[20.819,16.778,0.85],[23.263,10.876,0.85],[25.707,16.778,0.85]],"cum":[0.0,7.789,14.175,20.561,26.947],"amps":[1.0,0.883,0.781,0.69]},{"pts":[[15.394,18.072,0.85],[19.241,10.876,0.85],[22.394,16.778,0.85],[25.548,10.876,0.85],[30.233,19.644,0.85]],"cum":[0.0,8.159,14.849,21.539,31.479],"amps":[1.0,0.883,0.781,0.69]},{"pts":[[15.394,18.072,0.85],[20.202,10.876,0.85],[24.145,16.778,0.85],[30.233,7.664,0.85],[26.759,2.468,0.85]],"cum":[0.0,8.654,15.75,26.709,32.96],"amps":[1.0,0.883,0.781,0.727]},{"pts":[[15.394,18.072,0.85],[21.3,10.876,0.85],[26.142,16.778,0.85],[30.233,11.791,0.85],[23.557,3.658,0.85]],"cum":[0.0,9.309,16.942,23.391,33.912],"amps":[1.0,0.883,0.781,0.727]},{"pts":[[15.394,18.072,0.85],[22.59,10.876,0.85],[30.233,18.521,0.85],[28.316,20.437,0.85],[25.976,18.095,0.85]],"cum":[0.0,10.177,20.985,23.694,27.003],"amps":[1.0,0.883,0.823,0.776]},{"pts":[[15.394,18.072,0.85],[16.809,16.911,0.85],[9.454,10.876,0.85],[0.0,18.637,0.85],[2.195,20.437,0.85]],"cum":[0.0,1.831,11.343,23.573,26.41],"amps":[1.0,0.883,0.781,0.731]},{"pts":[[15.394,18.072,0.85],[16.809,17.127,0.85],[7.453,10.876,0.85],[0.0,15.858,0.85],[6.854,20.437,0.85]],"cum":[0.0,1.702,12.952,21.916,30.157],"amps":[1.0,0.883,0.781,0.731]},{"pts":[[15.394,18.072,0.85],[16.809,17.316,0.85],[4.76,10.876,0.85],[-0.0,13.422,0.85],[6.281,16.778,0.85]],"cum":[0.0,1.604,15.265,20.662,27.781],"amps":[1.0,0.883,0.781,0.731]},{"pts":[[15.394,18.072,0.85],[16.809,17.486,0.85],[0.0,10.524,0.85],[16.809,3.563,0.85],[8.206,0.0,0.85]],"cum":[0.0,1.532,19.724,37.916,47.225],"amps":[1.0,0.883,0.827,0.731]},{"pts":[[15.394,18.072,0.85],[16.809,17.643,0.85],[0.0,12.545,0.85],[5.502,10.876,0.85],[24.952,16.778,0.85]],"cum":[0.0,1.479,19.042,24.789,45.114],"amps":[1.0,0.883,0.827,0.731]},{"pts":[[15.394,18.072,0.85],[16.809,17.791,0.85],[13.424,17.118,0.85],[30.233,13.775,0.85],[13.424,10.432,0.85]],"cum":[0.0,1.443,4.892,22.029,39.165],"amps":[1.0,0.883,0.781,0.727]},{"pts":[[15.394,18.072,0.85],[16.809,17.933,0.85],[13.424,17.6,0.85],[16.809,17.266,0.85],[13.424,16.933,0.85]],"cum":[0.0,1.422,4.822,8.221,11.621],"amps":[1.0,0.883,0.781,0.69]}],"rays_3d":[{"pts":[[15.394,18.072,2.12],[16.924,18.072,10.671],[17.718,18.072,6.23],[18.512,18.072,10.671]],"cum":[0.0,8.687,13.197,17.706],"amps":[1.0,0.791,0.698]},{"pts":[[15.394,18.072,2.12],[13.393,19.906,10.671],[12.813,20.437,8.195],[10.895,18.677,-0.0]],"cum":[0.0,8.972,11.568,20.165],"amps":[1.0,0.791,0.746]},{"pts":[[15.394,18.072,2.12],[15.708,14.492,10.671],[16.101,10.025,0.0],[16.493,5.557,10.671]],"cum":[0.0,9.276,20.849,32.422],"amps":[1.0,0.791,0.745]},{"pts":[[15.394,18.072,2.12],[17.207,20.437,7.955],[18.051,19.334,10.671],[19.43,17.535,6.23]],"cum":[0.0,6.551,9.601,14.586],"amps":[1.0,0.943,0.746]},{"pts":[[15.394,18.072,2.12],[13.424,17.724,5.483],[16.466,17.186,10.671],[22.717,16.08,0.0]],"cum":[0.0,3.913,9.95,22.365],"amps":[1.0,0.883,0.698]},{"pts":[[15.394,18.072,2.12],[16.809,17.172,4.597],[13.339,14.966,10.671],[7.245,11.09,0.0]],"cum":[0.0,2.992,10.326,23.209],"amps":[1.0,0.883,0.698]},{"pts":[[15.394,18.072,2.12],[14.759,20.437,5.349],[13.711,16.538,10.671],[12.189,10.876,2.936]],"cum":[0.0,4.052,10.731,20.435],"amps":[1.0,0.943,0.746]},{"pts":[[15.394,18.072,2.12],[12.083,11.696,10.671],[7.951,3.741,0.0],[7.908,3.658,0.113]],"cum":[0.0,11.169,25.104,25.249],"amps":[1.0,0.791,0.745]},{"pts":[[15.394,18.072,2.12],[21.868,20.437,9.577],[22.818,20.088,10.671],[30.233,17.38,2.128]],"cum":[0.0,10.154,11.644,23.275],"amps":[1.0,0.943,0.746]},{"pts":[[15.394,18.072,2.12],[9.667,20.437,8.247],[7.401,19.499,10.671],[0.0,16.444,2.752]],"cum":[0.0,8.714,12.162,23.421],"amps":[1.0,0.943,0.746]},{"pts":[[15.394,18.072,2.12],[19.39,9.534,10.671],[22.14,3.658,4.784],[24.375,8.436,0.0]],"cum":[0.0,12.727,21.487,28.607],"amps":[1.0,0.791,0.698]},{"pts":[[15.394,18.072,2.12],[16.136,20.437,4.187],[18.462,13.019,10.671],[21.398,3.658,2.484]],"cum":[0.0,3.227,13.348,26.125],"amps":[1.0,0.943,0.746]},{"pts":[[15.394,18.072,2.12],[13.424,16.93,3.87],[21.082,12.494,10.671],[26.08,9.597,6.23]],"cum":[0.0,2.872,14.033,21.318],"amps":[1.0,0.883,0.698]},{"pts":[[15.394,18.072,2.12],[16.809,17.761,3.146],[13.424,17.017,5.601],[20.415,15.481,10.671]],"cum":[0.0,1.776,6.021,14.791],"amps":[1.0,0.883,0.781]},{"pts":[[15.394,18.072,2.12],[13.732,20.437,4.008],[12.087,18.095,5.876],[10.442,20.437,7.744]],"cum":[0.0,3.452,6.868,10.285],"amps":[1.0,0.943,0.834]},{"pts":[[15.394,18.072,2.12],[13.568,3.981,10.671],[13.052,0.0,8.253],[12.62,3.337,6.23]],"cum":[0.0,16.584,21.269,25.193],"amps":[1.0,0.791,0.741]},{"pts":[[15.394,18.072,2.12],[18.199,20.437,4.151],[20.976,18.095,6.161],[23.752,20.437,8.172]],"cum":[0.0,4.193,8.344,12.494],"amps":[1.0,0.943,0.834]},{"pts":[[15.394,18.072,2.12],[0.0,18.709,9.951],[1.416,18.767,10.671],[22.388,19.635,0.0]],"cum":[0.0,17.284,18.871,42.417],"amps":[1.0,0.937,0.74]},{"pts":[[15.394,18.072,2.12],[28.421,5.109,10.671],[30.233,3.306,9.479],[26.909,0.0,7.298]],"cum":[0.0,20.269,23.09,28.258],"amps":[1.0,0.791,0.736]},{"pts":[[15.394,18.072,2.12],[15.285,20.437,3.124],[14.463,2.669,10.671],[14.34,0.0,9.535]],"cum":[0.0,2.571,21.891,24.793],"amps":[1.0,0.943,0.746]},{"pts":[[15.394,18.072,2.12],[9.389,10.876,5.729],[1.413,20.437,10.523],[1.167,20.14,10.671]],"cum":[0.0,10.043,23.384,23.794],"amps":[1.0,0.883,0.834]},{"pts":[[15.394,18.072,2.12],[30.233,20.069,7.321],[27.498,20.437,8.278],[20.672,19.516,10.671]],"cum":[0.0,15.85,18.769,26.061],"amps":[1.0,0.932,0.879]},{"pts":[[15.394,18.072,2.12],[11.996,20.437,3.407],[8.633,18.095,4.68],[5.27,20.437,5.954]],"cum":[0.0,4.335,8.625,12.916],"amps":[1.0,0.943,0.834]},{"pts":[[15.394,18.072,2.12],[17.013,10.876,4.152],[18.34,16.778,5.818],[22.115,0.0,10.556]],"cum":[0.0,7.651,13.924,31.76],"amps":[1.0,0.883,0.781]},{"pts":[[15.394,18.072,2.12],[16.749,20.437,2.777],[18.09,18.095,3.427],[19.431,20.437,4.077]],"cum":[0.0,2.803,5.577,8.351],"amps":[1.0,0.943,0.834]},{"pts":[[15.394,18.072,2.12],[13.424,17.444,2.549],[30.233,12.082,6.209],[9.739,5.544,10.671]],"cum":[0.0,2.112,20.13,42.098],"amps":[1.0,0.883,0.823]},{"pts":[[15.394,18.072,2.12],[16.809,17.419,2.392],[0.0,9.653,5.622],[20.895,0.0,9.638]],"cum":[0.0,1.582,20.376,43.739],"amps":[1.0,0.883,0.827]},{"pts":[[15.394,18.072,2.12],[14.405,20.437,2.484],[13.424,18.091,2.845],[16.809,10.006,4.089]],"cum":[0.0,2.589,5.155,14.007],"amps":[1.0,0.943,0.834]},{"pts":[[15.394,18.072,2.12],[12.806,10.876,2.961],[10.684,16.778,3.651],[8.562,10.876,4.341]],"cum":[0.0,7.693,14.001,20.309],"amps":[1.0,0.883,0.781]},{"pts":[[15.394,18.072,2.12],[19.893,20.437,2.518],[24.345,18.095,2.912],[28.797,20.437,3.306]],"cum":[0.0,5.097,10.142,15.187],"amps":[1.0,0.943,0.834]},{"pts":[[15.394,18.072,2.12],[6.425,20.437,2.555],[0.0,18.741,2.867],[3.474,17.826,3.035]],"cum":[0.0,9.286,15.938,19.533],"amps":[1.0,0.943,0.884]},{"pts":[[15.394,18.072,2.12],[20.021,10.876,2.253],[23.815,16.778,2.363],[30.233,6.795,2.549]],"cum":[0.0,8.556,15.572,27.44],"amps":[1.0,0.883,0.781]},{"pts":[[15.394,18.072,2.12],[15.801,20.437,2.082],[17.443,10.876,1.931],[18.457,16.778,1.837]],"cum":[0.0,2.399,12.099,18.086],"amps":[1.0,0.943,0.834]},{"pts":[[15.394,18.072,2.12],[6.103,10.876,1.568],[0.0,15.605,1.206],[6.241,20.437,0.836]],"cum":[0.0,11.765,19.492,27.393],"amps":[1.0,0.883,0.827]},{"pts":[[15.394,18.072,2.12],[16.809,17.955,2.009],[13.424,17.675,1.742],[16.809,17.394,1.476]],"cum":[0.0,1.424,4.83,8.235],"amps":[1.0,0.883,0.781]},{"pts":[[15.394,18.072,2.12],[13.207,20.437,1.765],[11.042,18.095,1.415],[8.878,20.437,1.064]],"cum":[0.0,3.24,6.447,9.654],"amps":[1.0,0.943,0.834]},{"pts":[[15.394,18.072,2.12],[15.467,3.148,0.0],[15.482,-0.0,0.449],[15.582,20.437,3.352]],"cum":[0.0,15.074,18.254,38.894],"amps":[1.0,0.942,0.883]},{"pts":[[15.394,18.072,2.12],[17.539,20.437,1.563],[19.662,18.095,1.012],[21.784,20.437,0.46]],"cum":[0.0,3.24,6.447,9.654],"amps":[1.0,0.943,0.834]},{"pts":[[15.394,18.072,2.12],[13.424,17.89,1.709],[16.809,17.576,1.004],[13.424,17.263,0.3]],"cum":[0.0,2.021,5.491,8.961],"amps":[1.0,0.883,0.781]},{"pts":[[15.394,18.072,2.12],[16.809,16.998,1.692],[11.219,12.757,0.0],[8.741,10.876,0.752]],"cum":[0.0,1.827,9.044,12.244],"amps":[1.0,0.883,0.832]},{"pts":[[15.394,18.072,2.12],[14.964,20.437,1.458],[14.017,15.229,0.0],[13.225,10.876,1.221]],"cum":[0.0,2.493,7.98,12.57],"amps":[1.0,0.943,0.889]},{"pts":[[15.394,18.072,2.12],[11.763,12.301,0.0],[10.866,10.876,0.525],[7.153,16.778,2.693]],"cum":[0.0,7.14,8.904,16.204],"amps":[1.0,0.942,0.832]},{"pts":[[15.394,18.072,2.12],[21.28,19.685,0.0],[24.021,20.437,0.989],[30.233,18.732,3.227]],"cum":[0.0,6.46,9.469,16.288],"amps":[1.0,0.942,0.889]},{"pts":[[15.394,18.072,2.12],[10.787,20.437,0.126],[10.497,20.286,0.0],[6.228,18.095,1.85]],"cum":[0.0,5.549,5.899,11.041],"amps":[1.0,0.943,0.889]},{"pts":[[15.394,18.072,2.12],[17.131,13.388,0.0],[18.062,10.876,1.139],[20.249,16.778,3.809]],"cum":[0.0,5.427,8.337,15.173],"amps":[1.0,0.942,0.832]},{"pts":[[15.394,18.072,2.12],[16.357,20.437,0.932],[17.112,18.579,0.0],[17.309,18.095,0.246]],"cum":[0.0,2.815,5.025,5.602],"amps":[1.0,0.943,0.889]},{"pts":[[15.394,18.072,2.12],[13.424,17.139,1.011],[15.224,16.286,0.0],[30.233,9.173,8.445]],"cum":[0.0,2.446,4.678,23.31],"amps":[1.0,0.883,0.832]},{"pts":[[15.394,18.072,2.12],[16.809,17.636,1.3],[14.564,16.944,0.0],[0.0,12.454,8.44]],"cum":[0.0,1.693,4.376,21.796],"amps":[1.0,0.883,0.832]},{"pts":[[15.394,18.072,2.12],[14.009,20.437,0.471],[13.613,19.76,0.0],[12.637,18.095,1.163]],"cum":[0.0,3.198,4.111,6.364],"amps":[1.0,0.943,0.889]},{"pts":[[15.394,18.072,2.12],[14.713,14.899,0.0],[11.513,-0.0,9.956],[11.284,1.072,10.671]],"cum":[0.0,3.876,22.078,23.385],"amps":[1.0,0.942,0.883]},{"pts":[[15.394,18.072,2.12],[17.833,19.805,0.0],[18.723,20.437,0.775],[22.017,18.095,3.638]],"cum":[0.0,3.667,5.003,9.955],"amps":[1.0,0.942,0.889]},{"pts":[[15.394,18.072,2.12],[12.657,18.413,0.0],[-0.0,19.991,9.805],[1.12,20.13,10.671]],"cum":[0.0,3.479,19.566,20.987],"amps":[1.0,0.942,0.882]},{"pts":[[15.394,18.072,2.12],[17.041,16.138,0.0],[21.519,10.876,5.766],[25.33,15.355,10.671]],"cum":[0.0,3.309,12.307,19.963],"amps":[1.0,0.942,0.832]},{"pts":[[15.394,18.072,2.12],[15.479,20.408,-0.0],[15.48,20.437,0.028],[15.908,8.71,10.671]],"cum":[0.0,3.155,3.194,19.034],"amps":[1.0,0.942,0.889]},{"pts":[[15.394,18.072,2.12],[13.89,16.545,-0.0],[6.316,8.861,10.671],[-0.0,2.451,1.771]],"cum":[0.0,3.015,18.188,30.844],"amps":[1.0,0.942,0.745]},{"pts":[[15.394,18.072,2.12],[17.351,18.172,0.0],[27.199,18.676,10.671],[30.233,18.831,7.381]],"cum":[0.0,2.887,17.414,21.891],"amps":[1.0,0.942,0.745]},{"pts":[[15.394,18.072,2.12],[14.021,19.207,0.0],[12.533,20.437,2.3],[7.111,15.955,10.671]],"cum":[0.0,2.769,5.77,16.704],"amps":[1.0,0.942,0.889]},{"pts":[[15.394,18.072,2.12],[15.616,16.481,0.0],[16.734,8.47,10.671],[17.405,3.658,4.261]],"cum":[0.0,2.66,16.049,24.09],"amps":[1.0,0.942,0.745]},{"pts":[[15.394,18.072,2.12],[16.208,19.254,0.0],[17.022,20.437,2.123],[20.303,15.669,10.671]],"cum":[0.0,2.56,5.121,15.443],"amps":[1.0,0.942,0.889]},{"pts":[[15.394,18.072,2.12],[14.165,17.789,0.0],[13.424,17.619,1.28],[18.871,16.366,10.671]],"cum":[0.0,2.467,3.954,14.881],"amps":[1.0,0.942,0.832]},{"pts":[[15.394,18.072,2.12],[16.336,17.539,0.0],[16.809,17.271,1.067],[12.541,14.854,10.671]],"cum":[0.0,2.38,3.576,14.359],"amps":[1.0,0.942,0.832]},{"pts":[[15.394,18.072,2.12],[15.119,18.92,0.0],[14.627,20.437,3.796],[13.736,17.686,10.671]],"cum":[0.0,2.299,6.415,13.872],"amps":[1.0,0.942,0.889]},{"pts":[[15.394,18.072,2.12],[15.115,17.46,-0.0],[13.709,14.379,10.671],[12.304,11.297,-0.0]],"cum":[0.0,2.224,13.418,24.611],"amps":[1.0,0.942,0.745]},{"pts":[[15.394,18.072,2.12],[15.743,18.22,0.0],[17.5,18.966,10.671],[19.257,19.711,0.0]],"cum":[0.0,2.153,12.992,23.83],"amps":[1.0,0.942,0.745]}],"rir":{"is_real":true,"fs":16000,"t_ms":[0.0,0.188,0.375,0.625,0.812,1.062,1.25,1.5,1.688,1.875,2.125,2.312,2.562,2.75,3.0,3.188,3.375,3.625,3.812,4.062,4.25,4.5,4.688,4.875,5.125,5.312,5.562,5.75,6.0,6.188,6.375,6.625,6.812,7.062,7.25,7.5,7.688,7.875,8.125,8.312,8.562,8.75,9.0,9.188,9.375,9.625,9.812,10.062,10.25,10.5,10.812,11.062,11.25,11.5,11.688,11.938,12.125,12.312,12.562,12.75,13.0,13.188,13.438,13.625,13.812,14.062,14.25,14.5,14.688,14.938,15.125,15.312,15.562,15.75,16.0,16.188,16.438,16.625,16.812,17.062,17.25,17.5,17.688,17.938,18.125,18.312,18.562,18.75,19.0,19.188,19.438,19.625,19.812,20.062,20.25,20.5,20.688,20.938,21.125,21.312,21.562,21.75,22.0,22.188,22.438,22.625,22.812,23.062,23.25,23.5,23.688,23.938,24.125,24.312,24.562,24.75,25.0,25.188,25.438,25.625,25.812,26.062,26.25,26.5,26.688,26.938,27.125,27.312,27.562,27.75,28.0,28.188,28.438,28.625,28.812,29.062,29.25,29.5,29.688,29.938,30.125,30.312,30.562,30.75,31.0,31.188,31.438,31.625,31.812,32.062,32.25,32.5,32.688,32.938,33.125,33.312,33.562,33.75,34.0,34.188,34.438,34.625,34.812,35.062,35.25,35.5,35.688,35.938,36.125,36.312,36.562,36.75,37.0,37.188,37.438,37.625,37.812,38.062,38.25,38.5,38.688,38.938,39.125,39.312,39.562,39.75,40.0,40.188,40.438,40.625,40.875,41.062,41.25,41.5,41.688,41.938,42.125,42.375,42.562,42.75,43.0,43.188,43.438,43.625,43.875,44.062,44.25,44.5,44.688,44.938,45.125,45.375,45.562,45.75,46.0,46.188,46.438,46.625,46.875,47.062,47.25,47.5,47.688,47.938,48.125,48.375,48.562,48.75,49.0,49.188,49.438,49.625,49.875,50.062,50.25,50.5,50.688,50.938,51.125,51.375,51.562,51.75,52.0,52.188,52.438,52.625,52.875,53.062,53.25,53.5,53.688,53.938,54.125,54.375,54.562,54.75,55.0,55.188,55.438,55.625,55.875,56.062,56.25,56.5,56.688,56.938,57.125,57.375,57.562,57.75,58.0,58.188,58.438,58.625,58.875,59.062,59.25,59.5,59.688,59.938,60.125,60.375,60.562,60.75,61.0,61.188,61.438,61.625,61.688,61.938,62.125,62.312,62.562,62.75,63.0,63.25,63.437,63.625,63.812,64.062,64.25,64.5,64.875,65.062,65.25,65.5,65.688,65.75,66.0,66.188,66.438,66.625,66.812,67.062,67.438,67.625,67.875,68.062,68.25,68.5,68.688,68.938,69.125,69.375,69.562,69.75,70.0,70.062,70.25,70.5,70.688,70.938,71.125,71.312,71.562,71.75,72.0,72.188,72.562,72.688,72.812,73.062,73.25,73.625,73.875,74.062,74.25,74.5,74.688,74.938,75.125,75.375,75.562,75.75,75.812,76.125,76.312,76.562,76.812,77.0,77.25,77.5,77.562,77.938,78.062,78.312,78.562,78.688,78.938,79.062,79.438,79.5,79.75,80.0,80.125,80.5,80.625,80.75,81.0,81.375,81.5,81.812,81.875,82.125,82.438,82.562,82.688,83.0,83.312,83.375,83.562,83.75,84.0,84.188,84.562,84.812,85.0,85.188,85.438,85.625,85.875,86.062,86.312,86.5,86.688,86.938,87.125,87.375,87.562,87.812,88.0,88.188,88.438,88.5,88.688,89.062,89.312,89.5,89.688,89.938,90.125,90.188,90.438,90.625,90.875,91.188,91.438,91.625,91.875,92.062,92.312,92.5,92.688,92.938,93.125,93.375,93.562,93.625,93.875,94.062,94.25,94.625,94.875,95.062,95.312,95.375,95.688,95.812,96.062,96.375,96.5,96.75,96.875,97.188,97.438,97.625,97.875,98.062,98.312,98.5,98.688,98.938,99.062,99.375,99.438,99.812,99.875,100.062,100.438,100.5,100.812,100.938,101.312,101.5,101.562,101.875,102.0,102.188,102.562,102.688,102.875,103.062,103.375,103.625,103.812,103.938,104.188,104.5,104.562,104.75,105.0,105.188,105.438,105.625,105.875,106.062,106.25,106.5,106.688,106.938,107.125,107.375,107.562,107.75,108.0,108.188,108.438,108.625,108.875,109.062,109.25,109.5,109.688,109.938,110.125,110.375,110.562,110.75,111.0,111.188,111.438,111.625,111.875,112.062,112.25,112.5,112.688,112.938,113.125,113.375,113.562,113.75,114.0,114.188,114.438,114.625,114.875,115.062,115.25,115.5,115.688,115.938,116.125,116.5,116.688,116.938,117.125,117.188,117.562,117.625,117.938,118.062,118.312,118.625,118.688,119.062,119.312,119.375,119.688,119.812,120.0,120.188,120.438,120.625,121.0,121.25,121.375,121.5,121.75,122.0,122.312,122.375,122.75,122.812,123.125,123.188,123.5,123.812,123.938,124.062,124.312,124.625,124.812,125.062,125.125,125.438,125.75,125.875,126.125,126.25,126.438,126.812,126.875,127.25,127.312,127.5,127.812,127.938,128.188,128.5,128.562,128.812,129.125,129.375,129.5,129.812,129.875,130.25,130.312,130.625,130.875,131.0,131.25,131.5,131.562,131.938,132.0,132.312,132.5,132.688,132.875,133.062,133.312,133.562,133.875,133.938,134.312,134.438,134.562,134.938,135.0,135.375,135.438,135.625,135.875,136.125,136.312,136.5,136.875,137.062,137.125,137.375,137.562,137.812,138.125,138.312,138.438,138.75,139.0,139.188,139.375,139.625,139.688,140.0,140.188,140.375,140.625,140.875,141.125,141.188,141.562,141.625,142.0,142.125,142.438,142.562,142.75,142.938,143.125,143.5,143.562,143.875,144.0,144.375,144.562,144.688,144.875,145.125,145.438,145.625,145.688,145.938,146.25,146.375,146.75,146.875,147.125,147.188,147.438,147.625,148.0,148.062,148.438,148.625,148.875,149.062,149.312,149.5,149.75,149.938,150.125,150.375,150.562,150.812,151.0,151.25,151.438,151.625,151.875,152.062,152.312,152.5,152.75,152.938,153.125,153.375,153.562,153.812,154.0,154.25,154.438,154.625,154.875,155.062,155.312,155.5,155.75,155.938,156.125,156.375,156.562,156.812,157.0,157.25,157.438,157.625,157.875,158.062,158.312,158.5,158.75,158.938,159.125,159.375,159.562,159.812,160.0,160.25,160.438,160.688],"y":[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0001,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0003,-0.0002,-0.0002,-0.0002,-0.0002,-0.0002,-0.0005,-0.0006,-0.0005,-0.0003,-0.0001,-0.0001,-0.0001,-0.0002,-0.0002,-0.0003,-0.0004,-0.0005,-0.0007,-0.0011,-0.0013,-0.0014,-0.0014,-0.0013,0.0011,-0.1713,0.0016,-0.0008,-0.0019,0.0075,0.1695,0.0018,0.0028,0.0046,0.0065,0.0072,0.008,0.0104,0.073,0.312,0.011,0.0103,0.1535,0.0059,0.0033,0.0023,0.0013,0.0008,0.0009,0.0013,0.0013,0.0019,0.0028,0.1338,0.0027,0.0018,0.0013,0.0013,0.001,0.0006,0.0003,0.0001,0.0002,0.0002,0.0002,0.0002,0.0002,0.0002,0.0002,0.0002,0.0003,0.0003,0.0003,0.0003,0.0003,0.0003,0.0003,0.0003,0.0003,0.0004,0.0004,0.0004,0.0003,0.0003,0.0004,0.0004,0.0005,0.0005,0.0005,0.0005,0.0005,0.0005,0.0005,0.0005,0.0005,0.0005,0.0005,0.0005,0.0006,0.0006,0.0006,0.0007,0.0008,0.0008,0.0008,0.0008,0.0008,0.0007,0.0004,-0.0002,-0.0007,-0.0009,-0.0008,-0.001,-0.0012,-0.0848,0.0005,0.0004,0.0007,-0.0002,-0.0001,0.0002,0.0005,0.0008,0.0011,0.0014,0.0017,0.0019,0.002,0.0023,0.0024,0.0028,0.0023,0.1375,0.0139,-0.0041,-0.0199,-0.1541,-0.1496,-0.0127,-0.0085,-0.1378,-0.0207,-0.0079,-0.0067,-0.0071,-0.1076,-0.1038,-0.0044,-0.0048,-0.0038,-0.0027,-0.0602,-0.0033,-0.0007,0.0009,0.0009,0.0009,0.0009,0.0009,0.0009,0.0009,0.0009,0.0009,0.0009,0.0009,0.0008,0.0008,0.0008,0.0008,0.0008,0.0008,0.0008,0.0008,0.0008,0.0008,0.0008,0.0008,0.0008,0.0008,0.0008,0.0008,0.0007,0.0007,0.0007,0.0007,0.0007,0.0007,0.0007,0.0007,0.0007,0.0007,0.0007,0.0006,0.0006,0.0006,0.0006,0.0006,0.0006,0.0006,0.0006,0.0006,0.0006,0.0005,0.0005,0.0005,0.0005,0.0005,0.0005,0.0005,0.0005,0.0005,0.0007,0.0009,0.0035,0.0229,0.0048,0.0309,0.0345,0.0029,-0.0359,0.0008,0.0004,-0.0006,-0.0008,-0.001,-0.0023,-0.0477,-0.0012,-0.0005,0.0003,0.0003,0.0008,0.002,0.0413,0.0018,0.0004,-0.0001,-0.0004,-0.0005,-0.0327,-0.0043,-0.0011,-0.001,-0.0009,-0.0012,-0.0162,-0.0008,-0.0002,-0.0002,-0.0162,0.0215,0.0027,0.0005,0.0003,0.0006,0.002,0.0399,0.0011,-0.0044,-0.0444,0.0063,0.0469,0.0021,0.0493,0.0034,0.0018,0.0011,0.0012,0.0009,0.0007,0.0009,0.001,0.0015,0.0015,0.0529,0.008,0.0021,0.0035,0.0526,0.0518,-0.0499,-0.0062,-0.0014,-0.0005,-0.044,-0.0024,-0.0458,-0.0012,-0.0007,-0.0003,-0.0002,0.0348,0.0045,0.0013,0.0312,0.0012,0.0007,0.0006,0.0028,0.0207,-0.0017,0.0005,0.0126,0.0087,-0.0004,0.0006,0.0034,0.0235,0.027,0.0019,0.0014,0.0014,0.0397,0.0412,-0.0421,0.0006,-0.0375,-0.0012,0.0051,0.048,-0.0016,-0.0549,-0.001,-0.0008,-0.0007,0.0075,0.0584,0.0015,0.0016,0.0018,0.0021,0.0034,0.0534,0.0533,0.048,-0.0049,-0.0007,-0.0005,-0.0006,-0.0005,-0.0002,-0.0005,-0.0005,-0.0004,-0.0004,0.0006,0.0076,0.037,0.0015,-0.0326,-0.0052,-0.0598,-0.0336,-0.0081,-0.0294,-0.0016,-0.0011,0.015,0.002,-0.0006,-0.0008,-0.0008,-0.0008,-0.0008,-0.0008,-0.0008,-0.0008,-0.0008,-0.0008,-0.0008,-0.0008,-0.0008,-0.0008,-0.0008,-0.0009,-0.0009,-0.0009,-0.0009,-0.0009,-0.0009,-0.0009,-0.0009,-0.0009,-0.0009,-0.0009,-0.0009,-0.0009,-0.0009,-0.001,-0.001,-0.001,-0.001,-0.001,-0.001,-0.001,-0.001,-0.001,-0.001,-0.001,-0.0011,-0.0011,-0.0011,-0.0011,-0.0011,-0.0011,-0.0011,-0.0011,-0.0011,-0.0012,-0.0012,-0.0012,-0.0012,-0.0012,-0.0012,-0.0012,-0.0012,-0.0013],"edc_t_ms":[76.562,81.938,87.312,92.688,98.062,103.438,108.812,114.188,119.562,124.938,130.312,135.688,141.062,146.438,151.812,157.188,162.562,167.938,173.312,178.688,184.062,189.438,194.812,200.188,205.562,210.938,216.312,221.688,227.062,232.438,237.812,243.188,248.562,253.937,259.312,264.688,270.062,275.438,280.812,286.188,291.562,296.938,302.312,307.688,313.062,318.438,323.812,329.188,334.562,339.938,345.312,350.688,356.062,361.438,366.812,372.188,377.562,382.938,388.312,393.688,399.062,404.438,409.812,415.188,420.562,425.938,431.312,436.688,442.062,447.438,452.812,458.188,463.562,468.938,474.312,479.688,485.062,490.438,495.812,501.188,506.562,511.938,517.312,522.688,528.062,533.438,538.812,544.188,549.562,554.938,560.312,565.688,571.062,576.438,581.812,587.188,592.562,597.938,603.312,608.688,614.062,619.438,624.812,630.188,635.562,640.938,646.312,651.688,657.062,662.438,667.812,673.188,678.562,683.938,689.312,694.688,700.062,705.438,710.812,716.188,721.562,726.938,732.312,737.688,743.062,748.438,753.812,759.188,764.562,769.938,775.312,780.688,786.062,791.438,796.812,802.188,807.562,812.938,818.312,823.688,829.062,834.438,839.812,845.188,850.562,855.938,861.312,866.688,872.062,877.438,882.812,888.188,893.562,898.938,904.312,909.688,915.062,920.438,925.812,931.188,936.562,941.938,947.312,952.688,958.062,963.438,968.812,974.188,979.562,984.938,990.312,995.688,1001.062,1006.438,1011.812,1017.187,1022.562,1027.938,1033.312,1038.688,1044.062,1049.438,1054.812,1060.188,1065.562,1070.938,1076.312,1081.688,1087.062,1092.438,1097.812,1103.188,1108.562,1113.938,1119.312,1124.688,1130.062,1135.438,1140.812,1146.188,1151.562,1156.938,1162.312,1167.688,1173.062,1178.438,1183.812,1189.188,1194.562,1199.938,1205.312,1210.688,1216.062,1221.438,1226.812,1232.188,1237.562,1242.938,1248.312,1253.688,1259.062,1264.438,1269.812,1275.188,1280.562,1285.938,1291.312,1296.688,1302.062,1307.438,1312.812,1318.188,1323.562,1328.938,1334.312,1339.688,1345.062,1350.438,1355.812,1361.188,1366.562,1371.938,1377.312,1382.688,1388.062,1393.438,1398.812,1404.188,1409.562,1414.938,1420.312,1425.688,1431.062,1436.438,1441.812,1447.188,1452.562,1457.938,1463.312,1468.688,1474.062,1479.438,1484.812,1490.188,1495.562,1500.938,1506.312,1511.688,1517.062,1522.438,1527.812,1533.188,1538.562,1543.938,1549.312,1554.688,1560.062,1565.438,1570.812,1576.188,1581.562,1586.938,1592.312,1597.688,1603.062,1608.438,1613.812,1619.188,1624.562,1629.938,1635.312,1640.688,1646.062,1651.438,1656.812,1662.188,1667.562,1672.938,1678.312,1683.688,1689.062,1694.438,1699.812,1705.188,1710.562,1715.938,1721.312,1726.688,1732.062,1737.438,1742.812,1748.188,1753.562,1758.938,1764.312,1769.688,1775.062,1780.438,1785.812,1791.188,1796.562,1801.938,1807.312,1812.688,1818.062,1823.438,1828.812,1834.188,1839.562,1844.938,1850.312,1855.688,1861.062,1866.438,1871.812,1877.188,1882.562,1887.938,1893.312,1898.688,1904.062,1909.438,1914.812,1920.188,1925.562,1930.938,1936.312,1941.688,1947.062,1952.438,1957.812,1963.188,1968.562,1973.938,1979.312,1984.688,1990.062,1995.438,2000.812,2006.187,2011.563,2016.938,2022.312,2027.687,2033.063,2038.438,2043.812,2049.188,2054.562,2059.938,2065.312,2070.688,2076.062,2081.438,2086.812,2092.188,2097.562,2102.938,2108.312,2113.688,2119.062,2124.438,2129.812,2135.188,2140.562,2145.938,2151.312,2156.688,2162.062,2167.438,2172.812,2178.188,2183.562,2188.938,2194.312,2199.688,2205.062,2210.438,2215.812,2221.188,2226.562,2231.938,2237.312,2242.688,2248.062,2253.438,2258.812,2264.188,2269.562,2274.938,2280.312,2285.688,2291.062,2296.438,2301.812,2307.188,2312.562,2317.938,2323.312,2328.688,2334.062,2339.438,2344.812,2350.188,2355.562,2360.938,2366.312,2371.688,2377.062,2382.438,2387.812,2393.188,2398.562,2403.938,2409.312,2414.688,2420.062,2425.438,2430.812,2436.188,2441.562,2446.938,2452.312,2457.688,2463.062,2468.438,2473.812,2479.188,2484.562,2489.938,2495.312,2500.688,2506.062,2511.438,2516.812,2522.188,2527.562,2532.938,2538.312,2543.688,2549.062,2554.438,2559.812,2565.188,2570.562,2575.938,2581.312,2586.688,2592.062,2597.438,2602.812,2608.188,2613.562,2618.938,2624.312,2629.688,2635.062,2640.438,2645.812,2651.188,2656.562,2661.938,2667.312,2672.688,2678.062,2683.438,2688.812,2694.188,2699.562,2704.938,2710.312,2715.688,2721.062,2726.438,2731.812,2737.188,2742.562,2747.938,2753.312,2758.688,2764.062,2769.438,2774.812,2780.188,2785.562,2790.938,2796.312,2801.688,2807.062,2812.438,2817.812,2823.188,2828.562,2833.938,2839.312,2844.688,2850.062,2855.438,2860.812,2866.188,2871.562,2876.938,2882.312,2887.688,2893.062,2898.438,2903.812,2909.188,2914.562,2919.938,2925.312,2930.688,2936.062,2941.438,2946.812,2952.188,2957.562,2962.938,2968.312,2973.688,2979.062,2984.438,2989.812,2995.188,3000.562,3005.938,3011.312,3016.688,3022.062,3027.438,3032.812,3038.188,3043.562,3048.938,3054.312,3059.688,3065.062,3070.438,3075.812,3081.188,3086.562,3091.938,3097.312,3102.688,3108.062,3113.438,3118.812,3124.188,3129.562,3134.938,3140.312,3145.688,3151.062,3156.438,3161.812,3167.188,3172.562,3177.938,3183.312,3188.688,3194.062,3199.438,3204.812,3210.188,3215.562,3220.938,3226.312,3231.688,3237.062,3242.438,3247.812,3253.188,3258.562,3263.938,3269.312,3274.688,3280.062,3285.438,3290.812,3296.188,3301.562],"edc_db":[0.0,-0.42,-0.46,-0.46,-0.48,-0.73,-0.74,-0.74,-0.75,-0.76,-0.79,-0.83,-0.87,-0.91,-0.93,-0.93,-0.93,-0.93,-0.93,-0.93,-0.93,-0.96,-0.98,-1.59,-1.9,-2.05,-2.67,-2.69,-2.72,-2.72,-2.72,-2.78,-3.07,-3.39,-3.41,-3.41,-3.41,-3.41,-3.41,-3.42,-3.76,-3.79,-4.02,-4.37,-4.38,-4.41,-4.57,-4.8,-4.8,-4.81,-7.82,-8.64,-8.69,-8.72,-8.79,-8.8,-8.81,-8.81,-8.81,-8.81,-8.81,-8.81,-8.81,-8.81,-8.81,-8.81,-8.81,-9.23,-9.55,-9.55,-9.55,-9.94,-10.12,-10.12,-10.12,-10.81,-11.53,-11.54,-11.55,-11.55,-11.56,-11.58,-11.6,-12.39,-12.61,-12.73,-13.18,-14.06,-14.08,-14.08,-14.08,-14.08,-14.08,-14.08,-14.08,-14.08,-14.08,-14.1,-14.2,-14.37,-14.37,-14.37,-14.37,-14.37,-14.38,-14.39,-15.19,-15.23,-15.24,-15.24,-15.3,-15.47,-15.47,-15.47,-15.47,-15.48,-15.49,-15.52,-16.7,-16.75,-16.76,-16.77,-16.78,-16.78,-16.93,-16.94,-16.94,-16.94,-16.94,-16.95,-16.97,-16.99,-17.8,-18.16,-18.37,-18.49,-18.65,-19.34,-19.39,-19.39,-19.39,-19.39,-19.39,-19.39,-19.39,-19.39,-19.39,-19.39,-19.46,-19.69,-19.69,-19.75,-19.79,-19.79,-19.79,-19.79,-19.8,-20.05,-20.43,-20.43,-20.43,-20.43,-20.44,-20.44,-20.44,-20.44,-21.17,-21.3,-21.31,-21.32,-21.33,-21.48,-22.33,-22.61,-22.7,-22.72,-22.73,-22.74,-22.75,-22.77,-22.78,-23.03,-24.03,-24.17,-24.18,-24.19,-24.49,-25.18,-25.2,-25.2,-25.2,-25.2,-25.24,-25.34,-25.34,-25.34,-25.81,-25.82,-25.82,-25.83,-25.83,-25.84,-25.84,-25.84,-25.85,-26.09,-26.1,-26.18,-26.19,-26.2,-26.2,-26.2,-26.2,-26.2,-26.2,-26.2,-26.2,-26.46,-26.5,-26.52,-26.74,-26.92,-26.95,-26.97,-27.23,-27.8,-28.36,-28.49,-28.54,-28.8,-28.83,-28.83,-28.83,-28.83,-28.83,-28.83,-29.11,-29.93,-29.93,-29.93,-29.93,-29.93,-29.93,-29.93,-30.05,-30.19,-30.19,-30.19,-30.2,-30.2,-30.2,-30.2,-30.2,-30.2,-30.2,-30.24,-30.28,-30.28,-30.28,-30.28,-30.28,-30.28,-30.28,-30.28,-30.28,-30.28,-30.29,-30.35,-30.44,-30.45,-30.46,-30.46,-30.46,-30.47,-30.47,-30.47,-30.47,-30.47,-30.47,-30.47,-30.47,-30.47,-30.51,-30.55,-30.57,-30.61,-30.66,-32.0,-32.12,-32.19,-32.23,-32.26,-32.28,-32.29,-32.29,-32.29,-32.29,-32.29,-32.29,-32.29,-32.29,-32.29,-32.29,-32.3,-32.57,-32.94,-32.95,-33.34,-33.46,-33.49,-33.49,-33.51,-33.51,-33.51,-33.51,-33.51,-33.51,-33.52,-33.55,-33.59,-33.61,-33.84,-33.97,-34.01,-34.02,-34.03,-34.2,-34.38,-34.38,-34.38,-34.38,-35.23,-39.22,-39.22,-39.23,-39.23,-39.24,-39.24,-39.59,-39.69,-39.69,-39.69,-39.69,-39.69,-39.69,-39.69,-39.8,-40.37,-40.71,-40.72,-40.72,-40.73,-40.74,-40.74,-40.88,-41.43,-41.44,-41.44,-41.44,-41.44,-41.44,-41.45,-41.45,-41.45,-41.45,-41.56,-41.6,-41.61,-41.61,-41.64,-41.65,-41.65,-41.65,-41.72,-41.73,-41.74,-41.74,-41.75,-41.92,-41.92,-41.92,-42.08,-42.13,-42.13,-42.13,-42.13,-42.13,-42.13,-42.13,-42.13,-42.13,-42.13,-42.13,-42.13,-42.13,-42.13,-42.24,-42.31,-42.31,-42.31,-42.41,-42.41,-42.42,-42.44,-42.9,-42.91,-42.91,-42.92,-42.92,-42.92,-42.92,-42.92,-42.94,-43.01,-43.01,-43.02,-43.03,-43.03,-43.04,-43.17,-43.41,-43.41,-43.41,-43.41,-43.41,-43.41,-43.41,-43.42,-43.42,-43.42,-43.42,-43.42,-43.42,-43.49,-43.5,-43.51,-43.52,-43.56,-44.27,-44.35,-44.37,-44.38,-44.39,-44.4,-44.4,-44.4,-44.4,-44.4,-44.4,-44.4,-44.42,-44.62,-44.62,-44.62,-44.62,-44.69,-44.87,-44.88,-45.1,-45.16,-45.16,-45.16,-45.16,-45.16,-45.16,-45.16,-45.16,-45.16,-45.16,-45.16,-45.18,-45.18,-45.19,-45.26,-45.29,-45.29,-45.29,-45.29,-45.32,-45.54,-45.55,-45.88,-46.67,-53.72,-53.98,-54.16,-54.28,-54.37,-54.42,-54.45,-54.46,-54.46,-54.46,-54.48,-54.58,-54.67,-54.71,-54.71,-54.72,-54.73,-54.85,-55.35,-55.36,-55.37,-55.38,-55.38,-55.38,-55.38,-55.38,-55.39,-55.39,-55.48,-55.49,-55.51,-55.53,-55.73,-56.58,-56.6,-56.61,-56.62,-56.62,-56.62,-56.63,-56.63,-56.63,-56.63,-56.63,-56.63,-56.63,-56.63,-56.63,-56.93,-58.41,-58.42,-58.42,-58.43,-58.43,-58.43,-58.43,-58.43,-58.43,-58.44,-58.53,-58.77,-58.83,-58.91,-58.93,-58.95,-60.37,-60.82,-61.32,-61.32,-61.32,-61.33,-61.33,-61.33,-61.47,-62.67,-63.27,-63.3,-63.35,-63.4,-63.52,-64.94,-65.25,-65.31,-65.36,-65.39,-65.41,-65.42,-65.43,-65.44,-65.45,-65.56,-65.99,-66.0,-66.0,-66.0,-66.0,-66.0,-66.02,-66.04,-66.08,-75.03,-76.16,-76.4,-76.58,-76.69,-76.76,-76.8,-76.82,-76.84,-76.86,-76.88,-76.92,-76.97,-77.05,-77.15,-77.26,-78.65,-100.0],"rt60_s":2.986,"edt_s":2.124,"drr_db":-16.78,"c50_db":-6.28,"itd_us":[0.0,-562.8,2618.1,678.3],"ild_db":[-0.82,7.61,-32.23,-3.57]}};
+
+// --- Vector helpers ---
+const vSub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+const vAdd = (a, b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]];
+const vScale = (a, s) => [a[0]*s, a[1]*s, a[2]*s];
+const vDot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const vCross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const vNorm = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1e-12; return [a[0]/l, a[1]/l, a[2]/l]; };
+
+function hexToRgb(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex || "#94a3b8");
+  if (!m) return [148, 163, 184];
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+function shadeHex(hex, normal, alpha) {
+  const [r, g, b] = hexToRgb(hex);
+  const ld = vNorm([0.45, -0.55, 0.72]);
+  const ndotl = Math.abs(vDot(normal, ld));
+  const f = 0.62 + 0.38 * (0.35 + 0.65 * ndotl);
+  return `rgba(${Math.round(r*f)},${Math.round(g*f)},${Math.round(b*f)},${alpha.toFixed(3)})`;
+}
+
+// --- State ---
+const diag = Math.hypot(SCENE.dims[0], SCENE.dims[1], SCENE.dims[2]) || 5.0;
+const state = {
+  azim: -54 * Math.PI / 180,
+  elev: 26 * Math.PI / 180,
+  dist: diag * 1.55,
+  target: [...SCENE.center],
+  cutaway: "smart",
+  colorMode: "absorption",
+  showObs: true,
+  showPaths: true,
+  showWave: true,
+  showGrid: true,
+  playing: false,
+  speed: 0.35,
+  tMs: Math.min(SCENE.t_max_ms * 0.28, SCENE.t_max_ms),
+  selectedWallId: null,
+  hoverWallId: null,
+  lastTick: performance.now(),
+  projectedTris: [],
+};
+
+// --- Populate header & diagnostics ---
+document.getElementById("hdrTitle").textContent = SCENE.title;
+document.getElementById("hdrSub").textContent = SCENE.subtitle;
+const pillsEl = document.getElementById("hdrPills");
+const pills = [
+  `${SCENE.dims[0].toFixed(1)}×${SCENE.dims[1].toFixed(1)}×${SCENE.dims[2].toFixed(1)} m`,
+  `${SCENE.volume.toFixed(0)} m³`,
+  `${SCENE.mics.length} mic${SCENE.mics.length === 1 ? "" : "s"}`,
+];
+if (SCENE.n_obstacles > 0) pills.push(`${SCENE.n_obstacles} obstacles`);
+if (SCENE.rir.rt60_s !== null) pills.push(`RT60 ${SCENE.rir.rt60_s.toFixed(2)} s`);
+if (SCENE.rir.drr_db !== null) pills.push(`DRR ${SCENE.rir.drr_db >= 0 ? "+" : ""}${SCENE.rir.drr_db.toFixed(1)} dB`);
+pills.forEach(p => { const s = document.createElement("span"); s.className = "pill"; s.textContent = p; pillsEl.appendChild(s); });
+
+const acKV = document.getElementById("acKV");
+const acRows = [
+  ["Environment", SCENE.env_type],
+  ["Volume", `${SCENE.volume.toFixed(1)} m³`],
+  ["Surfaces", `${SCENE.walls.length}`],
+  ["RT60", SCENE.rir.rt60_s !== null ? `${SCENE.rir.rt60_s.toFixed(2)} s` : "N/A"],
+  ["EDT", SCENE.rir.edt_s !== null ? `${SCENE.rir.edt_s.toFixed(2)} s` : "N/A"],
+  ["DRR / C50", (SCENE.rir.drr_db !== null ? `${SCENE.rir.drr_db.toFixed(1)}` : "—") + " / " + (SCENE.rir.c50_db !== null ? `${SCENE.rir.c50_db.toFixed(1)} dB` : "—")],
+  ["RIR Source", SCENE.rir.is_real ? `Measured (${SCENE.rir.fs/1000} kHz)` : "Geometric echogram"],
+];
+if (SCENE.robot) acRows.push(["Robot", `${SCENE.robot.layout || "array"} (yaw ${SCENE.robot.yaw_deg}°)`]);
+acKV.innerHTML = acRows.map(([k, v]) => `<div class="k">${k}</div><div class="v">${v}</div>`).join("");
+
+if (SCENE.mics.length >= 2 && SCENE.rir.itd_us.length === SCENE.mics.length) {
+  let tbl = `<table class="mic-table"><thead><tr><th>Ch</th><th>ITD (µs)</th><th>ILD (dB)</th></tr></thead><tbody>`;
+  for (let i = 0; i < Math.min(SCENE.mics.length, 10); i++) {
+    tbl += `<tr><td>${SCENE.mics[i].label}</td><td>${SCENE.rir.itd_us[i].toFixed(0)}</td><td>${SCENE.rir.ild_db[i] >= 0 ? "+" : ""}${SCENE.rir.ild_db[i].toFixed(1)}</td></tr>`;
+  }
+  tbl += `</tbody></table>`;
+  document.getElementById("micTableWrap").innerHTML = tbl;
+}
+
+// --- 3D Camera & Projection ---
+const canvas3d = document.getElementById("gl3d");
+const ctx3d = canvas3d.getContext("2d");
+const rirCanvas = document.getElementById("rirCanvas");
+const rirCtx = rirCanvas.getContext("2d");
+const bandCanvas = document.getElementById("bandCanvas");
+const bandCtx = bandCanvas.getContext("2d");
+
+function getCamera() {
+  const ce = Math.cos(state.elev), se = Math.sin(state.elev);
+  const ca = Math.cos(state.azim), sa = Math.sin(state.azim);
+  const eyeDir = [ce * ca, ce * sa, se];
+  const eye = vAdd(state.target, vScale(eyeDir, state.dist));
+  const fwd = vScale(eyeDir, -1);
+  let right = vCross(fwd, [0, 0, 1]);
+  if (Math.hypot(right[0], right[1], right[2]) < 1e-6) right = [1, 0, 0];
+  right = vNorm(right);
+  const up = vNorm(vCross(right, fwd));
+  return { eye, eyeDir, fwd, right, up };
+}
+
+function projectPoint(p, cam, W, H, focal) {
+  const rel = vSub(p, cam.eye);
+  const z = vDot(rel, cam.fwd);
+  if (z <= 0.05) return null;
+  const x = vDot(rel, cam.right);
+  const y = vDot(rel, cam.up);
+  const scale = focal / z;
+  return [W * 0.5 + x * scale, H * 0.5 - y * scale, z];
+}
+
+function evalPolyline(pts, cum, dist) {
+  if (dist <= 0) return { pos: pts[0], seg: 0 };
+  const last = cum.length - 1;
+  if (dist >= cum[last]) return { pos: pts[last], seg: last - 1 };
+  let seg = 0;
+  while (seg < last - 1 && cum[seg + 1] < dist) seg++;
+  const denom = Math.max(cum[seg + 1] - cum[seg], 1e-6);
+  const f = (dist - cum[seg]) / denom;
+  return {
+    pos: [
+      pts[seg][0] + f * (pts[seg+1][0] - pts[seg][0]),
+      pts[seg][1] + f * (pts[seg+1][1] - pts[seg][1]),
+      pts[seg][2] + f * (pts[seg+1][2] - pts[seg][2]),
+    ],
+    seg,
+  };
+}
+
+function pointInTri2D(px, py, a, b, c) {
+  const d1 = (px - b[0]) * (a[1] - b[1]) - (a[0] - b[0]) * (py - b[1]);
+  const d2 = (px - c[0]) * (b[1] - c[1]) - (b[0] - c[0]) * (py - c[1]);
+  const d3 = (px - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (py - a[1]);
+  const hasNeg = (d1 < 0) || (d2 < 0) || (d3 < 0);
+  const hasPos = (d1 > 0) || (d2 > 0) || (d3 > 0);
+  return !(hasNeg && hasPos);
+}
+
+function render3D() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const W = canvas3d.clientWidth || 640;
+  const H = canvas3d.clientHeight || 420;
+  if (canvas3d.width !== Math.round(W * dpr) || canvas3d.height !== Math.round(H * dpr)) {
+    canvas3d.width = Math.round(W * dpr);
+    canvas3d.height = Math.round(H * dpr);
+  }
+  ctx3d.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const dark = document.body.classList.contains("dark");
+  ctx3d.fillStyle = dark ? "#0f172a" : "#ffffff";
+  ctx3d.fillRect(0, 0, W, H);
+
+  const cam = getCamera();
+  const focal = Math.min(W, H) * 1.12;
+  const activeId = state.selectedWallId !== null ? state.selectedWallId : state.hoverWallId;
+
+  // Floor metric grid
+  if (state.showGrid) {
+    const z0 = SCENE.bbox[0][2];
+    const x0 = Math.floor(SCENE.bbox[0][0]), x1 = Math.ceil(SCENE.bbox[1][0]);
+    const y0 = Math.floor(SCENE.bbox[0][1]), y1 = Math.ceil(SCENE.bbox[1][1]);
+    const gStep = Math.max(1, Math.round(Math.max(x1 - x0, y1 - y0) / 12));
+    ctx3d.strokeStyle = dark ? "rgba(148,163,184,0.14)" : "rgba(148,163,184,0.28)";
+    ctx3d.lineWidth = 0.8;
+    ctx3d.beginPath();
+    for (let x = x0; x <= x1; x += gStep) {
+      const a = projectPoint([x, y0, z0], cam, W, H, focal);
+      const b = projectPoint([x, y1, z0], cam, W, H, focal);
+      if (a && b) { ctx3d.moveTo(a[0], a[1]); ctx3d.lineTo(b[0], b[1]); }
+    }
+    for (let y = y0; y <= y1; y += gStep) {
+      const a = projectPoint([x0, y, z0], cam, W, H, focal);
+      const b = projectPoint([x1, y, z0], cam, W, H, focal);
+      if (a && b) { ctx3d.moveTo(a[0], a[1]); ctx3d.lineTo(b[0], b[1]); }
+    }
+    ctx3d.stroke();
+  }
+
+  // Collect & Z-sort triangles
+  const drawTris = [];
+  const frontWireWalls = [];
+  const hitTris = [];
+
+  for (const w of SCENE.walls) {
+    if (w.is_obstacle && !state.showObs) continue;
+    const isFrontShell = w.is_shell && (vDot(w.normal, cam.eyeDir) > 0.10);
+    if (w.role === "open_boundary" || (w.is_shell && state.cutaway === "wire") || (isFrontShell && state.cutaway === "smart")) {
+      frontWireWalls.push(w);
+      continue;
+    }
+    const baseHex = state.colorMode === "absorption" ? w.col_abs : w.col_role;
+    const alpha = w.is_obstacle ? 0.88 : (w.role === "floor" ? 0.78 : (state.cutaway === "solid" && isFrontShell ? 0.32 : 0.62));
+    const fill = shadeHex(baseHex, w.normal, alpha);
+    const isSel = (w.id === activeId);
+
+    const projV = w.vertices.map(v => projectPoint(v, cam, W, H, focal));
+    for (const tri of w.triangles) {
+      const pa = projV[tri[0]], pb = projV[tri[1]], pc = projV[tri[2]];
+      if (!pa || !pb || !pc) continue;
+      const depth = (pa[2] + pb[2] + pc[2]) / 3;
+      const item = { w, pa, pb, pc, depth, fill, isSel };
+      drawTris.push(item);
+      hitTris.push(item);
+    }
+  }
+
+  drawTris.sort((a, b) => b.depth - a.depth);
+  state.projectedTris = hitTris.sort((a, b) => a.depth - b.depth);
+
+  // Paint sorted triangles
+  for (const t of drawTris) {
+    ctx3d.beginPath();
+    ctx3d.moveTo(t.pa[0], t.pa[1]);
+    ctx3d.lineTo(t.pb[0], t.pb[1]);
+    ctx3d.lineTo(t.pc[0], t.pc[1]);
+    ctx3d.closePath();
+    ctx3d.fillStyle = t.isSel ? "rgba(13,148,136,0.48)" : t.fill;
+    ctx3d.fill();
+    if (t.w.is_obstacle || t.isSel) {
+      ctx3d.strokeStyle = t.isSel ? "#0d9488" : (dark ? "rgba(15,23,42,0.75)" : t.w.edge_col);
+      ctx3d.lineWidth = t.isSel ? 1.8 : 0.6;
+      ctx3d.stroke();
+    }
+  }
+
+  // Crisp outer polygon edges for back shell walls
+  for (const w of SCENE.walls) {
+    if (!w.is_shell || w.role === "open_boundary") continue;
+    const isFront = vDot(w.normal, cam.eyeDir) > 0.10;
+    if (state.cutaway === "smart" && isFront) continue;
+    if (state.cutaway === "wire") continue;
+    const pts = w.vertices.map(v => projectPoint(v, cam, W, H, focal));
+    if (pts.some(p => !p)) continue;
+    ctx3d.beginPath();
+    pts.forEach((p, idx) => idx === 0 ? ctx3d.moveTo(p[0], p[1]) : ctx3d.lineTo(p[0], p[1]));
+    ctx3d.closePath();
+    ctx3d.strokeStyle = (w.id === activeId) ? "#0d9488" : (dark ? "rgba(148,163,184,0.48)" : "rgba(51,65,85,0.52)");
+    ctx3d.lineWidth = (w.id === activeId) ? 2.2 : 1.0;
+    ctx3d.stroke();
+  }
+
+  // Front cutaway & open boundary subtle outlines
+  for (const w of frontWireWalls) {
+    const pts = w.vertices.map(v => projectPoint(v, cam, W, H, focal));
+    if (pts.some(p => !p)) continue;
+    ctx3d.beginPath();
+    pts.forEach((p, idx) => idx === 0 ? ctx3d.moveTo(p[0], p[1]) : ctx3d.lineTo(p[0], p[1]));
+    ctx3d.closePath();
+    if (w.role === "open_boundary") {
+      ctx3d.setLineDash([5, 4]);
+      ctx3d.strokeStyle = "rgba(2,132,199,0.55)";
+      ctx3d.lineWidth = 1.2;
+    } else {
+      ctx3d.setLineDash(state.cutaway === "wire" ? [] : [3, 4]);
+      ctx3d.strokeStyle = dark ? "rgba(148,163,184,0.28)" : "rgba(100,116,139,0.32)";
+      ctx3d.lineWidth = 0.85;
+    }
+    ctx3d.stroke();
+    ctx3d.setLineDash([]);
+  }
+
+  // Current acoustic propagation distance
+  const dNow = SCENE.sound_speed * (state.tMs / 1000.0);
+  const orderCols = ["#dc2626", "#ea580c", "#0284c7", "#7c3aed"];
+
+  // Animated 3D wavefront rays & expanding direct ring
+  if (state.showWave && dNow > 0.005) {
+    const tailM = Math.max(diag * 0.08, 0.4);
+    const drawRaySet = (rays, isRing) => {
+      const directRingPts = [];
+      for (const r of rays) {
+        if (dNow > r.cum[r.cum.length - 1]) { directRingPts.push(null); continue; }
+        const ev = evalPolyline(r.pts, r.cum, dNow);
+        if (isRing && ev.seg === 0) directRingPts.push(ev.pos);
+        else directRingPts.push(null);
+        const dBack = Math.max(dNow - tailM, r.cum[ev.seg]);
+        const evB = evalPolyline(r.pts, r.cum, dBack);
+        const pA = projectPoint(evB.pos, cam, W, H, focal);
+        const pB = projectPoint(ev.pos, cam, W, H, focal);
+        if (pA && pB) {
+          const amp = r.amps[Math.min(ev.seg, r.amps.length - 1)] || 0.5;
+          const [rr, gg, bb] = hexToRgb(orderCols[Math.min(ev.seg, 3)]);
+          const al = Math.min(0.9, Math.max(0.15, (isRing ? 0.78 : 0.46) * amp));
+          ctx3d.strokeStyle = `rgba(${rr},${gg},${bb},${al.toFixed(2)})`;
+          ctx3d.lineWidth = ev.seg === 0 ? (isRing ? 1.5 : 1.1) : 1.25;
+          ctx3d.beginPath(); ctx3d.moveTo(pA[0], pA[1]); ctx3d.lineTo(pB[0], pB[1]); ctx3d.stroke();
+          ctx3d.fillStyle = `rgba(${rr},${gg},${bb},${Math.min(0.95, al + 0.15).toFixed(2)})`;
+          ctx3d.beginPath(); ctx3d.arc(pB[0], pB[1], isRing ? 2.4 : 1.9, 0, Math.PI * 2); ctx3d.fill();
+        }
+      }
+      if (isRing) {
+        ctx3d.strokeStyle = "rgba(220,38,38,0.86)";
+        ctx3d.lineWidth = 2.2;
+        const maxGap = Math.max(2 * Math.PI * dNow / Math.max(rays.length, 8) * 2.2, 0.3);
+        for (let i = 0; i < directRingPts.length; i++) {
+          const a = directRingPts[i], b = directRingPts[(i + 1) % directRingPts.length];
+          if (!a || !b) continue;
+          if (Math.hypot(b[0]-a[0], b[1]-a[1], b[2]-a[2]) > maxGap) continue;
+          const pa = projectPoint(a, cam, W, H, focal), pb = projectPoint(b, cam, W, H, focal);
+          if (pa && pb) { ctx3d.beginPath(); ctx3d.moveTo(pa[0], pa[1]); ctx3d.lineTo(pb[0], pb[1]); ctx3d.stroke(); }
+        }
+      }
+    };
+    drawRaySet(SCENE.rays_3d, false);
+    drawRaySet(SCENE.rays_ring, true);
+  }
+
+  // Specular paths (progressive illumination with dNow)
+  if (state.showPaths) {
+    for (const p of SCENE.paths) {
+      const col = orderCols[Math.min(p.order, 3)];
+      const maxD = state.showWave && dNow > 0.005 ? Math.min(dNow, p.cum[p.cum.length - 1]) : p.cum[p.cum.length - 1];
+      ctx3d.strokeStyle = col;
+      ctx3d.globalAlpha = p.order === 0 ? 0.90 : (p.order === 1 ? 0.65 : 0.38);
+      ctx3d.lineWidth = p.order === 0 ? 2.1 : (p.order === 1 ? 1.35 : 0.9);
+      if (p.occluded) ctx3d.setLineDash([5, 4]);
+      ctx3d.beginPath();
+      let started = false;
+      for (let k = 0; k < p.pts.length - 1; k++) {
+        if (maxD <= p.cum[k]) break;
+        const p0 = p.pts[k];
+        const segEnd = (maxD >= p.cum[k + 1]) ? p.pts[k + 1] : evalPolyline(p.pts, p.cum, maxD).pos;
+        const a = projectPoint(p0, cam, W, H, focal);
+        const b = projectPoint(segEnd, cam, W, H, focal);
+        if (a && b) {
+          if (!started) { ctx3d.moveTo(a[0], a[1]); started = true; }
+          ctx3d.lineTo(b[0], b[1]);
+        }
+      }
+      ctx3d.stroke();
+      ctx3d.setLineDash([]);
+      ctx3d.globalAlpha = 1.0;
+    }
+  }
+
+  // Draw sources & elevation stems
+  const zMin = SCENE.bbox[0][2];
+  for (const s of SCENE.sources) {
+    const pb = projectPoint([s.pos[0], s.pos[1], zMin], cam, W, H, focal);
+    const pt = projectPoint(s.pos, cam, W, H, focal);
+    if (pb && pt) {
+      ctx3d.strokeStyle = s.color; ctx3d.globalAlpha = 0.45; ctx3d.setLineDash([2, 3]); ctx3d.lineWidth = 1;
+      ctx3d.beginPath(); ctx3d.moveTo(pb[0], pb[1]); ctx3d.lineTo(pt[0], pt[1]); ctx3d.stroke();
+      ctx3d.setLineDash([]); ctx3d.globalAlpha = 1;
+    }
+    if (pt) {
+      ctx3d.fillStyle = s.color; ctx3d.strokeStyle = "#fff"; ctx3d.lineWidth = 1.5;
+      ctx3d.beginPath(); ctx3d.arc(pt[0], pt[1], s.role === "event" ? 7 : 5.5, 0, Math.PI * 2); ctx3d.fill(); ctx3d.stroke();
+      ctx3d.fillStyle = dark ? "#f8fafc" : "#0f172a"; ctx3d.font = "bold 11px sans-serif";
+      ctx3d.fillText(s.name, pt[0] + 9, pt[1] + 4);
+    }
+  }
+
+  // Draw microphones + live arrival pulse
+  const tSec = state.tMs / 1000.0;
+  for (let i = 0; i < SCENE.mics.length; i++) {
+    const m = SCENE.mics[i];
+    const pt = projectPoint(m.pos, cam, W, H, focal);
+    if (!pt) continue;
+    // Arrival pulse ring
+    if (state.showWave) {
+      const dp = SCENE.paths.find(p => p.order === 0 && p.mic === i);
+      if (dp && tSec >= dp.t_arr && tSec <= dp.t_arr + 0.018) {
+        const frac = (tSec - dp.t_arr) / 0.018;
+        ctx3d.strokeStyle = `rgba(13,148,136,${(1 - frac).toFixed(2)})`;
+        ctx3d.lineWidth = 2.2;
+        ctx3d.beginPath(); ctx3d.arc(pt[0], pt[1], 6 + 18 * frac, 0, Math.PI * 2); ctx3d.stroke();
+      }
+    }
+    ctx3d.fillStyle = "#0d9488"; ctx3d.strokeStyle = "#fff"; ctx3d.lineWidth = 1.4;
+    ctx3d.beginPath(); ctx3d.arc(pt[0], pt[1], 4.8, 0, Math.PI * 2); ctx3d.fill(); ctx3d.stroke();
+    if (SCENE.mics.length <= 8) {
+      ctx3d.fillStyle = dark ? "#5eead4" : "#0f766e"; ctx3d.font = "bold 10px sans-serif";
+      ctx3d.fillText(m.label, pt[0] + 7, pt[1] - 5);
+    }
+  }
+
+  const azDeg = ((state.azim * 180 / Math.PI) % 360 + 360) % 360;
+  const elDeg = state.elev * 180 / Math.PI;
+  document.getElementById("viewHud").textContent = `Azim ${azDeg.toFixed(0)}° · Elev ${elDeg.toFixed(0)}°`;
+}
+
+// --- Synced RIR Waveform & EDC Canvas ---
+function renderRIR() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const W = rirCanvas.clientWidth || 640;
+  const H = rirCanvas.clientHeight || 135;
+  if (rirCanvas.width !== Math.round(W * dpr) || rirCanvas.height !== Math.round(H * dpr)) {
+    rirCanvas.width = Math.round(W * dpr);
+    rirCanvas.height = Math.round(H * dpr);
+  }
+  rirCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const dark = document.body.classList.contains("dark");
+  rirCtx.fillStyle = dark ? "#0f172a" : "#ffffff";
+  rirCtx.fillRect(0, 0, W, H);
+
+  const padL = 44, padR = 46, padT = 16, padB = 22;
+  const plotW = Math.max(W - padL - padR, 40);
+  const plotH = Math.max(H - padT - padB, 30);
+  const tMax = Math.max(SCENE.t_max_ms, 1.0);
+  const xOf = (t) => padL + (Math.max(0, Math.min(t, tMax)) / tMax) * plotW;
+
+  // Grid & axes
+  rirCtx.strokeStyle = dark ? "#1e293b" : "#e2e8f0";
+  rirCtx.lineWidth = 1;
+  rirCtx.beginPath();
+  rirCtx.moveTo(padL, padT + plotH * 0.5); rirCtx.lineTo(padL + plotW, padT + plotH * 0.5);
+  for (let i = 0; i <= 5; i++) {
+    const gx = padL + (plotW * i) / 5;
+    rirCtx.moveTo(gx, padT); rirCtx.lineTo(gx, padT + plotH);
+  }
+  rirCtx.stroke();
+
+  // Waveform (dim future, bright arrived)
+  const wvT = SCENE.rir.t_ms, wvY = SCENE.rir.y;
+  const drawWv = (maxT, col, lw) => {
+    rirCtx.strokeStyle = col; rirCtx.lineWidth = lw;
+    rirCtx.beginPath();
+    let started = false;
+    for (let i = 0; i < wvT.length; i++) {
+      if (wvT[i] < 0 || wvT[i] > maxT) continue;
+      const x = xOf(wvT[i]);
+      const y = padT + plotH * (0.5 - 0.45 * wvY[i]);
+      if (!started) { rirCtx.moveTo(x, y); started = true; } else rirCtx.lineTo(x, y);
+    }
+    rirCtx.stroke();
+  };
+  drawWv(tMax, dark ? "#334155" : "#cbd5e1", 1.0);
+  drawWv(state.tMs, "#0d9488", 1.35);
+
+  // Schroeder EDC overlay (right axis 0 to -60 dB)
+  const eT = SCENE.rir.edc_t_ms, eY = SCENE.rir.edc_db;
+  rirCtx.strokeStyle = "rgba(234,88,12,0.75)";
+  rirCtx.lineWidth = 1.4;
+  rirCtx.beginPath();
+  let eStart = false;
+  for (let i = 0; i < eT.length; i++) {
+    if (eT[i] < 0 || eT[i] > tMax) continue;
+    const x = xOf(eT[i]);
+    const y = padT + plotH * (Math.min(60, Math.max(0, -eY[i])) / 60.0);
+    if (!eStart) { rirCtx.moveTo(x, y); eStart = true; } else rirCtx.lineTo(x, y);
+  }
+  rirCtx.stroke();
+
+  // Active time cursor
+  const cx = xOf(state.tMs);
+  rirCtx.strokeStyle = "#dc2626";
+  rirCtx.lineWidth = 1.8;
+  rirCtx.beginPath(); rirCtx.moveTo(cx, padT); rirCtx.lineTo(cx, padT + plotH); rirCtx.stroke();
+
+  // Axis labels
+  rirCtx.fillStyle = dark ? "#94a3b8" : "#64748b";
+  rirCtx.font = "10.5px sans-serif";
+  rirCtx.textAlign = "center";
+  for (let i = 0; i <= 5; i++) {
+    const tv = (tMax * i) / 5;
+    rirCtx.fillText(`${tv.toFixed(0)} ms`, padL + (plotW * i) / 5, H - 6);
+  }
+  rirCtx.textAlign = "right";
+  rirCtx.fillText("+1", padL - 5, padT + 8);
+  rirCtx.fillText("0", padL - 5, padT + plotH * 0.5 + 3);
+  rirCtx.fillText("-1", padL - 5, padT + plotH);
+  rirCtx.textAlign = "left";
+  rirCtx.fillStyle = "#ea580c";
+  rirCtx.fillText("0 dB", padL + plotW + 4, padT + 8);
+  rirCtx.fillText("-60 dB", padL + plotW + 4, padT + plotH);
+  rirCtx.fillStyle = dark ? "#cbd5e1" : "#334155";
+  rirCtx.font = "bold 10.5px sans-serif";
+  rirCtx.fillText("RIR Waveform (teal) + Schroeder EDC (orange) — click/drag to scrub", padL, 11);
+
+  const rM = SCENE.sound_speed * state.tMs / 1000.0;
+  document.getElementById("timeReadout").textContent = `t = ${state.tMs.toFixed(1)} ms · r = ${rM.toFixed(2)} m`;
+}
+
+// --- Material Inspector ---
+function updateInspector(wallId) {
+  const empty = document.getElementById("inspEmpty");
+  const body = document.getElementById("inspBody");
+  const w = SCENE.walls.find(x => x.id === wallId);
+  if (!w) { empty.style.display = "block"; body.style.display = "none"; return; }
+  empty.style.display = "none"; body.style.display = "block";
+  document.getElementById("inspKV").innerHTML = [
+    ["Name", w.name],
+    ["Role / Group", `${w.role} (${w.group})`],
+    ["Material", w.material],
+    ["Area", `${w.area.toFixed(2)} m²`],
+    ["Mean α / s", `${w.mean_alpha.toFixed(2)} / ${w.mean_scatter.toFixed(2)}`],
+  ].map(([k, v]) => `<div class="k">${k}</div><div class="v">${v}</div>`).join("");
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const W = bandCanvas.clientWidth || 260, H = bandCanvas.clientHeight || 76;
+  bandCanvas.width = Math.round(W * dpr); bandCanvas.height = Math.round(H * dpr);
+  bandCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const dark = document.body.classList.contains("dark");
+  bandCtx.clearRect(0, 0, W, H);
+  const bands = w.alpha_bands.length ? w.alpha_bands : [w.mean_alpha];
+  const freqs = SCENE.octave_freqs;
+  const padL = 24, padB = 18, padT = 10, padR = 8;
+  const bw = (W - padL - padR) / bands.length;
+  for (let i = 0; i < bands.length; i++) {
+    const val = Math.max(0, Math.min(1, bands[i]));
+    const bh = val * (H - padT - padB);
+    const x = padL + i * bw + 3;
+    bandCtx.fillStyle = "#0d9488";
+    bandCtx.fillRect(x, H - padB - bh, Math.max(bw - 6, 4), bh);
+    bandCtx.fillStyle = dark ? "#94a3b8" : "#64748b";
+    bandCtx.font = "9px sans-serif"; bandCtx.textAlign = "center";
+    const fl = i < freqs.length ? (freqs[i] >= 1000 ? `${freqs[i]/1000}k` : `${freqs[i]}`) : `b${i+1}`;
+    bandCtx.fillText(fl, x + (bw - 6) * 0.5, H - 5);
+  }
+  bandCtx.fillStyle = dark ? "#94a3b8" : "#64748b";
+  bandCtx.font = "9px sans-serif"; bandCtx.textAlign = "right";
+  bandCtx.fillText("1.0", padL - 3, padT + 4);
+  bandCtx.fillText("0.0", padL - 3, H - padB);
+}
+
+// --- Mouse & Touch Interactions ---
+let dragMode = null, lastX = 0, lastY = 0, moved = false;
+canvas3d.addEventListener("pointerdown", e => {
+  canvas3d.setPointerCapture(e.pointerId);
+  dragMode = (e.shiftKey || e.button === 2) ? "pan" : "orbit";
+  lastX = e.clientX; lastY = e.clientY; moved = false;
+});
+canvas3d.addEventListener("contextmenu", e => e.preventDefault());
+canvas3d.addEventListener("pointermove", e => {
+  const rect = canvas3d.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  if (dragMode) {
+    const dx = e.clientX - lastX, dy = e.clientY - lastY;
+    if (Math.hypot(dx, dy) > 2) moved = true;
+    lastX = e.clientX; lastY = e.clientY;
+    if (dragMode === "orbit") {
+      state.azim -= dx * 0.0085;
+      state.elev = Math.max(-1.48, Math.min(1.48, state.elev + dy * 0.0085));
+    } else {
+      const cam = getCamera();
+      const s = state.dist * 0.0016;
+      state.target = vAdd(state.target, vAdd(vScale(cam.right, -dx * s), vScale(cam.up, dy * s)));
+    }
+    render3D();
+    return;
+  }
+  // Hover hit-test
+  let hit = null;
+  for (const t of state.projectedTris) {
+    if (pointInTri2D(mx, my, t.pa, t.pb, t.pc)) { hit = t.w.id; break; }
+  }
+  if (hit !== state.hoverWallId) {
+    state.hoverWallId = hit;
+    if (state.selectedWallId === null) updateInspector(hit);
+    render3D();
+  }
+});
+canvas3d.addEventListener("pointerup", e => {
+  if (!moved && dragMode === "orbit") {
+    const rect = canvas3d.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    let hit = null;
+    for (const t of state.projectedTris) {
+      if (pointInTri2D(mx, my, t.pa, t.pb, t.pc)) { hit = t.w.id; break; }
+    }
+    state.selectedWallId = (hit === state.selectedWallId) ? null : hit;
+    updateInspector(state.selectedWallId !== null ? state.selectedWallId : state.hoverWallId);
+    render3D();
+  }
+  dragMode = null;
+});
+canvas3d.addEventListener("wheel", e => {
+  e.preventDefault();
+  const factor = Math.exp(e.deltaY * 0.0012);
+  state.dist = Math.max(diag * 0.18, Math.min(diag * 6.0, state.dist * factor));
+  render3D();
+}, { passive: false });
+
+// Camera view presets
+document.querySelectorAll("[data-view]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const v = btn.dataset.view;
+    state.target = [...SCENE.center];
+    state.dist = diag * 1.55;
+    if (v === "iso") { state.azim = -54 * Math.PI / 180; state.elev = 26 * Math.PI / 180; }
+    else if (v === "top") { state.azim = -90 * Math.PI / 180; state.elev = 88 * Math.PI / 180; }
+    else if (v === "front") { state.azim = -90 * Math.PI / 180; state.elev = 5 * Math.PI / 180; }
+    else if (v === "side") { state.azim = 0; state.elev = 5 * Math.PI / 180; }
+    else if (v === "robot") {
+      if (SCENE.robot) {
+        state.target = [SCENE.robot.center[0], SCENE.robot.center[1], SCENE.robot.lwh[2] * 0.5];
+        state.dist = Math.max(SCENE.robot.lwh[0], SCENE.robot.lwh[1], 0.5) * 3.2;
+      } else if (SCENE.mics.length > 0) {
+        const mc = [0, 0, 0];
+        SCENE.mics.forEach(m => { mc[0]+=m.pos[0]; mc[1]+=m.pos[1]; mc[2]+=m.pos[2]; });
+        state.target = mc.map(x => x / SCENE.mics.length);
+        state.dist = Math.max(diag * 0.35, 1.5);
+      }
+      state.azim = -48 * Math.PI / 180; state.elev = 32 * Math.PI / 180;
+    }
+    render3D();
+  });
+});
+
+// Controls & Time Scrubber
+const slider = document.getElementById("timeSlider");
+const btnPlay = document.getElementById("btnPlay");
+function setTimeMs(t) {
+  state.tMs = Math.max(0, Math.min(SCENE.t_max_ms, t));
+  slider.value = Math.round((state.tMs / Math.max(SCENE.t_max_ms, 1e-4)) * 1000);
+  render3D(); renderRIR();
+}
+slider.addEventListener("input", () => { state.playing = false; btnPlay.textContent = "Play"; setTimeMs((slider.value / 1000) * SCENE.t_max_ms); });
+btnPlay.addEventListener("click", () => {
+  state.playing = !state.playing;
+  btnPlay.textContent = state.playing ? "Pause" : "Play";
+  if (state.playing && state.tMs >= SCENE.t_max_ms * 0.99) state.tMs = 0;
+  state.lastTick = performance.now();
+});
+document.getElementById("btnResetTime").addEventListener("click", () => { state.playing = false; btnPlay.textContent = "Play"; setTimeMs(0); });
+document.getElementById("speedSel").addEventListener("change", e => { state.speed = parseFloat(e.target.value); });
+
+// Click/drag on RIR canvas to scrub time
+let rirScrubbing = false;
+function scrubRir(e) {
+  const rect = rirCanvas.getBoundingClientRect();
+  const padL = 44, padR = 46;
+  const frac = (e.clientX - rect.left - padL) / Math.max(rect.width - padL - padR, 20);
+  state.playing = false; btnPlay.textContent = "Play";
+  setTimeMs(frac * SCENE.t_max_ms);
+}
+rirCanvas.addEventListener("pointerdown", e => { rirScrubbing = true; rirCanvas.setPointerCapture(e.pointerId); scrubRir(e); });
+rirCanvas.addEventListener("pointermove", e => { if (rirScrubbing) scrubRir(e); });
+rirCanvas.addEventListener("pointerup", () => { rirScrubbing = false; });
+
+// Sidebar toggles
+document.getElementById("cutawaySel").addEventListener("change", e => { state.cutaway = e.target.value; render3D(); });
+document.getElementById("colorSel").addEventListener("change", e => { state.colorMode = e.target.value; render3D(); });
+document.getElementById("chkObs").addEventListener("change", e => { state.showObs = e.target.checked; render3D(); });
+document.getElementById("chkPaths").addEventListener("change", e => { state.showPaths = e.target.checked; render3D(); });
+document.getElementById("chkWave").addEventListener("change", e => { state.showWave = e.target.checked; render3D(); });
+document.getElementById("chkGrid").addEventListener("change", e => { state.showGrid = e.target.checked; render3D(); });
+document.getElementById("chkDark").addEventListener("change", e => {
+  document.body.classList.toggle("dark", e.target.checked);
+  render3D(); renderRIR();
+  if (state.selectedWallId !== null) updateInspector(state.selectedWallId);
+});
+window.addEventListener("keydown", e => {
+  if (e.code === "Space" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "SELECT") {
+    e.preventDefault(); btnPlay.click();
+  }
+});
+window.addEventListener("resize", () => { render3D(); renderRIR(); });
+
+// Animation loop (1 second wall-clock = speed * 25 ms acoustic time)
+function tick(now) {
+  const dt = Math.min((now - state.lastTick) / 1000.0, 0.1);
+  state.lastTick = now;
+  if (state.playing) {
+    let nextT = state.tMs + dt * 25.0 * state.speed;
+    if (nextT > SCENE.t_max_ms) nextT = 0;
+    setTimeMs(nextT);
+  }
+  requestAnimationFrame(tick);
+}
+
+setTimeMs(state.tMs);
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
