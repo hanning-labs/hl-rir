@@ -147,6 +147,42 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         housing_filter="metal_cavity",
         description="Tall octagonal column scatterer (0.95-1.38 m) with base drive + upper rear compute-fan ego.",
     ),
+    "quadrotor_uav": RobotProfile(
+        name="quadrotor_uav",
+        title="Quadrotor / UAV Drone",
+        n_mics_range=(4, 8),
+        layouts=("belly_ring", "3d_tetra", "top_mast"),
+        default_directivity="omni",
+        housing_filter="foam_windscreen",
+        description="3D airborne fuselage (1.4-9.0 m) with 4 arm-tip rotor ego sources.",
+    ),
+    "heavy_forklift_amr": RobotProfile(
+        name="heavy_forklift_amr",
+        title="Heavy Warehouse Forklift / AMR",
+        n_mics_range=(4, 8),
+        layouts=("overhead_guard_quad", "mast_plus_rear", "perimeter_heavy"),
+        default_directivity="omni",
+        housing_filter="ip67_membrane",
+        description="Large counterbalance steel body + vertical mast (up to 2.2 m aperture) with traction + hydraulic ego.",
+    ),
+    "tabletop_cobot": RobotProfile(
+        name="tabletop_cobot",
+        title="Tabletop Cobot / Workcell Arm",
+        n_mics_range=(2, 8),
+        layouts=("workcell_table_ring", "pedestal_collar", "overhead_gantry"),
+        default_directivity="omni",
+        housing_filter="flush_boundary",
+        description="Workcell bench + articulated base/arm with shoulder servo + wrist gripper ego.",
+    ),
+    "outdoor_delivery_rover": RobotProfile(
+        name="outdoor_delivery_rover",
+        title="Outdoor Sidewalk Delivery Rover",
+        n_mics_range=(2, 8),
+        layouts=("mast_crown", "mast_plus_bumper"),
+        default_directivity="cardioid",
+        housing_filter="ip67_membrane",
+        description="Rugged box + tall 0.75 m sensor mast decoupling outward cardioids from wheel-hub motors.",
+    ),
 }
 
 ROBOT_FORM_FACTORS: tuple[str, ...] = tuple(ROBOT_PROFILES.keys())
@@ -501,9 +537,13 @@ def attach_robot_array(
             "humanoid": (0.38, 0.50, 1.62),
             "quadruped": (1.10, 0.46, 0.82),
             "tall_service_column": (0.64, 0.64, 1.48),
+            "quadrotor_uav": (0.85, 0.85, 0.35),
+            "heavy_forklift_amr": (2.05, 1.25, 2.25),
+            "tabletop_cobot": (1.28, 0.88, 1.48),
+            "outdoor_delivery_rover": (0.90, 0.70, 1.55),
         }
         fp_lwh = fp_map.get(form_factor, (0.90, 0.70, 0.80))
-        z_bot = 0.015 if form_factor == "floor_vacuum_puck" else 0.05
+        z_bot = 0.015 if form_factor == "floor_vacuum_puck" else (1.35 if form_factor == "quadrotor_uav" else 0.05)
         if robot_center_xy is None:
             (cx, cy), yaw = sample_free_box_pose(
                 rng,
