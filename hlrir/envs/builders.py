@@ -177,6 +177,26 @@ ENV_INFOS: dict[str, EnvInfo] = {
         supports_robot=True,
         default_count=150,
     ),
+    "bedroom_ensuite_coupled": EnvInfo(
+        name="bedroom_ensuite_coupled",
+        title="Bedroom & Ensuite Coupled Suite",
+        description=(
+            "Soft damped residential bedroom coupled via doorway to a compact tiled "
+            "ensuite wing, with elevated open-underneath bed for floor vacuum pucks."
+        ),
+        category="non_convex",
+        default_count=150,
+    ),
+    "cafe_restaurant_dining": EnvInfo(
+        name="cafe_restaurant_dining",
+        title="Café / Restaurant Dining Room",
+        description=(
+            "Hospitality dining room with glass storefront, open-bottom dining tables, "
+            "barista counter, and suspended ceiling acoustic clouds."
+        ),
+        category="cluttered",
+        default_count=150,
+    ),
 }
 
 
@@ -1640,6 +1660,201 @@ def build_loading_bay_threshold(
     return scene, PlacementHints(1.2, (1.0, min(2.4, H_bay - 0.8)), (0.6, min(2.4, H_bay - 0.8)), 0.9)
 
 
+def build_bedroom_ensuite_coupled(
+    rng: np.random.Generator, fs: int, seed: int, **_kw
+) -> tuple[EnvironmentScene, PlacementHints]:
+    L_bed = float(rng.uniform(4.2, 5.6))
+    L_bath = float(rng.uniform(2.1, 2.9))
+    L = L_bed + L_bath
+    W = float(rng.uniform(3.8, 5.0))
+    H = float(rng.uniform(2.4, 2.75))
+    poly = _rect_poly(L, W)
+
+    rm = RoleMaterials(rng)
+    floor_name, floor_mat = rm.material(
+        "floor",
+        {"db:carpet_soft_10mm": 0.45, "commercial_carpet": 0.40, "db:carpet_tufted_9.5mm": 0.15},
+        scattering=(0.15, 0.35),
+    )
+    ceil_name, ceil_mat = rm.material(
+        "ceiling", {"db:ceiling_plasterboard": 0.65, "db:plasterboard": 0.35},
+        scattering=(0.14, 0.30),
+    )
+    wall_name = rm.pick_name("wall", {"furnished_drywall": 0.65, "gypsum_drywall": 0.35})
+    win_name = rm.pick_name("window", {"db:curtains_fabric": 0.70, "db:glass_window": 0.30})
+    rm.record("south", wall_name)
+    rm.record("east", "glazed_ceramic_tile")
+    rm.record("north", wall_name)
+    rm.record("west", win_name)
+
+    wall_mats = [
+        ("wall", wall_name, make_material(wall_name, rng, (0.18, 0.38))),
+        ("wall", "glazed_ceramic_tile", make_material("glazed_ceramic_tile", rng, (0.12, 0.25))),
+        ("wall", wall_name, make_material(wall_name, rng, (0.18, 0.38))),
+        ("glass" if "glass" in win_name else "wall", win_name, make_material(win_name, rng, (0.15, 0.32))),
+    ]
+    room, wall_tags = build_extruded_room(
+        poly, H, wall_mats,
+        floor_spec=(floor_name, floor_mat),
+        ceiling_spec=(ceil_name, ceil_mat),
+        fs=fs, max_order=2, ray_tracing=False,
+        wall_names=["south", "east", "north", "west"],
+    )
+
+    obstacles: list[ObstacleSpec] = []
+    # Partition dividing soft bedroom from hard tiled ensuite with 0.85 m doorway
+    p_mat = make_material("furnished_drywall", rng, (0.18, 0.35))
+    door_w = 0.85
+    door_h = min(2.08, H - 0.22)
+    door_y0 = float(rng.uniform(0.6, max(0.7, W - door_w - 0.6)))
+    door_y1 = door_y0 + door_w
+    px = L_bed
+    if door_y0 > 0.12:
+        append_obstacle_to_room(
+            room,
+            OrientedBox(
+                name="ensuite_partition_s", kind="partition",
+                center=(px, 0.02 + 0.5 * (door_y0 - 0.02), 0.5 * H),
+                size=(0.14, door_y0 - 0.02, H - 0.004), material_name="furnished_drywall",
+            ),
+            p_mat, wall_tags, obstacles,
+        )
+    if W - door_y1 > 0.12:
+        append_obstacle_to_room(
+            room,
+            OrientedBox(
+                name="ensuite_partition_n", kind="partition",
+                center=(px, door_y1 + 0.5 * (W - 0.02 - door_y1), 0.5 * H),
+                size=(0.14, W - 0.02 - door_y1, H - 0.004), material_name="furnished_drywall",
+            ),
+            p_mat, wall_tags, obstacles,
+        )
+    lintel_h = H - door_h - 0.004
+    if lintel_h > 0.12:
+        append_obstacle_to_room(
+            room,
+            OrientedBox(
+                name="ensuite_door_lintel", kind="partition",
+                center=(px, 0.5 * (door_y0 + door_y1), door_h + 0.5 * lintel_h),
+                size=(0.14, door_w - 0.004, lintel_h), material_name="furnished_drywall",
+            ),
+            p_mat, wall_tags, obstacles,
+        )
+
+    # Elevated open-underneath bed (z = 0.18..0.58 m) — vacuum pucks travel cleanly underneath
+    bed_l, bed_w = 2.0, 1.55
+    bed = OrientedBox(
+        name="bed_platform", kind="furniture",
+        center=(0.12 + 0.5 * bed_l, W - 0.25 - 0.5 * bed_w, 0.18 + 0.20),
+        size=(bed_l, bed_w, 0.40), material_name="upholstered_furniture",
+    )
+    rm.record("bed", "upholstered_furniture")
+    append_obstacle_to_room(
+        room, bed, make_material("upholstered_furniture", rng, (0.30, 0.55)), wall_tags, obstacles
+    )
+
+    # Ensuite vanity counter (hard surface)
+    vanity = OrientedBox(
+        name="ensuite_vanity", kind="counter",
+        center=(L - 0.35, W - 0.65, 0.002 + 0.44),
+        size=(0.56, 1.10, 0.88), material_name="laminate_countertop",
+    )
+    rm.record("vanity", "laminate_countertop")
+    append_obstacle_to_room(
+        room, vanity, make_material("laminate_countertop", rng, (0.12, 0.28)), wall_tags, obstacles
+    )
+
+    scene = _finalize_scene(
+        ENV_INFOS["bedroom_ensuite_coupled"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used
+    )
+    return scene, PlacementHints(0.35, (0.7, min(1.8, H - 0.4)), (0.6, min(1.9, H - 0.4)), 0.50)
+
+
+def build_cafe_restaurant_dining(
+    rng: np.random.Generator, fs: int, seed: int, **_kw
+) -> tuple[EnvironmentScene, PlacementHints]:
+    L = float(rng.uniform(10.0, 17.0))
+    W = float(rng.uniform(7.5, 12.5))
+    H = float(rng.uniform(3.0, 4.2))
+    poly = _rect_poly(L, W)
+
+    rm = RoleMaterials(rng)
+    floor_name, floor_mat = rm.material(
+        "floor", {"db:wood_16mm": 0.45, "terrazzo_floor": 0.35, "vinyl_tile": 0.20},
+        scattering=(0.18, 0.38),
+    )
+    ceil_name, ceil_mat = rm.material(
+        "ceiling", {"retail_acoustic_deck": 0.50, "acoustic_ceiling_tile": 0.30, "db:wooden_lining": 0.20},
+        scattering=(0.22, 0.42),
+    )
+    wall_name = rm.pick_name("wall", {"db:brickwork": 0.35, "furnished_drywall": 0.40, "db:wooden_lining": 0.25})
+    rm.record("south", "glass_storefront")
+    for side in ("east", "north", "west"):
+        rm.record(side, wall_name)
+
+    wall_mats = [
+        ("glass", "glass_storefront", make_material("glass_storefront", rng, (0.12, 0.28))),
+        ("wall", wall_name, make_material(wall_name, rng, (0.25, 0.50))),
+        ("wall", wall_name, make_material(wall_name, rng, (0.25, 0.50))),
+        ("wall", wall_name, make_material(wall_name, rng, (0.25, 0.50))),
+    ]
+    room, wall_tags = build_extruded_room(
+        poly, H, wall_mats,
+        floor_spec=(floor_name, floor_mat),
+        ceiling_spec=(ceil_name, ceil_mat),
+        fs=fs, max_order=2, ray_tracing=False,
+        wall_names=["south", "east", "north", "west"],
+    )
+
+    obstacles: list[ObstacleSpec] = []
+    # Barista / service counter along north wall
+    cnt_l = min(4.2, 0.42 * L)
+    barista = OrientedBox(
+        name="barista_counter", kind="counter",
+        center=(0.5 * L, W - 1.3, 0.002 + 0.475),
+        size=(cnt_l, 0.72, 0.95), material_name="laminate_countertop",
+    )
+    rm.record("barista_counter", "laminate_countertop")
+    append_obstacle_to_room(
+        room, barista, make_material("laminate_countertop", rng, (0.18, 0.35)), wall_tags, obstacles
+    )
+
+    # Open-bottom dining tabletops (z = 0.72..0.77 m)
+    tbl_mat = make_material("wood_furniture", rng, (0.20, 0.40))
+    rm.record("dining_tables", "wood_furniture")
+    n_tx = 2 if L < 13.5 else 3
+    n_ty = 2
+    txs = np.linspace(2.2, L - 2.2, n_tx)
+    tys = np.linspace(2.0, W - 3.2, n_ty)
+    t_idx = 0
+    for ty in tys:
+        for tx in txs:
+            tbl = OrientedBox(
+                name=f"dining_table_{t_idx}", kind="furniture",
+                center=(float(tx), float(ty), 0.745), size=(1.15, 0.78, 0.05),
+                material_name="wood_furniture",
+            )
+            append_obstacle_to_room(room, tbl, tbl_mat, wall_tags, obstacles)
+            t_idx += 1
+
+    # Suspended ceiling acoustic clouds (hanging_absorber_panels_1)
+    cloud_mat = make_material("db:hanging_absorber_panels_1", rng, (0.25, 0.50))
+    rm.record("ceiling_clouds", "db:hanging_absorber_panels_1")
+    for c_i, cx in enumerate(np.linspace(0.28 * L, 0.72 * L, 2)):
+        cloud = OrientedBox(
+            name=f"acoustic_cloud_{c_i}", kind="baffle",
+            center=(float(cx), 0.48 * W, H - 0.38),
+            size=(2.4, 1.4, 0.08), material_name="db:hanging_absorber_panels_1",
+        )
+        append_obstacle_to_room(room, cloud, cloud_mat, wall_tags, obstacles)
+
+    scene = _finalize_scene(
+        ENV_INFOS["cafe_restaurant_dining"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used,
+        extra={"n_tables": t_idx},
+    )
+    return scene, PlacementHints(0.50, (0.85, min(1.85, H - 0.5)), (0.75, min(1.90, H - 0.5)), 0.55)
+
+
 ENV_BUILDERS: dict[str, Callable[..., tuple[EnvironmentScene, PlacementHints]]] = {
     "l_shaped_apartment": build_l_shaped_apartment,
     "domestic_kitchen": build_domestic_kitchen,
@@ -1653,4 +1868,6 @@ ENV_BUILDERS: dict[str, Callable[..., tuple[EnvironmentScene, PlacementHints]]] 
     "urban_street_canyon": build_urban_street_canyon,
     "suburban_campus_courtyard": build_suburban_campus_courtyard,
     "loading_bay_threshold": build_loading_bay_threshold,
+    "bedroom_ensuite_coupled": build_bedroom_ensuite_coupled,
+    "cafe_restaurant_dining": build_cafe_restaurant_dining,
 }
