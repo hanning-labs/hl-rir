@@ -275,7 +275,7 @@ def compute_drr_db(
     When `t_min_s` is provided (C5 fix), anchors onset deterministically at
     `int(round(t_min_s * fs))` (preserving full `fdl2` sinc pre-ringing) on all
     LOS/near-LOS paths; on deep NLOS paths (where walls/racks block straight-line
-    propagation so energy in `[t_min, t_min + direct_ms]` is < 2% of peak),
+    propagation so energy in `[t_min, t_min + direct_ms]` is < 15% of peak),
     anchors to the earliest physical wavefront arrival (`- fdl2`).
     """
     rir = np.asarray(raw_rir, dtype=np.float64)
@@ -288,7 +288,7 @@ def compute_drr_db(
         after = np.abs(rir[onset_geom:])
         peak = float(np.max(after)) if after.size else 0.0
         win_peak = float(np.max(after[:direct_samples])) if after.size else 0.0
-        if peak > 0.0 and win_peak >= 0.02 * peak:
+        if peak > 0.0 and win_peak >= 0.15 * peak:
             onset = onset_geom
         else:
             above = np.where(after >= 0.05 * peak)[0] if peak > 0.0 else np.array([], dtype=int)

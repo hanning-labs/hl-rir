@@ -430,6 +430,7 @@ def build_domestic_kitchen(
         size=(fr_w, fr_d, fr_h),
         material_name="vehicle_body_metal",
     )
+    rm.record("refrigerator", "vehicle_body_metal")
     append_obstacle_to_room(
         room, fridge, make_material("vehicle_body_metal", rng, (0.10, 0.25)), wall_tags, obstacles
     )
@@ -560,6 +561,7 @@ def build_hospital_corridor(
     )
 
     cart_mat = make_material("robot_chassis_metal", rng, (0.20, 0.40))
+    rm.record("medical_carts", "robot_chassis_metal")
     cart_positions = [
         (L_main - 2.2, 0.36),
         (x_wing + W_wing - 0.36, W_corr + 0.55 * L_wing),
@@ -753,6 +755,7 @@ def build_open_plan_office(
         size=(min(2.6, conf_l - 1.8), min(1.15, conf_w - 1.8), 0.76),
         material_name="wood_furniture",
     )
+    rm.record("conference_table", "wood_furniture")
     append_obstacle_to_room(
         room, ct_box, make_material("wood_furniture", rng, (0.15, 0.35)), wall_tags, obstacles
     )

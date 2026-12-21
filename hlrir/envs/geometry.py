@@ -593,7 +593,7 @@ def build_extruded_room(
                 mean_absorption=mean_abs,
                 mean_scattering=mean_scat,
                 obstacle_name=None,
-                is_open=is_open or mean_abs >= 0.99,
+                is_open=is_open or role in ("open_sky", "open_portal") or mean_abs >= 0.99,
             )
         )
 

@@ -99,7 +99,8 @@ def assert_scene_geometry_valid(
     for tag in spec.wall_tags:
         w = room.walls[tag.wall_index]
         if tag.is_open:
-            tc.assertGreaterEqual(float(np.min(w.absorption)), 0.999)
+            min_req = 0.90 if tag.role == "open_portal" else 0.999
+            tc.assertGreaterEqual(float(np.min(w.absorption)), min_req)
         else:
             tc.assertGreaterEqual(
                 float(np.min(w.absorption)),

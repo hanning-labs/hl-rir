@@ -161,7 +161,7 @@ def _resolve_geometric_onset(
 ) -> int:
     """Resolve earliest array-wide onset preserving `fdl2` pre-ringing for LOS & NLOS.
 
-    - LOS / near-LOS (any channel reaches >= 2% of global peak within `direct_samples`
+    - LOS / near-LOS (any channel reaches >= 15% of global peak within `direct_samples`
       of `onset_geom = int(round(t_min_s * fs))`): returns exact `onset_geom` (C5).
     - Deep NLOS (walls/racks/corners block straight-line arrival completely):
       anchors to the earliest physical wavefront arrival (`>= 5%` of peak) minus
@@ -181,7 +181,7 @@ def _resolve_geometric_onset(
     if global_peak <= 0.0:
         return onset_geom
     win_peak = float(np.max(after[:, :direct_samples]))
-    if win_peak >= 0.02 * global_peak:
+    if win_peak >= 0.15 * global_peak:
         return onset_geom
 
     # Deep NLOS: find earliest channel reaching >= 5% of global peak after onset_geom
