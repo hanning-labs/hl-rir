@@ -111,6 +111,42 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         housing_filter="metal_cavity",
         description="Mid-height wheeled ground robot chassis (0.30-0.75 m) with optional central LiDAR turret.",
     ),
+    "floor_vacuum_puck": RobotProfile(
+        name="floor_vacuum_puck",
+        title="Floor Vacuum Puck",
+        n_mics_range=(2, 6),
+        layouts=("top_ring",),
+        default_directivity="omni",
+        housing_filter="flush_boundary",
+        description="Low-profile 0.09-0.13 m octagonal floor puck with suction + front brush underbody ego.",
+    ),
+    "humanoid": RobotProfile(
+        name="humanoid",
+        title="Humanoid Robot",
+        n_mics_range=(2, 8),
+        layouts=("head_binaural_ring", "head_and_chest", "forehead_linear"),
+        default_directivity="subcardioid",
+        housing_filter="metal_cavity",
+        description="Bipedal legs+torso+head composite (ear-height 1.15-1.75 m) with rear torso fan + pelvis ego.",
+    ),
+    "quadruped": RobotProfile(
+        name="quadruped",
+        title="Quadruped Robot Dog",
+        n_mics_range=(2, 8),
+        layouts=("dorsal_perimeter", "spine_linear", "nose_cluster"),
+        default_directivity="omni",
+        housing_filter="ip67_membrane",
+        description="High-clearance floating narrow body (0.32-0.55 m underbody) with 4 corner hip-actuator ego sources.",
+    ),
+    "tall_service_column": RobotProfile(
+        name="tall_service_column",
+        title="Tall Service / Hospital Column Bot",
+        n_mics_range=(2, 8),
+        layouts=("top_crown_ring", "screen_front_bar", "dual_tier_column"),
+        default_directivity="cardioid",
+        housing_filter="metal_cavity",
+        description="Tall octagonal column scatterer (0.95-1.38 m) with base drive + upper rear compute-fan ego.",
+    ),
 }
 
 ROBOT_FORM_FACTORS: tuple[str, ...] = tuple(ROBOT_PROFILES.keys())
@@ -448,6 +484,158 @@ def attach_robot_array(
     eff_directivity = directivity if directivity is not None else profile.default_directivity
     eff_filter = housing_filter if housing_filter is not None else profile.housing_filter
     has_dir_mics = eff_directivity not in (None, "omni")
+    if form_factor != "wheeled_amr":
+        from hlrir.envs.form_factors import FORM_FACTOR_BUILDERS
+
+        if n_mics is None:
+            lo_m, hi_m = profile.n_mics_range
+            n_mics = int(rng.integers(lo_m, hi_m + 1))
+        if n_mics < 1:
+            raise ValueError("n_mics must be >= 1")
+        if layout is None:
+            layout = str(rng.choice(list(profile.layouts)))
+
+        # Conservative bounding footprint for collision-free placement
+        fp_map = {
+            "floor_vacuum_puck": (0.42, 0.42, 0.14),
+            "humanoid": (0.38, 0.50, 1.62),
+            "quadruped": (1.10, 0.46, 0.82),
+            "tall_service_column": (0.64, 0.64, 1.48),
+        }
+        fp_lwh = fp_map.get(form_factor, (0.90, 0.70, 0.80))
+        z_bot = 0.015 if form_factor == "floor_vacuum_puck" else 0.05
+        if robot_center_xy is None:
+            (cx, cy), yaw = sample_free_box_pose(
+                rng,
+                scene.spec.footprint_xy,
+                scene.spec.height,
+                fp_lwh,
+                z_bottom=z_bot,
+                obstacles=scene.spec.obstacles,
+                wall_margin=max(0.20, min(wall_margin, 0.35)),
+                obstacle_margin=0.20,
+                yaw_rad=yaw_rad,
+            )
+        else:
+            cx, cy = float(robot_center_xy[0]), float(robot_center_xy[1])
+            yaw = float(yaw_rad) if yaw_rad is not None else float(rng.uniform(0.0, 2.0 * np.pi))
+
+        chassis_mat = make_material(
+            "robot_chassis_metal", rng, scattering=(0.15, 0.35), jitter=0.10
+        )
+        offset = 0.015
+        mic_coords, ego_sources, ff_meta = FORM_FACTOR_BUILDERS[form_factor](
+            scene, rng, cx, cy, yaw, n_mics, layout, chassis_mat, offset
+        )
+        if not add_ego_source:
+            ego_sources = []
+
+        min_mic_ego_dist = (
+            min(
+                float(np.min(np.linalg.norm(mic_coords - np.asarray(ep, dtype=float)[None, :], axis=1)))
+                for _, ep in ego_sources
+            )
+            if ego_sources
+            else None
+        )
+        if adapt_ray_tracing:
+            configure_room_ray_tracing(
+                scene.room,
+                is_semi_outdoor=scene.spec.is_semi_outdoor,
+                is_robot=True,
+                min_room_span=float(min(scene.spec.room_dim)),
+                min_chassis_dim=float(ff_meta["min_chassis_dim"]),
+                min_mic_ego_dist=min_mic_ego_dist,
+                has_directional_mics=has_dir_mics,
+                energy_thres=1e-6,
+            )
+        rebuild_room_engine(scene.room)
+
+        dir_meta: list[dict] | None = None
+        if has_dir_mics:
+            dir_meta = []
+            for m in range(n_mics):
+                az = float(np.arctan2(mic_coords[m, 1] - cy, mic_coords[m, 0] - cx))
+                d_obj = make_mic_directivity(eff_directivity, azimuth_rad=az, colatitude_rad=float(np.pi / 2.0))
+                scene.room.add_microphone([float(v) for v in mic_coords[m]], directivity=d_obj)
+                dir_meta.append({"pattern": eff_directivity, "azimuth_rad": round(az, 4), "colatitude_rad": round(float(np.pi / 2.0), 4)})
+        else:
+            for m in range(n_mics):
+                scene.room.add_microphone([float(v) for v in mic_coords[m]])
+
+        aperture_m = (
+            float(np.max(np.linalg.norm(mic_coords[:, None, :] - mic_coords[None, :, :], axis=2)))
+            if n_mics >= 2
+            else 0.0
+        )
+        scene.spec.mic_array = MicArraySpec(
+            positions=mic_coords.astype(float),
+            layout=ff_meta["layout"],
+            n_mics=n_mics,
+            form_factor=form_factor,
+            housing_filter=eff_filter,
+            aperture_m=round(aperture_m, 4),
+            directivities=dir_meta,
+            body_parts=list(ff_meta.get("body_parts", ["robot_chassis"])),
+            robot_center_xy=(cx, cy),
+            yaw_rad=yaw,
+            chassis_lwh=ff_meta.get("chassis_lwh"),
+            chassis_z_clearance=ff_meta.get("chassis_z_clearance"),
+            ring_radius=ff_meta.get("ring_radius"),
+        )
+
+        z_bounds = src_z_range or (0.5, min(2.5, scene.spec.height - 0.5))
+        mic_pts = [mic_coords[m] for m in range(n_mics)]
+        event_src = None
+        noise_src = None
+        if add_event_noise_sources:
+            def _pick_ff_src(min_dist_to: list) -> list[float]:
+                if support_surfaces:
+                    for _ in range(len(support_surfaces) * 3):
+                        sp, zlo, zhi = support_surfaces[int(rng.integers(0, len(support_surfaces)))]
+                        xs, ys = sp[:, 0], sp[:, 1]
+                        em = min(wall_margin, 0.25 * min(float(xs.max() - xs.min()), float(ys.max() - ys.min())))
+                        try:
+                            return sample_free_point(
+                                rng, sp, scene.spec.height, (zlo, zhi), scene.spec.obstacles,
+                                wall_margin=max(0.15, em), obstacle_margin=0.18,
+                                min_dist_to=min_dist_to, min_dist=min_src_mic_dist,
+                            )
+                        except RuntimeError:
+                            continue
+                return sample_free_point(
+                    rng, scene.spec.footprint_xy, scene.spec.height, z_bounds, scene.spec.obstacles,
+                    wall_margin=wall_margin, obstacle_margin=0.18,
+                    min_dist_to=min_dist_to, min_dist=min_src_mic_dist,
+                )
+
+            event_src = _pick_ff_src(mic_pts)
+            noise_src = _pick_ff_src(mic_pts + [event_src])
+            scene.room.add_source(event_src)
+            scene.spec.sources.append(SourceSpec(index=len(scene.room.sources) - 1, role="event", position=tuple(event_src), label="Target event"))
+            scene.room.add_source(noise_src)
+            scene.spec.sources.append(SourceSpec(index=len(scene.room.sources) - 1, role="noise", position=tuple(noise_src), label="Background noise"))
+
+        for lbl, ep in ego_sources:
+            scene.room.add_source(ep)
+            scene.spec.sources.append(SourceSpec(index=len(scene.room.sources) - 1, role="ego", position=tuple(ep), label=lbl))
+
+        scene.populate_geometry_acoustics()
+        return {
+            "n_mics": n_mics,
+            "form_factor": form_factor,
+            "array_layout": ff_meta["layout"],
+            "chassis_lwh": list(ff_meta.get("chassis_lwh") or (0.0, 0.0, 0.0)),
+            "chassis_z_clearance": ff_meta.get("chassis_z_clearance"),
+            "yaw_deg": round(float(np.degrees(yaw)), 1),
+            "robot_center": [round(cx, 3), round(cy, 3)],
+            "mic_coords": mic_coords,
+            "event_src": event_src,
+            "noise_src": noise_src,
+            "ego_src": ego_sources[0][1] if ego_sources else None,
+            "ego_sources": ego_sources,
+        }
+
     if n_mics is None:
         n_mics = int(rng.integers(2, 9))
     if n_mics < 1:

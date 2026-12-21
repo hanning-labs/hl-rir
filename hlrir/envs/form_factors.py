@@ -1,0 +1,342 @@
+"""Multi-form-factor robot body builders, mic topologies, and ego-noise layouts.
+
+Each builder appends closed, inward-normal (= air-outward) `OrientedBox` or
+`OrientedPrism` obstacles with >= 2 mm inter-part gaps to avoid coplanar
+faces in `libroom`, and returns `(mic_coords, ego_sources, meta)` for
+`attach_robot_array` to finalize ray tracing, engine rebuild, and sources.
+"""
+
+from __future__ import annotations
+
+from typing import Callable
+
+import numpy as np
+import pyroomacoustics as pra
+
+from hlrir.envs.geometry import (
+    OrientedBox,
+    OrientedPrism,
+    append_obstacle_to_room,
+    append_prism_to_room,
+    rot2d,
+)
+from hlrir.envs.schema import EnvironmentScene
+
+# Return type: (mic_coords (N,3), ego_sources [(label, [x,y,z]), ...], meta dict)
+FormFactorResult = tuple[np.ndarray, list[tuple[str, list[float]]], dict]
+
+
+def _ring_xy(n_mics: int, radius: float, offset_angle: float = 0.0) -> np.ndarray:
+    angles = np.linspace(0.0, 2.0 * np.pi, n_mics, endpoint=False) + offset_angle
+    return np.stack([radius * np.cos(angles), radius * np.sin(angles)], axis=1)
+
+
+def _to_world(local_xy: np.ndarray, yaw_rad: float, center_xy: np.ndarray) -> np.ndarray:
+    return local_xy @ rot2d(yaw_rad).T + center_xy
+
+
+def _build_floor_vacuum_puck(
+    scene: EnvironmentScene,
+    rng: np.random.Generator,
+    cx: float,
+    cy: float,
+    yaw: float,
+    n_mics: int,
+    layout: str,
+    chassis_mat: pra.Material,
+    offset: float,
+) -> FormFactorResult:
+    diam = float(rng.uniform(0.30, 0.38))
+    radius = 0.5 * diam
+    body_h = float(rng.uniform(0.07, 0.09))
+    z_clear = float(rng.uniform(0.015, 0.025))
+    z_top = z_clear + body_h
+    center_xy = np.array([cx, cy], dtype=float)
+
+    prism = OrientedPrism(
+        name="robot_chassis",
+        kind="robot_chassis",
+        center=(cx, cy, z_clear + 0.5 * body_h),
+        radius=radius,
+        height=body_h,
+        n_sides=8,
+        yaw_rad=yaw,
+        material_name="robot_chassis_metal",
+    )
+    append_prism_to_room(
+        scene.room, prism, chassis_mat, scene.spec.wall_tags, scene.spec.obstacles,
+        role="robot_chassis", material_name="robot_chassis_metal", inward=True,
+    )
+    body_parts = ["robot_chassis"]
+
+    ring_r = float(rng.uniform(0.06, max(0.075, radius * 0.68)))
+    local_xy = _ring_xy(n_mics, ring_r)
+    world_xy = _to_world(local_xy, yaw, center_xy)
+    mic_coords = np.column_stack([world_xy, np.full(n_mics, z_top + offset)])
+
+    # Dual underbody ego sources: center suction motor + front brush roller
+    ego_z = max(0.008, 0.5 * z_clear)
+    ego_local = np.array([[0.0, 0.0], [0.55 * radius, 0.0]], dtype=float)
+    ego_world = _to_world(ego_local, yaw, center_xy)
+    ego_sources = [
+        ("ego_suction", [float(ego_world[0, 0]), float(ego_world[0, 1]), ego_z]),
+        ("ego_brush", [float(ego_world[1, 0]), float(ego_world[1, 1]), ego_z]),
+    ]
+
+    return mic_coords, ego_sources, {
+        "layout": layout,
+        "chassis_lwh": (round(diam, 4), round(diam, 4), round(z_top, 4)),
+        "chassis_z_clearance": round(z_clear, 4),
+        "min_chassis_dim": diam,
+        "fp_lwh": (diam + 2.0 * offset, diam + 2.0 * offset, z_top + offset - z_clear),
+        "z_bottom": z_clear,
+        "ring_radius": round(ring_r, 4),
+        "body_parts": body_parts,
+    }
+
+
+def _build_humanoid(
+    scene: EnvironmentScene,
+    rng: np.random.Generator,
+    cx: float,
+    cy: float,
+    yaw: float,
+    n_mics: int,
+    layout: str,
+    chassis_mat: pra.Material,
+    offset: float,
+) -> FormFactorResult:
+    center_xy = np.array([cx, cy], dtype=float)
+    leg_h = 0.76
+    torso_l, torso_w, torso_h = 0.26, 0.42, 0.58
+    head_l, head_w, head_h = 0.20, 0.18, 0.22
+    gap = 0.002
+
+    torso_z0 = leg_h + gap
+    torso_z1 = torso_z0 + torso_h
+    head_z0 = torso_z1 + gap
+    head_z1 = head_z0 + head_h
+
+    # Left and right leg boxes
+    leg_local = np.array([[0.0, -0.11], [0.0, 0.11]], dtype=float)
+    leg_world = _to_world(leg_local, yaw, center_xy)
+    for idx, label in enumerate(("robot_leg_r", "robot_leg_l")):
+        leg = OrientedBox(
+            name=label, kind="robot_chassis",
+            center=(float(leg_world[idx, 0]), float(leg_world[idx, 1]), 0.002 + 0.5 * (leg_h - 0.002)),
+            size=(0.14, 0.14, leg_h - 0.002), yaw_rad=yaw, material_name="robot_chassis_metal",
+        )
+        append_obstacle_to_room(
+            scene.room, leg, chassis_mat, scene.spec.wall_tags, scene.spec.obstacles,
+            role="robot_chassis", material_name="robot_chassis_metal", inward=True,
+        )
+
+    torso = OrientedBox(
+        name="robot_chassis", kind="robot_chassis",
+        center=(cx, cy, torso_z0 + 0.5 * torso_h),
+        size=(torso_l, torso_w, torso_h), yaw_rad=yaw, material_name="robot_chassis_metal",
+    )
+    append_obstacle_to_room(
+        scene.room, torso, chassis_mat, scene.spec.wall_tags, scene.spec.obstacles,
+        role="robot_chassis", material_name="robot_chassis_metal", inward=True,
+    )
+
+    head = OrientedBox(
+        name="robot_head", kind="robot_turret",
+        center=(cx, cy, head_z0 + 0.5 * head_h),
+        size=(head_l, head_w, head_h), yaw_rad=yaw, material_name="robot_chassis_metal",
+    )
+    append_obstacle_to_room(
+        scene.room, head, chassis_mat, scene.spec.wall_tags, scene.spec.obstacles,
+        role="robot_turret", material_name="robot_chassis_metal", inward=True,
+    )
+
+    if layout == "forehead_linear":
+        span = min(0.16, max(0.035 * (n_mics - 1), 0.08))
+        ys = np.array([0.0]) if n_mics == 1 else np.linspace(-0.5 * span, 0.5 * span, n_mics)
+        lxy = np.column_stack([np.full(n_mics, 0.5 * head_l + offset), ys])
+        zs = np.full(n_mics, head_z0 + 0.72 * head_h)
+    elif layout == "head_and_chest" and n_mics >= 2:
+        n_head = max(1, n_mics // 2)
+        n_chest = n_mics - n_head
+        head_xy = _ring_xy(n_head, 0.5 * max(head_l, head_w) + offset + 0.01)
+        chest_ys = np.array([0.0]) if n_chest == 1 else np.linspace(-0.14, 0.14, n_chest)
+        chest_xy = np.column_stack([np.full(n_chest, 0.5 * torso_l + offset), chest_ys])
+        lxy = np.vstack([head_xy, chest_xy])
+        zs = np.concatenate([
+            np.full(n_head, head_z0 + 0.55 * head_h),
+            np.full(n_chest, torso_z0 + 0.65 * torso_h),
+        ])
+    else:  # head_binaural_ring
+        ring_r = 0.5 * max(head_l, head_w) + offset + 0.015
+        lxy = _ring_xy(n_mics, ring_r)
+        zs = np.full(n_mics, head_z0 + 0.50 * head_h)
+
+    world_xy = _to_world(lxy, yaw, center_xy)
+    mic_coords = np.column_stack([world_xy, zs])
+
+    # Rear torso cooling fan (well separated from front mics) + pelvis actuator
+    ego_local = np.array([[-(0.5 * torso_l + 0.025), 0.0], [-0.08, 0.0]], dtype=float)
+    ego_world = _to_world(ego_local, yaw, center_xy)
+    ego_sources = [
+        ("ego_torso_fan", [float(ego_world[0, 0]), float(ego_world[0, 1]), torso_z0 + 0.62 * torso_h]),
+        ("ego_pelvis_actuator", [float(ego_world[1, 0]), float(ego_world[1, 1]), leg_h - 0.02]),
+    ]
+
+    return mic_coords, ego_sources, {
+        "layout": layout,
+        "chassis_lwh": (torso_l, torso_w, round(head_z1, 4)),
+        "chassis_z_clearance": round(leg_h, 4),
+        "min_chassis_dim": torso_l,
+        "body_parts": ["robot_leg_r", "robot_leg_l", "robot_chassis", "robot_head"],
+    }
+
+
+def _build_quadruped(
+    scene: EnvironmentScene,
+    rng: np.random.Generator,
+    cx: float,
+    cy: float,
+    yaw: float,
+    n_mics: int,
+    layout: str,
+    chassis_mat: pra.Material,
+    offset: float,
+) -> FormFactorResult:
+    L = float(rng.uniform(0.65, 1.05))
+    W = float(rng.uniform(0.24, 0.36))
+    body_h = float(rng.uniform(0.16, 0.24))
+    z_clear = float(rng.uniform(0.32, 0.55))
+    z_top = z_clear + body_h
+    center_xy = np.array([cx, cy], dtype=float)
+
+    body = OrientedBox(
+        name="robot_chassis", kind="robot_chassis",
+        center=(cx, cy, z_clear + 0.5 * body_h),
+        size=(L, W, body_h), yaw_rad=yaw, material_name="robot_chassis_metal",
+    )
+    append_obstacle_to_room(
+        scene.room, body, chassis_mat, scene.spec.wall_tags, scene.spec.obstacles,
+        role="robot_chassis", material_name="robot_chassis_metal", inward=True,
+    )
+
+    if layout == "spine_linear":
+        xs = np.array([0.0]) if n_mics == 1 else np.linspace(-0.42 * L, 0.42 * L, n_mics)
+        lxy = np.column_stack([xs, np.zeros(n_mics)])
+        zs = np.full(n_mics, z_top + offset)
+    elif layout == "nose_cluster":
+        span = min(W * 0.80, max(0.04 * (n_mics - 1), 0.10))
+        ys = np.array([0.0]) if n_mics == 1 else np.linspace(-0.5 * span, 0.5 * span, n_mics)
+        lxy = np.column_stack([np.full(n_mics, 0.5 * L + offset), ys])
+        zs = np.full(n_mics, z_clear + 0.65 * body_h)
+    else:  # dorsal_perimeter
+        angles = np.linspace(0.0, 2.0 * np.pi, n_mics, endpoint=False)
+        lxy = np.stack([(0.44 * L) * np.cos(angles), (0.44 * W) * np.sin(angles)], axis=1)
+        zs = np.full(n_mics, z_top + offset)
+
+    world_xy = _to_world(lxy, yaw, center_xy)
+    mic_coords = np.column_stack([world_xy, zs])
+
+    # 4 corner hip-actuator ego sources
+    ego_local = np.array([
+        [0.38 * L, 0.5 * W + 0.025],
+        [0.38 * L, -(0.5 * W + 0.025)],
+        [-0.38 * L, 0.5 * W + 0.025],
+        [-0.38 * L, -(0.5 * W + 0.025)],
+    ], dtype=float)
+    ego_world = _to_world(ego_local, yaw, center_xy)
+    ego_z = z_clear + 0.05
+    ego_labels = ("ego_hip_fl", "ego_hip_fr", "ego_hip_rl", "ego_hip_rr")
+    ego_sources = [
+        (lbl, [float(ego_world[i, 0]), float(ego_world[i, 1]), ego_z])
+        for i, lbl in enumerate(ego_labels)
+    ]
+
+    return mic_coords, ego_sources, {
+        "layout": layout,
+        "chassis_lwh": (round(L, 4), round(W, 4), round(z_top, 4)),
+        "chassis_z_clearance": round(z_clear, 4),
+        "min_chassis_dim": min(L, W),
+        "body_parts": ["robot_chassis"],
+    }
+
+
+def _build_tall_service_column(
+    scene: EnvironmentScene,
+    rng: np.random.Generator,
+    cx: float,
+    cy: float,
+    yaw: float,
+    n_mics: int,
+    layout: str,
+    chassis_mat: pra.Material,
+    offset: float,
+) -> FormFactorResult:
+    diam = float(rng.uniform(0.42, 0.58))
+    radius = 0.5 * diam
+    body_h = float(rng.uniform(0.95, 1.38))
+    z_clear = float(rng.uniform(0.03, 0.06))
+    z_top = z_clear + body_h
+    center_xy = np.array([cx, cy], dtype=float)
+
+    prism = OrientedPrism(
+        name="robot_chassis",
+        kind="robot_chassis",
+        center=(cx, cy, z_clear + 0.5 * body_h),
+        radius=radius,
+        height=body_h,
+        n_sides=8,
+        yaw_rad=yaw,
+        material_name="robot_chassis_metal",
+    )
+    append_prism_to_room(
+        scene.room, prism, chassis_mat, scene.spec.wall_tags, scene.spec.obstacles,
+        role="robot_chassis", material_name="robot_chassis_metal", inward=True,
+    )
+
+    if layout == "screen_front_bar":
+        span = min(diam * 0.65, max(0.04 * (n_mics - 1), 0.12))
+        ys = np.array([0.0]) if n_mics == 1 else np.linspace(-0.5 * span, 0.5 * span, n_mics)
+        lxy = np.column_stack([np.full(n_mics, radius + offset), ys])
+        zs = np.full(n_mics, z_top - 0.10)
+    elif layout == "dual_tier_column" and n_mics >= 2:
+        n_top = max(1, n_mics // 2)
+        n_mid = n_mics - n_top
+        lxy = np.vstack([
+            _ring_xy(n_top, radius * 0.72),
+            _ring_xy(n_mid, radius + offset, offset_angle=np.pi / max(n_mid, 1)),
+        ])
+        zs = np.concatenate([
+            np.full(n_top, z_top + offset),
+            np.full(n_mid, z_clear + 0.65 * body_h),
+        ])
+    else:  # top_crown_ring
+        lxy = _ring_xy(n_mics, radius * 0.72)
+        zs = np.full(n_mics, z_top + offset)
+
+    world_xy = _to_world(lxy, yaw, center_xy)
+    mic_coords = np.column_stack([world_xy, zs])
+
+    # Shadowed base wheel drive + upper rear compute fan
+    ego_local = np.array([[0.0, 0.0], [-(radius + 0.025), 0.0]], dtype=float)
+    ego_world = _to_world(ego_local, yaw, center_xy)
+    ego_sources = [
+        ("ego_base_drive", [float(ego_world[0, 0]), float(ego_world[0, 1]), max(0.015, 0.5 * z_clear)]),
+        ("ego_compute_fan", [float(ego_world[1, 0]), float(ego_world[1, 1]), z_top - 0.14]),
+    ]
+
+    return mic_coords, ego_sources, {
+        "layout": layout,
+        "chassis_lwh": (round(diam, 4), round(diam, 4), round(z_top, 4)),
+        "chassis_z_clearance": round(z_clear, 4),
+        "min_chassis_dim": diam,
+        "body_parts": ["robot_chassis"],
+    }
+
+
+FORM_FACTOR_BUILDERS: dict[str, Callable[..., FormFactorResult]] = {
+    "floor_vacuum_puck": _build_floor_vacuum_puck,
+    "humanoid": _build_humanoid,
+    "quadruped": _build_quadruped,
+    "tall_service_column": _build_tall_service_column,
+}
