@@ -72,6 +72,7 @@ SURFACE_PRESETS: dict[str, list[float]] = {
     # Balanced commercial / transit ceiling presets (replaces inverted db:ceiling_metal_panel)
     "retail_acoustic_deck": [0.22, 0.30, 0.40, 0.46, 0.46, 0.44, 0.42],
     "transit_ceiling_baffle": [0.15, 0.22, 0.30, 0.32, 0.28, 0.25, 0.22],
+    "open_doorway_coupling": [0.55, 0.65, 0.75, 0.80, 0.82, 0.82, 0.80],
 }
 
 # Bundled pyroomacoustics DB (preserving each entry's native center_freqs grid).

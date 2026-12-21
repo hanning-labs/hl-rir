@@ -375,34 +375,33 @@ def build_l_shaped_apartment(
 def build_domestic_kitchen(
     rng: np.random.Generator, fs: int, seed: int, **_kw
 ) -> tuple[EnvironmentScene, PlacementHints]:
-    L = float(rng.uniform(3.6, 6.2))
-    W = float(rng.uniform(3.0, 4.9))
+    L = float(rng.uniform(2.8, 5.4))
+    W = float(rng.uniform(2.4, 4.4))
     H = float(rng.uniform(2.4, 2.9))
     poly = _rect_poly(L, W)
 
     rm = RoleMaterials(rng)
     floor_name, floor_mat = rm.material(
         "floor",
-        {"db:ceramic_tiles": 0.40, "glazed_ceramic_tile": 0.25, "vinyl_tile": 0.20, "db:wood_16mm": 0.15},
-        scattering=(0.12, 0.30),
+        {"db:ceramic_tiles": 0.45, "glazed_ceramic_tile": 0.30, "vinyl_tile": 0.15, "db:wood_16mm": 0.10},
+        scattering=(0.15, 0.35),
     )
     ceil_name, ceil_mat = rm.material(
         "ceiling",
-        {"db:ceiling_plasterboard": 0.60, "db:plasterboard": 0.40},
-        scattering=(0.10, 0.25),
+        {"kitchen_painted_wall": 0.55, "db:plasterboard": 0.45},
+        scattering=(0.20, 0.40),
     )
-    backsplash_name = rm.pick_name("backsplash", {"glazed_ceramic_tile": 0.65, "db:ceramic_tiles": 0.35})
-    wall_name = rm.pick_name("wall", {"kitchen_painted_wall": 0.65, "gypsum_drywall": 0.35})
-    east_name = rm.record("east", str(rng.choice(["db:glass_window", wall_name], p=[0.45, 0.55])))
+    wall_name = rm.pick_name("wall", {"kitchen_painted_wall": 0.70, "gypsum_drywall": 0.30})
+    east_name = rm.record("east", str(rng.choice(["db:glass_window", wall_name], p=[0.40, 0.60])))
     rm.record("south", wall_name)
-    rm.record("north", backsplash_name)
-    rm.record("west", backsplash_name)
+    rm.record("north", wall_name)
+    rm.record("west", wall_name)
 
     wall_mats = [
-        ("wall", wall_name, make_material(wall_name, rng, (0.12, 0.30))),
-        ("glass" if "glass" in east_name else "wall", east_name, make_material(east_name, rng, (0.10, 0.25))),
-        ("wall", backsplash_name, make_material(backsplash_name, rng, (0.12, 0.28))),
-        ("wall", backsplash_name, make_material(backsplash_name, rng, (0.12, 0.28))),
+        ("wall", wall_name, make_material(wall_name, rng, (0.20, 0.40))),
+        ("glass" if "glass" in east_name else "wall", east_name, make_material(east_name, rng, (0.12, 0.28))),
+        ("wall", wall_name, make_material(wall_name, rng, (0.22, 0.42))),
+        ("wall", wall_name, make_material(wall_name, rng, (0.22, 0.42))),
     ]
     room, wall_tags = build_extruded_room(
         poly,
@@ -417,12 +416,33 @@ def build_domestic_kitchen(
     )
 
     obstacles: list[ObstacleSpec] = []
+    # Acoustic pass-through / open doorway coupling to adjoining living/dining space
+    pass_w = float(rng.uniform(0.85, min(1.35, max(0.90, L - 0.8))))
+    pass_h = min(2.10, H - 0.15)
+    pass_cx = float(rng.uniform(0.35 + 0.5 * pass_w, max(0.36 + 0.5 * pass_w, L - 0.35 - 0.5 * pass_w)))
+    pass_box = OrientedBox(
+        name="open_doorway_coupling",
+        kind="partition",
+        center=(pass_cx, 0.022, 0.002 + 0.5 * pass_h),
+        size=(pass_w, 0.04, pass_h),
+        material_name="open_doorway_coupling",
+    )
+    rm.record("doorway_coupling", "open_doorway_coupling")
+    append_obstacle_to_room(
+        room, pass_box, make_material("open_doorway_coupling", rng, (0.10, 0.20)), wall_tags, obstacles
+    )
+
     counter_mat = make_material("laminate_countertop", rng, (0.15, 0.32))
+    cabinet_mat = make_material("wood_furniture", rng, (0.22, 0.45))
     rm.record("counters", "laminate_countertop")
+    rm.record("upper_cabinets", "wood_furniture")
     c_depth = 0.62
     c_h = 0.90
+    cab_z0 = 1.40
+    cab_h = max(0.45, min(2.25, H - 0.10) - cab_z0)
+    cab_d = 0.35
 
-    fr_w, fr_d, fr_h = 0.84, 0.76, min(2.02, H - 0.25)
+    fr_w, fr_d, fr_h = 0.82, 0.74, min(2.00, H - 0.22)
     fridge = OrientedBox(
         name="refrigerator_block",
         kind="counter",
@@ -445,6 +465,14 @@ def build_domestic_kitchen(
             material_name="laminate_countertop",
         )
         append_obstacle_to_room(room, north_counter, counter_mat, wall_tags, obstacles)
+        north_cab = OrientedBox(
+            name="upper_cabinet_north",
+            kind="shelf",
+            center=(0.02 + 0.5 * nc_len, W - 0.02 - 0.5 * cab_d, cab_z0 + 0.5 * cab_h),
+            size=(nc_len, cab_d, cab_h),
+            material_name="wood_furniture",
+        )
+        append_obstacle_to_room(room, north_cab, cabinet_mat, wall_tags, obstacles)
 
     wc_len = W - c_depth - 0.70
     if wc_len > 0.6:
@@ -456,10 +484,18 @@ def build_domestic_kitchen(
             material_name="laminate_countertop",
         )
         append_obstacle_to_room(room, west_counter, counter_mat, wall_tags, obstacles)
+        west_cab = OrientedBox(
+            name="upper_cabinet_west",
+            kind="shelf",
+            center=(0.02 + 0.5 * cab_d, 0.66 + 0.5 * wc_len, cab_z0 + 0.5 * cab_h),
+            size=(cab_d, wc_len, cab_h),
+            material_name="wood_furniture",
+        )
+        append_obstacle_to_room(room, west_cab, cabinet_mat, wall_tags, obstacles)
 
-    if L >= 4.5 and W >= 3.85:
-        isl_l = float(rng.uniform(1.25, min(1.85, L - c_depth - 2.3)))
-        isl_w = float(rng.uniform(0.72, 0.88))
+    if L >= 4.2 and W >= 3.6:
+        isl_l = float(rng.uniform(1.15, min(1.75, L - c_depth - 2.1)))
+        isl_w = float(rng.uniform(0.70, 0.85))
         isl_cx = c_depth + 0.5 * (L - c_depth)
         isl_cy = 0.5 * (W - c_depth)
         island = OrientedBox(
