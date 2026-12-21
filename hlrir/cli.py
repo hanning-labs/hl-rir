@@ -19,8 +19,9 @@ from hlrir import __version__
 from hlrir.banks import add_robot_args, add_synth_args, run_robot, run_synth
 from hlrir.envs import (
     ALL_ENVS,
+    DIRECTIVITY_PATTERNS,
     ENV_CATEGORIES,
-    ROBOT_LAYOUTS,
+    ROBOT_FORM_FACTORS,
     build_scene,
     get_env_info,
     list_envs,
@@ -55,8 +56,21 @@ def _add_scene_args(parser: argparse.ArgumentParser) -> None:
         help="Number of robot mics when --robot is set (default Uniform{2..8})",
     )
     parser.add_argument(
+        "--form-factor",
+        "--form_factor",
+        dest="form_factor",
+        choices=list(ROBOT_FORM_FACTORS),
+        default="wheeled_amr",
+        help="Robot form factor when --robot is set (default wheeled_amr)",
+    )
+    parser.add_argument(
+        "--directivity",
+        choices=list(DIRECTIVITY_PATTERNS),
+        default=None,
+        help="Optional mic directivity override when --robot is set",
+    )
+    parser.add_argument(
         "--layout",
-        choices=list(ROBOT_LAYOUTS),
         default=None,
         help="Robot mic array layout when --robot is set",
     )
@@ -95,6 +109,8 @@ def _cmd_viz(args: argparse.Namespace) -> None:
         robot=args.robot,
         n_mics=args.n_mics,
         layout=args.layout,
+        form_factor=args.form_factor,
+        directivity=args.directivity,
         compute_rir=not args.no_rir,
     )
     visualize_env(scene, out=args.out, dpi=args.dpi)
@@ -109,6 +125,8 @@ def _cmd_animate(args: argparse.Namespace) -> None:
         robot=args.robot,
         n_mics=args.n_mics,
         layout=args.layout,
+        form_factor=args.form_factor,
+        directivity=args.directivity,
         compute_rir=not args.no_rir,
     )
     if args.mode == "wavefront":
@@ -141,6 +159,8 @@ def _cmd_html(args: argparse.Namespace) -> None:
         robot=args.robot,
         n_mics=args.n_mics,
         layout=args.layout,
+        form_factor=args.form_factor,
+        directivity=args.directivity,
         compute_rir=not args.no_rir,
     )
     out = export_interactive_html(scene, out=args.out)

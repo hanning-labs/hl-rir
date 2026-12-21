@@ -33,6 +33,8 @@ from hlrir.envs import (
     ENV_CATEGORIES,
     ENV_INFOS,
     ENV_OFFSETS,
+    ROBOT_FORM_FACTORS,
+    ROBOT_PROFILES,
     SURFACE_PRESETS,
     build_scene,
     list_envs,
@@ -40,7 +42,7 @@ from hlrir.envs import (
     pick,
     process_mono_rir,
     process_n_ch_rir,
-    sample_cavity_filter,
+    sample_housing_filter,
     sample_perimeter_points,
 )
 
@@ -284,6 +286,17 @@ def add_synth_args(parser: argparse.ArgumentParser) -> None:
             default=None,
             help=f"Number of {env.replace('_', ' ')} rooms (default {default}; 0 disables)",
         )
+    parser.add_argument(
+        "--form-factors",
+        "--form_factors",
+        dest="form_factors",
+        type=str,
+        default="wheeled_amr",
+        help=(
+            "Comma-separated robot form factors or 'all' "
+            f"(available: {', '.join(ROBOT_FORM_FACTORS)}; default: wheeled_amr)"
+        ),
+    )
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     parser.add_argument("--seed", type=int, default=2026)
 
@@ -415,13 +428,20 @@ _sample_perimeter_points = sample_perimeter_points
 
 
 def generate_robot_task(task):
-    """One robot-room task: (rid, idx, fs, out_dir, base_seed, envs) -> manifest row."""
-    rid, idx, fs, out_dir, base_seed, envs = task
+    """One robot-room task: (rid, idx, fs, out_dir, base_seed, envs[, form_factors]) -> manifest row."""
+    if len(task) == 7:
+        rid, idx, fs, out_dir, base_seed, envs, form_factors = task
+    else:
+        rid, idx, fs, out_dir, base_seed, envs = task
+        form_factors = ("wheeled_amr",)
     seed_used = int(base_seed) + int(idx)
     rng = np.random.default_rng(seed=seed_used)
 
     env = str(rng.choice(list(envs)))
-    n_mics = int(rng.integers(2, 9))
+    form_factor = str(rng.choice(list(form_factors)))
+    profile = ROBOT_PROFILES[form_factor]
+    lo_m, hi_m = profile.n_mics_range
+    n_mics = int(rng.integers(lo_m, hi_m + 1))
 
     scene = build_scene(
         env,
@@ -429,6 +449,7 @@ def generate_robot_task(task):
         fs=fs,
         robot=True,
         n_mics=n_mics,
+        form_factor=form_factor,
         compute_rir=True,
         rng=rng,
     )
@@ -440,47 +461,77 @@ def generate_robot_task(task):
     mic_coords = np.asarray(mic_arr.positions, dtype=float)
     event_src = list(spec.sources[0].position)
     noise_src = list(spec.sources[1].position)
-    ego_src = list(spec.sources[2].position)
+    ego_specs = [s for s in spec.sources if s.role == "ego"]
+    ego_indices = [s.index for s in ego_specs]
+    ego_labels = [s.label for s in ego_specs]
+    ego_src = list(ego_specs[0].position) if ego_specs else [0.0, 0.0, 0.0]
 
     event_raw = [room.rir[m][0] for m in range(n_mics)]
     noise_raw = [room.rir[m][1] for m in range(n_mics)]
-    ego_raw = [room.rir[m][2] for m in range(n_mics)]
 
-    cavity_spec = sample_cavity_filter(n_mics, fs, rng)
+    filter_spec = sample_housing_filter(n_mics, fs, rng, preset=mic_arr.housing_filter)
+    c_speed = float(room.c)
+    ap_m = mic_arr.aperture_m
 
     t_ev = scene.min_propagation_time_s(0)
     t_nz = scene.min_propagation_time_s(1)
-    t_eg = scene.min_propagation_time_s(2)
 
     event_rir = process_n_ch_rir(
-        event_raw, fs, apply_cavity=True, cavity_spec=cavity_spec, t_min_s=t_ev
+        event_raw, fs, apply_cavity=True, cavity_spec=filter_spec,
+        aperture_m=ap_m, c=c_speed, t_min_s=t_ev,
     ).astype(np.float32)
     noise_rir = process_n_ch_rir(
-        noise_raw, fs, apply_cavity=True, cavity_spec=cavity_spec, t_min_s=t_nz
+        noise_raw, fs, apply_cavity=True, cavity_spec=filter_spec,
+        aperture_m=ap_m, c=c_speed, t_min_s=t_nz,
     ).astype(np.float32)
-    ego_rir = process_n_ch_rir(
-        ego_raw, fs, apply_cavity=True, cavity_spec=cavity_spec, t_min_s=t_eg
-    ).astype(np.float32)
+
+    # Process each ego source individually & sum coherently into legacy `ego_rir (N, L)`
+    ego_processed: list[np.ndarray] = []
+    for e_idx in ego_indices:
+        e_raw = [room.rir[m][e_idx] for m in range(n_mics)]
+        t_eg = scene.min_propagation_time_s(e_idx)
+        ego_processed.append(
+            process_n_ch_rir(
+                e_raw, fs, apply_cavity=True, cavity_spec=filter_spec,
+                aperture_m=ap_m, c=c_speed, t_min_s=t_eg,
+            ).astype(np.float32)
+        )
+    if ego_processed:
+        max_ego_len = max(r.shape[1] for r in ego_processed)
+        ego_stack = np.zeros((len(ego_processed), n_mics, max_ego_len), dtype=np.float32)
+        for k, r in enumerate(ego_processed):
+            ego_stack[k, :, : r.shape[1]] = r
+        ego_sum = np.sum(ego_stack, axis=0)
+        sum_rms = float(np.sqrt(np.mean(np.sum(ego_sum.astype(np.float64) ** 2, axis=1)))) + 1e-8
+        base_rms = float(np.sqrt(np.mean(np.sum(ego_stack[0].astype(np.float64) ** 2, axis=1)))) + 1e-8
+        ego_rir = (ego_sum * (base_rms / sum_rms)).astype(np.float32)
+    else:
+        ego_stack = np.zeros((0, n_mics, 1), dtype=np.float32)
+        ego_rir = np.zeros((n_mics, 1), dtype=np.float32)
 
     rt60 = float(spec.acoustics.rt60_s or 0.0)
     room_dim = spec.room_dim
     robot_center = list(mic_arr.robot_center_xy or (0.0, 0.0))
 
     npz_rel = os.path.join("npz", f"{rid}.npz")
-    np.savez_compressed(
-        os.path.join(out_dir, npz_rel),
-        event_rir=event_rir,
-        noise_rir=noise_rir,
-        ego_rir=ego_rir,
-        room_dim=np.array(room_dim, dtype=np.float32),
-        footprint_xy=np.array(spec.footprint_xy, dtype=np.float32),
-        mic_coords=np.array(mic_coords, dtype=np.float32),
-        event_src=np.array(event_src, dtype=np.float32),
-        noise_src=np.array(noise_src, dtype=np.float32),
-        ego_src=np.array(ego_src, dtype=np.float32),
-        robot_center=np.array(robot_center, dtype=np.float32),
-        array_layout=np.array(mic_arr.layout),
-    )
+    npz_payload = {
+        "event_rir": event_rir,
+        "noise_rir": noise_rir,
+        "ego_rir": ego_rir,
+        "room_dim": np.array(room_dim, dtype=np.float32),
+        "footprint_xy": np.array(spec.footprint_xy, dtype=np.float32),
+        "mic_coords": np.array(mic_coords, dtype=np.float32),
+        "event_src": np.array(event_src, dtype=np.float32),
+        "noise_src": np.array(noise_src, dtype=np.float32),
+        "ego_src": np.array(ego_src, dtype=np.float32),
+        "robot_center": np.array(robot_center, dtype=np.float32),
+        "array_layout": np.array(mic_arr.layout),
+        "form_factor": np.array(form_factor),
+        "ego_labels": np.array(ego_labels),
+    }
+    if len(ego_processed) > 1:
+        npz_payload["ego_rirs"] = ego_stack
+    np.savez_compressed(os.path.join(out_dir, npz_rel), **npz_payload)
 
     def dist(src):
         d = np.linalg.norm(mic_coords - np.asarray(src, dtype=float)[None, :], axis=1)
@@ -493,6 +544,9 @@ def generate_robot_task(task):
         "design_version": ROBOT_DESIGN_VERSION,
         "env": env,
         "category": spec.category,
+        "form_factor": form_factor,
+        "housing_filter": mic_arr.housing_filter,
+        "ego_labels": ego_labels,
         "npz": npz_rel,
         "fs": fs,
         "n_mics": n_mics,
@@ -637,6 +691,17 @@ def add_robot_args(parser: argparse.ArgumentParser) -> None:
             f"or a category ({', '.join(ENV_CATEGORIES)})"
         ),
     )
+    parser.add_argument(
+        "--form-factors",
+        "--form_factors",
+        dest="form_factors",
+        type=str,
+        default="wheeled_amr",
+        help=(
+            "Comma-separated robot form factors or 'all' "
+            f"(available: {', '.join(ROBOT_FORM_FACTORS)}; default: wheeled_amr)"
+        ),
+    )
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     parser.add_argument("--seed", type=int, default=2027)
     parser.add_argument(
@@ -659,6 +724,14 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
     unknown = [e for e in envs if e not in ENV_INFOS]
     if unknown:
         _err(f"unknown envs: {unknown}")
+    ff_raw = getattr(args, "form_factors", None) or "wheeled_amr"
+    if ff_raw == "all":
+        form_factors = ROBOT_FORM_FACTORS
+    else:
+        form_factors = tuple(x.strip() for x in ff_raw.split(",") if x.strip())
+        bad_ff = [x for x in form_factors if x not in ROBOT_PROFILES]
+        if bad_ff:
+            _err(f"unknown form_factors: {bad_ff} (available: {list(ROBOT_FORM_FACTORS)})")
     if args.rooms <= 0:
         _err("--rooms must be > 0")
 
@@ -672,7 +745,7 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
         if os.path.exists(os.path.join(args.out_dir, "npz", f"{rid}.npz")):
             skipped += 1
             continue
-        tasks.append((rid, idx, args.fs, args.out_dir, args.seed, envs))
+        tasks.append((rid, idx, args.fs, args.out_dir, args.seed, envs, form_factors))
 
     print(
         f"[start] pra {pra.__version__} generator {GENERATOR_TAG} | rooms={args.rooms} "
