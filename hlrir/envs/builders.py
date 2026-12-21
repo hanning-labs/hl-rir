@@ -1135,19 +1135,20 @@ def build_stairwell_atrium(
     poly = _rect_poly(L, W)
 
     rm = RoleMaterials(rng)
+    # Mix bare concrete/CMU (~40%) with painted block/slab so stairwell covers 1.8–3.5 s
     floor_name, floor_mat = rm.material(
         "floor",
-        {"parking_concrete_slab": 0.55, "terrazzo_floor": 0.45},
+        {"poured_concrete": 0.40, "parking_concrete_slab": 0.35, "terrazzo_floor": 0.25},
         scattering=(0.18, 0.38),
     )
     ceil_name, ceil_mat = rm.material(
         "ceiling",
-        {"parking_concrete_slab": 0.65, "corridor_painted_block": 0.35},
+        {"poured_concrete": 0.35, "parking_concrete_slab": 0.40, "corridor_painted_block": 0.25},
         scattering=(0.18, 0.38),
     )
     wall_name = rm.pick_name(
         "wall",
-        {"corridor_painted_block": 0.45, "painted_cmu_block": 0.35, "gypsum_drywall": 0.20},
+        {"corridor_painted_block": 0.45, "painted_cmu_block": 0.55},
     )
     for side in ("south", "east", "north", "west"):
         rm.record(side, wall_name)
@@ -1168,11 +1169,17 @@ def build_stairwell_atrium(
     )
 
     obstacles: list[ObstacleSpec] = []
-    slab_mat = make_material("parking_concrete_slab", rng, (0.20, 0.42))
+    slab_mat = make_material("parking_concrete_slab", rng, (0.22, 0.45))
     rm.record("landings", "parking_concrete_slab")
     slab_t = 0.22
-    slab_l = float(rng.uniform(0.50, 0.58)) * L
-    slab_w = W - 0.70
+    # Narrower landings (0.36-0.44 * L) open a realistic central shaft/well
+    slab_l = float(rng.uniform(0.36, 0.44)) * L
+    slab_w = W - 0.85
+
+    # Ground floor is always walkable level 0; each landing top is a walkable upper level.
+    support_surfaces: list[tuple[np.ndarray, float, float]] = [
+        (poly.copy(), 0.75, min(2.05, floor_to_floor - 0.55)),
+    ]
 
     for lvl in range(n_levels):
         z_lvl = (lvl + 1) * floor_to_floor
@@ -1187,7 +1194,26 @@ def build_stairwell_atrium(
             size=(slab_l, slab_w, slab_t),
             material_name="parking_concrete_slab",
         )
-        append_obstacle_to_room(room, slab, slab_mat, wall_tags, obstacles)
+        slab_spec = append_obstacle_to_room(room, slab, slab_mat, wall_tags, obstacles)
+        if slab_spec.footprint_xy is not None:
+            z_top = float(slab_spec.z_range[1])
+            support_surfaces.append(
+                (slab_spec.footprint_xy.copy(), z_top + 0.70, min(z_top + 1.95, H - 0.60))
+            )
+
+        # Intermediate mid-flight step/diffuser block across the open shaft to break 18 ms slap flutter
+        z_mid = (lvl + 0.5) * floor_to_floor
+        flight_l = max(0.85, (L - 2.0 * slab_l) + 0.35)
+        flight_w = min(1.35, 0.36 * W)
+        flight_y = (0.04 + 0.5 * flight_w) if lvl % 2 == 0 else (slab_w - 0.5 * flight_w - 0.04)
+        flight_box = OrientedBox(
+            name=f"stair_flight_block_{lvl + 1}",
+            kind="baffle",
+            center=(0.5 * L, flight_y, z_mid),
+            size=(flight_l, flight_w, 0.24),
+            material_name="parking_concrete_slab",
+        )
+        append_obstacle_to_room(room, flight_box, slab_mat, wall_tags, obstacles)
 
     scene = _finalize_scene(
         ENV_INFOS["stairwell_atrium"],
@@ -1204,8 +1230,9 @@ def build_stairwell_atrium(
     return scene, PlacementHints(
         0.50,
         (0.9, floor_to_floor - 0.5),
-        (0.7, H - 1.2),
+        (0.75, H - 1.2),
         0.65,
+        support_surfaces=support_surfaces,
     )
 
 

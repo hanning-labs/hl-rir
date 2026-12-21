@@ -189,6 +189,9 @@ class PlacementHints:
     mic_z_range: tuple[float, float]
     src_z_range: tuple[float, float]
     min_src_mic_dist: float = 0.50
+    # Optional list of walkable (polygon_xy, z_min, z_max) surfaces for multi-level rooms
+    # (e.g., stairwell landings) so sources/mics never float in empty mid-air.
+    support_surfaces: list[tuple[np.ndarray, float, float]] | None = None
 
 
 @dataclass

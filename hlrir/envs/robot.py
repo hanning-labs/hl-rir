@@ -295,6 +295,7 @@ def attach_robot_array(
     wall_margin: float = 0.30,
     min_src_mic_dist: float = 0.60,
     adapt_ray_tracing: bool = True,
+    support_surfaces: list[tuple[np.ndarray, float, float]] | None = None,
 ) -> dict:
     """Attach a rotated robot chassis + N-mic array (+ sources) to an `EnvironmentScene`.
 
@@ -490,29 +491,41 @@ def attach_robot_array(
     event_src = None
     noise_src = None
 
+    def _pick_source(min_dist_to: list) -> list[float]:
+        if support_surfaces:
+            for _ in range(len(support_surfaces) * 3):
+                surf_poly, z_lo, z_hi = support_surfaces[int(rng.integers(0, len(support_surfaces)))]
+                xs, ys = surf_poly[:, 0], surf_poly[:, 1]
+                eff_margin = min(wall_margin, 0.25 * min(float(xs.max() - xs.min()), float(ys.max() - ys.min())))
+                try:
+                    return sample_free_point(
+                        rng,
+                        surf_poly,
+                        scene.spec.height,
+                        (z_lo, z_hi),
+                        scene.spec.obstacles,
+                        wall_margin=max(0.15, eff_margin),
+                        obstacle_margin=0.18,
+                        min_dist_to=min_dist_to,
+                        min_dist=min_src_mic_dist,
+                    )
+                except RuntimeError:
+                    continue
+        return sample_free_point(
+            rng,
+            scene.spec.footprint_xy,
+            scene.spec.height,
+            z_bounds,
+            scene.spec.obstacles,
+            wall_margin=wall_margin,
+            obstacle_margin=0.18,
+            min_dist_to=min_dist_to,
+            min_dist=min_src_mic_dist,
+        )
+
     if add_event_noise_sources:
-        event_src = sample_free_point(
-            rng,
-            scene.spec.footprint_xy,
-            scene.spec.height,
-            z_bounds,
-            scene.spec.obstacles,
-            wall_margin=wall_margin,
-            obstacle_margin=0.18,
-            min_dist_to=mic_pts,
-            min_dist=min_src_mic_dist,
-        )
-        noise_src = sample_free_point(
-            rng,
-            scene.spec.footprint_xy,
-            scene.spec.height,
-            z_bounds,
-            scene.spec.obstacles,
-            wall_margin=wall_margin,
-            obstacle_margin=0.18,
-            min_dist_to=mic_pts + [event_src],
-            min_dist=min_src_mic_dist,
-        )
+        event_src = _pick_source(mic_pts)
+        noise_src = _pick_source(mic_pts + [event_src])
         scene.room.add_source(event_src)
         scene.spec.sources.append(
             SourceSpec(

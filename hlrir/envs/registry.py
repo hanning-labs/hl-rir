@@ -65,6 +65,51 @@ def _seed_pra(seed: int) -> None:
     pra.constants.set("num_threads", 1)
 
 
+def _sample_on_support(
+    rng: np.random.Generator,
+    surfaces: list[tuple[np.ndarray, float, float]],
+    height: float,
+    obstacles: list,
+    *,
+    wall_margin: float,
+    obstacle_margin: float = 0.18,
+    min_dist_to: list | None = None,
+    min_dist: float = 0.0,
+) -> list[float]:
+    """Sample a free point anchored above one of the walkable `support_surfaces`."""
+    for _ in range(len(surfaces) * 3):
+        idx = int(rng.integers(0, len(surfaces)))
+        surf_poly, z_lo, z_hi = surfaces[idx]
+        # Use smaller inner margin on compact landings so valid area stays generous
+        xs, ys = surf_poly[:, 0], surf_poly[:, 1]
+        eff_margin = min(wall_margin, 0.25 * min(float(xs.max() - xs.min()), float(ys.max() - ys.min())))
+        try:
+            return sample_free_point(
+                rng,
+                surf_poly,
+                height,
+                (z_lo, z_hi),
+                obstacles,
+                wall_margin=max(0.15, eff_margin),
+                obstacle_margin=obstacle_margin,
+                min_dist_to=min_dist_to,
+                min_dist=min_dist,
+            )
+        except RuntimeError:
+            continue
+    # Fallback to the ground-level surface without min_dist tightening
+    surf_poly, z_lo, z_hi = surfaces[0]
+    return sample_free_point(
+        rng,
+        surf_poly,
+        height,
+        (z_lo, z_hi),
+        obstacles,
+        wall_margin=min(wall_margin, 0.35),
+        obstacle_margin=obstacle_margin,
+    )
+
+
 def build_scene(
     env_name: str,
     *,
@@ -112,39 +157,70 @@ def build_scene(
             src_z_range=hints.src_z_range,
             wall_margin=min(hints.wall_margin, 0.50),
             min_src_mic_dist=hints.min_src_mic_dist,
+            support_surfaces=hints.support_surfaces,
         )
     elif add_default_sources:
-        mic_pos = sample_free_point(
-            gen,
-            scene.spec.footprint_xy,
-            scene.spec.height,
-            hints.mic_z_range,
-            scene.spec.obstacles,
-            wall_margin=hints.wall_margin,
-            obstacle_margin=0.18,
-        )
-        event_src = sample_free_point(
-            gen,
-            scene.spec.footprint_xy,
-            scene.spec.height,
-            hints.src_z_range,
-            scene.spec.obstacles,
-            wall_margin=hints.wall_margin,
-            obstacle_margin=0.18,
-            min_dist_to=[mic_pos],
-            min_dist=hints.min_src_mic_dist,
-        )
-        noise_src = sample_free_point(
-            gen,
-            scene.spec.footprint_xy,
-            scene.spec.height,
-            hints.src_z_range,
-            scene.spec.obstacles,
-            wall_margin=hints.wall_margin,
-            obstacle_margin=0.18,
-            min_dist_to=[mic_pos, event_src],
-            min_dist=hints.min_src_mic_dist,
-        )
+        if hints.support_surfaces:
+            mic_pos = _sample_on_support(
+                gen,
+                hints.support_surfaces,
+                scene.spec.height,
+                scene.spec.obstacles,
+                wall_margin=hints.wall_margin,
+                obstacle_margin=0.18,
+            )
+            event_src = _sample_on_support(
+                gen,
+                hints.support_surfaces,
+                scene.spec.height,
+                scene.spec.obstacles,
+                wall_margin=hints.wall_margin,
+                obstacle_margin=0.18,
+                min_dist_to=[mic_pos],
+                min_dist=hints.min_src_mic_dist,
+            )
+            noise_src = _sample_on_support(
+                gen,
+                hints.support_surfaces,
+                scene.spec.height,
+                scene.spec.obstacles,
+                wall_margin=hints.wall_margin,
+                obstacle_margin=0.18,
+                min_dist_to=[mic_pos, event_src],
+                min_dist=hints.min_src_mic_dist,
+            )
+        else:
+            mic_pos = sample_free_point(
+                gen,
+                scene.spec.footprint_xy,
+                scene.spec.height,
+                hints.mic_z_range,
+                scene.spec.obstacles,
+                wall_margin=hints.wall_margin,
+                obstacle_margin=0.18,
+            )
+            event_src = sample_free_point(
+                gen,
+                scene.spec.footprint_xy,
+                scene.spec.height,
+                hints.src_z_range,
+                scene.spec.obstacles,
+                wall_margin=hints.wall_margin,
+                obstacle_margin=0.18,
+                min_dist_to=[mic_pos],
+                min_dist=hints.min_src_mic_dist,
+            )
+            noise_src = sample_free_point(
+                gen,
+                scene.spec.footprint_xy,
+                scene.spec.height,
+                hints.src_z_range,
+                scene.spec.obstacles,
+                wall_margin=hints.wall_margin,
+                obstacle_margin=0.18,
+                min_dist_to=[mic_pos, event_src],
+                min_dist=hints.min_src_mic_dist,
+            )
         scene.room.add_microphone(mic_pos)
         scene.room.add_source(event_src)
         scene.room.add_source(noise_src)
