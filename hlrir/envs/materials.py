@@ -69,6 +69,9 @@ SURFACE_PRESETS: dict[str, list[float]] = {
     "civic_hall_pews_floor": [0.14, 0.18, 0.22, 0.26, 0.28, 0.30, 0.30],
     "gym_floor_equipped": [0.08, 0.10, 0.12, 0.14, 0.16, 0.18, 0.18],
     "kitchen_painted_wall": [0.14, 0.12, 0.10, 0.11, 0.12, 0.13, 0.14],
+    # Balanced commercial / transit ceiling presets (replaces inverted db:ceiling_metal_panel)
+    "retail_acoustic_deck": [0.22, 0.30, 0.40, 0.46, 0.46, 0.44, 0.42],
+    "transit_ceiling_baffle": [0.15, 0.22, 0.30, 0.32, 0.28, 0.25, 0.22],
 }
 
 # Bundled pyroomacoustics DB (preserving each entry's native center_freqs grid).
@@ -134,7 +137,7 @@ DEFAULT_ROLE_POOLS: dict[str, dict[str, float]] = {
         "db:ceiling_plasterboard": 0.12,
         "db:ceiling_fibre_absorber": 0.08,
         "db:ceiling_fissured_tile": 0.06,
-        "db:ceiling_metal_panel": 0.08,
+        "retail_acoustic_deck": 0.08,
         "db:ceiling_perforated_gypsum_board": 0.05,
         "db:ceiling_melamine_foam": 0.03,
         "db:plasterboard": 0.06,

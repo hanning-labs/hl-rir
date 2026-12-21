@@ -603,7 +603,7 @@ def build_warehouse_aisles(
     )
     ceil_name, ceil_mat = rm.material(
         "ceiling",
-        {"corrugated_metal_roof": 0.50, "acoustic_decking_perforated": 0.40, "db:ceiling_metal_panel": 0.10},
+        {"corrugated_metal_roof": 0.55, "acoustic_decking_perforated": 0.45},
         scattering=(0.25, 0.55),
     )
     wall_name = rm.pick_name(
@@ -807,7 +807,7 @@ def build_retail_supermarket(
     )
     ceil_name, ceil_mat = rm.material(
         "ceiling",
-        {"db:ceiling_metal_panel": 0.40, "acoustic_ceiling_tile": 0.35, "corrugated_metal_roof": 0.25},
+        {"retail_acoustic_deck": 0.40, "acoustic_ceiling_tile": 0.35, "corrugated_metal_roof": 0.25},
         scattering=(0.20, 0.45),
     )
     wall_name = rm.pick_name("wall", {"gypsum_drywall": 0.45, "painted_cmu_block": 0.35, "db:plasterboard": 0.20})
@@ -1014,7 +1014,7 @@ def build_transit_concourse(
     )
     ceil_name, ceil_mat = rm.material(
         "ceiling",
-        {"parking_concrete_slab": 0.45, "db:ceiling_metal_panel": 0.35, "corrugated_metal_roof": 0.20},
+        {"parking_concrete_slab": 0.45, "transit_ceiling_baffle": 0.35, "corrugated_metal_roof": 0.20},
         scattering=(0.20, 0.45),
     )
     side_wall = rm.pick_name(
