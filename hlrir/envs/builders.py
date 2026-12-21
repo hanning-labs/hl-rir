@@ -730,17 +730,20 @@ def build_open_plan_office(
         {"acoustic_ceiling_tile": 0.70, "db:ceiling_fibre_absorber": 0.20, "db:ceiling_fissured_tile": 0.10},
         scattering=(0.20, 0.35),
     )
-    wall_name = rm.pick_name("wall", {"gypsum_drywall": 0.55, "db:plasterboard": 0.30, "db:wooden_lining": 0.15})
+    wall_name = rm.pick_name(
+        "wall",
+        {"furnished_drywall": 0.45, "gypsum_drywall": 0.30, "db:plasterboard": 0.15, "db:wooden_lining": 0.10},
+    )
     rm.record("window_wall", "glass_storefront")
     rm.record("south", "glass_storefront")
     for side in ("east", "north", "west"):
         rm.record(side, wall_name)
 
     wall_mats = [
-        ("glass", "glass_storefront", make_material("glass_storefront", rng, (0.10, 0.25))),
-        ("wall", wall_name, make_material(wall_name, rng, (0.15, 0.35))),
-        ("wall", wall_name, make_material(wall_name, rng, (0.15, 0.35))),
-        ("wall", wall_name, make_material(wall_name, rng, (0.15, 0.35))),
+        ("glass", "glass_storefront", make_material("glass_storefront", rng, (0.15, 0.32))),
+        ("wall", wall_name, make_material(wall_name, rng, (0.30, 0.55))),
+        ("wall", wall_name, make_material(wall_name, rng, (0.30, 0.55))),
+        ("wall", wall_name, make_material(wall_name, rng, (0.30, 0.55))),
     ]
     room, wall_tags = build_extruded_room(
         poly,
@@ -784,21 +787,22 @@ def build_open_plan_office(
         )
         append_obstacle_to_room(room, conf_south, glass_mat, wall_tags, obstacles)
 
+    # Elevated open-bottom conference tabletop slab (z = 0.70..0.76 m)
     ct_box = OrientedBox(
         name="conference_table",
         kind="furniture",
-        center=(cx0 + 0.52 * conf_l, cy0 + 0.52 * conf_w, 0.002 + 0.38),
-        size=(min(2.6, conf_l - 1.8), min(1.15, conf_w - 1.8), 0.76),
+        center=(cx0 + 0.52 * conf_l, cy0 + 0.52 * conf_w, 0.73),
+        size=(min(2.6, conf_l - 1.8), min(1.15, conf_w - 1.8), 0.06),
         material_name="wood_furniture",
     )
+    desk_mat = make_material("wood_furniture", rng, (0.15, 0.35))
     rm.record("conference_table", "wood_furniture")
-    append_obstacle_to_room(
-        room, ct_box, make_material("wood_furniture", rng, (0.15, 0.35)), wall_tags, obstacles
-    )
+    append_obstacle_to_room(room, ct_box, desk_mat, wall_tags, obstacles)
 
     cub_h = float(rng.uniform(1.38, 1.65))
-    cub_mat = make_material("cubicle_fabric_panel", rng, (0.25, 0.45))
+    cub_mat = make_material("cubicle_fabric_panel", rng, (0.28, 0.50))
     rm.record("cubicles", "cubicle_fabric_panel")
+    rm.record("desks", "wood_furniture")
 
     open_x_max = cx0 - 1.6
     n_cols = 2 if open_x_max < 11.5 else 3
@@ -810,6 +814,7 @@ def build_open_plan_office(
     c_idx = 0
     for ry in row_ys:
         for rx in col_xs:
+            # X spine divider
             panel = OrientedBox(
                 name=f"cubicle_panel_{c_idx}",
                 kind="cubicle",
@@ -818,12 +823,32 @@ def build_open_plan_office(
                 material_name="cubicle_fabric_panel",
             )
             append_obstacle_to_room(room, panel, cub_mat, wall_tags, obstacles)
+            # Perpendicular Y wing divider (3 mm gap prevents coplanar faces)
+            wing_len = min(1.35, 0.55 * cub_len)
+            wing = OrientedBox(
+                name=f"cubicle_wing_{c_idx}",
+                kind="cubicle",
+                center=(float(rx), float(ry) + 0.053 + 0.5 * wing_len, 0.002 + 0.5 * cub_h),
+                size=(0.10, wing_len, cub_h),
+                material_name="cubicle_fabric_panel",
+            )
+            append_obstacle_to_room(room, wing, cub_mat, wall_tags, obstacles)
+            # Elevated open-bottom desk slab beside the spine (3 mm gap)
+            desk_w = min(0.72, 0.45 * wing_len)
+            desk = OrientedBox(
+                name=f"cubicle_desk_{c_idx}",
+                kind="furniture",
+                center=(float(rx) + 0.053 + 0.48 * (0.5 * cub_len), float(ry) + 0.053 + 0.5 * desk_w, 0.725),
+                size=(0.46 * cub_len, desk_w, 0.05),
+                material_name="wood_furniture",
+            )
+            append_obstacle_to_room(room, desk, desk_mat, wall_tags, obstacles)
             c_idx += 1
 
     scene = _finalize_scene(
         ENV_INFOS["open_plan_office"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used
     )
-    return scene, PlacementHints(0.50, (0.9, H - 0.5), (0.8, H - 0.5), 0.60)
+    return scene, PlacementHints(0.50, (0.9, min(1.85, H - 0.5)), (0.85, min(1.80, H - 0.5)), 0.60)
 
 
 # ---------------------------------------------------------------------------
