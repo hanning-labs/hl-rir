@@ -435,6 +435,22 @@ def attach_robot_array(
         world_xy = local_xy @ R.T + center_xy
         mic_coords = np.column_stack([world_xy, np.full(n_mics, mic_z)])
 
+    # Pre-sample ego source so configure_room_ray_tracing can enforce r_recv <= 0.70 * d_ego
+    ego_src: list[float] | None = None
+    min_mic_ego_dist: float | None = None
+    if add_ego_source:
+        # C3 fix: motor/drive ego-noise radiates from open underbody gap!
+        ego_local_xy = np.array(
+            [rng.uniform(-0.25 * L, 0.25 * L), rng.uniform(-0.25 * W, 0.25 * W)],
+            dtype=float,
+        )
+        ego_world_xy = ego_local_xy @ R.T + center_xy
+        ego_z = float(rng.uniform(0.02, max(0.025, z_clear - 0.015)))
+        ego_src = [float(ego_world_xy[0]), float(ego_world_xy[1]), ego_z]
+        min_mic_ego_dist = float(
+            np.min(np.linalg.norm(mic_coords - np.asarray(ego_src, dtype=float)[None, :], axis=1))
+        )
+
     # 3. Configure robot-appropriate ray tracing & cap polygonal max_order <= 2 (H1, H2)
     if adapt_ray_tracing:
         spans = scene.spec.room_dim
@@ -444,6 +460,7 @@ def attach_robot_array(
             is_robot=True,
             min_room_span=float(min(spans)),
             min_chassis_dim=min(L, W),
+            min_mic_ego_dist=min_mic_ego_dist,
             energy_thres=1e-6,
         )
 
@@ -472,7 +489,6 @@ def attach_robot_array(
     mic_pts = [mic_coords[m] for m in range(n_mics)]
     event_src = None
     noise_src = None
-    ego_src = None
 
     if add_event_noise_sources:
         event_src = sample_free_point(
@@ -516,15 +532,7 @@ def attach_robot_array(
             )
         )
 
-    if add_ego_source:
-        # C3 fix: motor/drive ego-noise radiates from open underbody gap!
-        ego_local_xy = np.array(
-            [rng.uniform(-0.25 * L, 0.25 * L), rng.uniform(-0.25 * W, 0.25 * W)],
-            dtype=float,
-        )
-        ego_world_xy = ego_local_xy @ R.T + center_xy
-        ego_z = float(rng.uniform(0.02, max(0.025, z_clear - 0.015)))
-        ego_src = [float(ego_world_xy[0]), float(ego_world_xy[1]), ego_z]
+    if ego_src is not None:
         scene.room.add_source(ego_src)
         scene.spec.sources.append(
             SourceSpec(

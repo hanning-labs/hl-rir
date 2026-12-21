@@ -383,6 +383,9 @@ def configure_room_ray_tracing(
     is_robot: bool = False,
     min_room_span: float | None = None,
     min_chassis_dim: float | None = None,
+    min_mic_ego_dist: float | None = None,
+    has_directional_mics: bool = False,
+    hist_bin_size_override: float | None = None,
     n_rays_override: int | None = None,
     receiver_radius_override: float | None = None,
     energy_thres: float = 1e-6,
@@ -391,10 +394,13 @@ def configure_room_ray_tracing(
     """Configure physically sound, dynamic ray-tracing parameters (H1, H2, L1 fixes).
 
     - Caps `max_order <= 2` when `len(room.walls) > 10` to avoid O(N^3) polygonal ISM blowup.
-    - Sets dynamic `time_thres = max(10.0, min(18.0, 1.5 * rt60_est))` indoors so
-      reverberant tails never cliff-truncate at 10 s, and `2.5 s` semi-outdoors.
-    - Caps `receiver_radius <= 0.20 m` for robot arrays (H2: prevents sphere-through-chassis
-      leakage) and scales `n_rays` with volume.
+    - Sets dynamic `time_thres` off the slowest octave band (when available) indoors so
+      low-frequency tails never cliff-truncate, and `2.5 s` semi-outdoors.
+    - Caps `receiver_radius <= 0.20 m` AND `<= 0.70 * min_mic_ego_dist` (floor `0.045 m`)
+      for robot arrays to prevent both sphere-through-chassis leakage and near-field
+      source-swallowing spikes.
+    - Scales `hist_bin_size` (`8 ms` for `V > 1,200 m³` or semi-outdoor) and `n_rays`
+      (up to `25k–30k` for large/semi-outdoor robot rooms) to prevent tail starvation.
     """
     if len(room.walls) > 10 and room.max_order > 2:
         room.max_order = 2
@@ -408,9 +414,15 @@ def configure_room_ray_tracing(
     if not is_semi_outdoor:
         for formula in ("eyring", "sabine"):
             try:
-                v = float(room.rt60_theory(formula=formula))
-                if np.isfinite(v) and v > 0.0:
-                    rt60_est = v
+                v = room.rt60_theory(formula=formula)
+                if np.ndim(v) > 0:
+                    arr = np.asarray(v, dtype=float)
+                    finite = arr[np.isfinite(arr) & (arr > 0.0)]
+                    v_scalar = float(np.max(finite)) if finite.size > 0 else np.nan
+                else:
+                    v_scalar = float(v)
+                if np.isfinite(v_scalar) and v_scalar > 0.0:
+                    rt60_est = v_scalar
                     break
             except Exception:
                 continue
@@ -426,35 +438,53 @@ def configure_room_ray_tracing(
     if receiver_radius_override is not None:
         r_recv = float(receiver_radius_override)
     elif is_robot:
-        # H2: cap robot receiver_radius <= 0.20 m and <= 0.25 * min_room_span
+        # H2 + near-field guard: cap <= 0.20 m, <= 0.25*min_span, <= 0.42*min_chassis, <= 0.70*d_ego
         r_cap = 0.20
         if min_room_span is not None:
             r_cap = min(r_cap, 0.25 * float(min_room_span))
         if min_chassis_dim is not None:
-            r_cap = min(r_cap, max(0.12, 0.42 * float(min_chassis_dim)))
-        r_recv = float(np.clip(r_cap, 0.12, 0.20))
+            r_cap = min(r_cap, max(0.05, 0.42 * float(min_chassis_dim)))
+        if min_mic_ego_dist is not None and np.isfinite(min_mic_ego_dist) and min_mic_ego_dist > 0.0:
+            r_cap = min(r_cap, 0.70 * float(min_mic_ego_dist))
+        r_recv = float(np.clip(r_cap, 0.045, 0.20))
     else:
         r_cap = 0.45 if vol > 1500.0 else (0.35 if vol > 250.0 else 0.25)
         if min_room_span is not None:
             r_cap = min(r_cap, 0.25 * float(min_room_span))
         r_recv = float(np.clip(r_cap, 0.15, 0.45))
 
+    if hist_bin_size_override is not None:
+        hist_bin_size = float(hist_bin_size_override)
+    elif vol > 1200.0 or is_semi_outdoor:
+        hist_bin_size = 0.008
+    else:
+        hist_bin_size = 0.004
+
     if n_rays_override is not None:
         n_rays = int(n_rays_override)
     else:
-        # Volume-aware Vorlaender sizing, bounded for practical generation throughput
+        # Volume-aware Vorlaender sizing using actual hist_bin_size
         k_hits = 4.0 if is_robot else 3.5
-        raw_rays = k_hits * vol / (np.pi * (r_recv ** 2) * float(room.c) * 0.004)
+        raw_rays = k_hits * vol / (np.pi * (r_recv ** 2) * float(room.c) * hist_bin_size)
         lo_rays = 4000 if is_robot else 3000
-        hi_rays = 10000 if is_robot else 8500
+        if is_semi_outdoor:
+            hi_rays = 30000 if is_robot else 20000
+        elif vol > 1500.0:
+            hi_rays = 25000 if is_robot else 15000
+        else:
+            hi_rays = 10000 if is_robot else 8500
         n_rays = int(np.clip(round(raw_rays), lo_rays, hi_rays))
 
-    room.set_ray_tracing(
-        n_rays=n_rays,
-        receiver_radius=r_recv,
-        energy_thres=float(energy_thres),
-        time_thres=time_thres,
-    )
+    rt_kwargs: dict = {
+        "n_rays": n_rays,
+        "receiver_radius": r_recv,
+        "energy_thres": float(energy_thres),
+        "time_thres": time_thres,
+        "hist_bin_size": hist_bin_size,
+    }
+    if has_directional_mics:
+        rt_kwargs["receiver_n_directions"] = 64
+    room.set_ray_tracing(**rt_kwargs)
 
 
 def rebuild_room_engine(room: pra.Room) -> None:
