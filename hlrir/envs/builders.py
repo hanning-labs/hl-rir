@@ -153,6 +153,30 @@ ENV_INFOS: dict[str, EnvInfo] = {
         supports_robot=True,
         default_count=200,
     ),
+    "suburban_campus_courtyard": EnvInfo(
+        name="suburban_campus_courtyard",
+        title="Suburban Campus Courtyard",
+        description=(
+            "Open semi-outdoor plaza with 2-3 anechoic open sides, low brick/glass "
+            "facades, planters, open-bottom benches, and tree trunks — ultra-dry positive-DRR outdoor."
+        ),
+        category="semi_outdoor",
+        is_semi_outdoor=True,
+        supports_robot=True,
+        default_count=150,
+    ),
+    "loading_bay_threshold": EnvInfo(
+        name="loading_bay_threshold",
+        title="Loading Bay Indoor-Outdoor Threshold",
+        description=(
+            "Semi-outdoor loading bay linking a covered CMU interior bay (low roof slab + "
+            "bay-door jambs) directly to an open-sky asphalt apron."
+        ),
+        category="semi_outdoor",
+        is_semi_outdoor=True,
+        supports_robot=True,
+        default_count=150,
+    ),
 }
 
 
@@ -1446,6 +1470,176 @@ def build_urban_street_canyon(
     return scene, PlacementHints(1.2, (1.1, 2.2), (0.6, 2.4), 1.0)
 
 
+def build_suburban_campus_courtyard(
+    rng: np.random.Generator, fs: int, seed: int, **_kw
+) -> tuple[EnvironmentScene, PlacementHints]:
+    from hlrir.envs.geometry import OrientedPrism, append_prism_to_room
+
+    L = float(rng.uniform(18.0, 32.0))
+    W = float(rng.uniform(14.0, 24.0))
+    H = float(rng.uniform(10.0, 14.0))
+    poly = _rect_poly(L, W)
+
+    rm = RoleMaterials(rng)
+    floor_name, floor_mat = rm.material(
+        "floor",
+        {"gravel_yard": 0.45, "asphalt_concrete": 0.35, "db:concrete_floor": 0.20},
+        scattering=(0.20, 0.45),
+    )
+    facade_name = rm.pick_name(
+        "facade", {"brick_concrete_facade": 0.55, "db:brickwork": 0.25, "glass_storefront": 0.20}
+    )
+    two_facades = bool(rng.random() < 0.45)
+    rm.record("north", facade_name)
+    rm.record("west", facade_name if two_facades else "anechoic_sky_open")
+    rm.record("south", "anechoic_sky_open")
+    rm.record("east", "anechoic_sky_open")
+    rm.record("ceiling", "anechoic_sky_open")
+
+    wall_mats = [
+        ("open_sky", "anechoic_sky_open", make_material("anechoic_sky_open", rng)),
+        ("open_sky", "anechoic_sky_open", make_material("anechoic_sky_open", rng)),
+        ("facade", facade_name, make_material(facade_name, rng, (0.20, 0.45))),
+        ("facade" if two_facades else "open_sky",
+         facade_name if two_facades else "anechoic_sky_open",
+         make_material(facade_name if two_facades else "anechoic_sky_open", rng, (0.20, 0.45))),
+    ]
+    room, wall_tags = build_extruded_room(
+        poly, H, wall_mats,
+        floor_spec=(floor_name, floor_mat),
+        ceiling_spec=("anechoic_sky_open", make_material("anechoic_sky_open", rng)),
+        fs=fs, max_order=2, ray_tracing=False, is_semi_outdoor=True,
+        wall_names=["south", "east", "north", "west"],
+    )
+
+    obstacles: list[ObstacleSpec] = []
+    planter_mat = make_material("painted_cmu_block", rng, (0.25, 0.50))
+    bench_mat = make_material("wood_furniture", rng, (0.20, 0.40))
+    rm.record("planters", "painted_cmu_block")
+    rm.record("benches", "wood_furniture")
+
+    for i, frac in enumerate((0.30, 0.68)):
+        px = frac * L
+        py = W - 2.6 if i == 0 else 4.2
+        planter = OrientedBox(
+            name=f"courtyard_planter_{i}", kind="furniture",
+            center=(px, py, 0.002 + 0.30), size=(2.6, 1.4, 0.60),
+            material_name="painted_cmu_block",
+        )
+        append_obstacle_to_room(room, planter, planter_mat, wall_tags, obstacles)
+        bench = OrientedBox(
+            name=f"courtyard_bench_{i}", kind="furniture",
+            center=(px, py + (1.6 if i == 1 else -1.6), 0.46), size=(2.0, 0.55, 0.06),
+            material_name="wood_furniture",
+        )
+        append_obstacle_to_room(room, bench, bench_mat, wall_tags, obstacles)
+
+    trunk = OrientedPrism(
+        name="courtyard_tree_0", kind="pillar",
+        center=(0.50 * L, 0.50 * W, 0.002 + 1.8), radius=0.35, height=3.6,
+        n_sides=8, material_name="wood_furniture",
+    )
+    append_prism_to_room(room, trunk, bench_mat, wall_tags, obstacles, material_name="wood_furniture")
+
+    scene = _finalize_scene(
+        ENV_INFOS["suburban_campus_courtyard"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used,
+        extra={"n_facades": 2 if two_facades else 1},
+    )
+    return scene, PlacementHints(2.0, (1.1, 2.2), (0.6, 2.2), 1.0)
+
+
+def build_loading_bay_threshold(
+    rng: np.random.Generator, fs: int, seed: int, **_kw
+) -> tuple[EnvironmentScene, PlacementHints]:
+    L_bay = float(rng.uniform(8.0, 12.0))
+    L_apron = float(rng.uniform(10.0, 14.0))
+    L = L_bay + L_apron
+    W = float(rng.uniform(8.5, 12.0))
+    H_bay = float(rng.uniform(4.2, 5.2))
+    H = float(rng.uniform(9.0, 11.0))
+    poly = _rect_poly(L, W)
+
+    rm = RoleMaterials(rng)
+    floor_name, floor_mat = rm.material(
+        "floor", {"asphalt_concrete": 0.55, "industrial_concrete_floor": 0.45},
+        scattering=(0.20, 0.45),
+    )
+    bay_wall = rm.pick_name("bay_wall", {"painted_cmu_block": 0.65, "db:rough_concrete": 0.35})
+    rm.record("west", bay_wall)
+    rm.record("south", bay_wall)
+    rm.record("north", bay_wall)
+    rm.record("east", "anechoic_sky_open")
+    rm.record("ceiling", "anechoic_sky_open")
+
+    wall_mats = [
+        ("facade", bay_wall, make_material(bay_wall, rng, (0.25, 0.50))),
+        ("open_sky", "anechoic_sky_open", make_material("anechoic_sky_open", rng)),
+        ("facade", bay_wall, make_material(bay_wall, rng, (0.25, 0.50))),
+        ("facade", bay_wall, make_material(bay_wall, rng, (0.25, 0.50))),
+    ]
+    room, wall_tags = build_extruded_room(
+        poly, H, wall_mats,
+        floor_spec=(floor_name, floor_mat),
+        ceiling_spec=("anechoic_sky_open", make_material("anechoic_sky_open", rng)),
+        fs=fs, max_order=2, ray_tracing=False, is_semi_outdoor=True,
+        wall_names=["south", "east", "north", "west"],
+    )
+
+    obstacles: list[ObstacleSpec] = []
+    cmu_mat = make_material(bay_wall, rng, (0.25, 0.50))
+    roof_mat = make_material("corrugated_metal_roof", rng, (0.25, 0.50))
+    rm.record("bay_roof", "corrugated_metal_roof")
+
+    # Indoor bay roof slab (z = H_bay .. H_bay + 0.25)
+    roof_slab = OrientedBox(
+        name="loading_bay_roof", kind="canopy",
+        center=(0.5 * L_bay, 0.5 * W, H_bay + 0.125),
+        size=(L_bay - 0.04, W - 0.04, 0.25),
+        material_name="corrugated_metal_roof",
+    )
+    append_obstacle_to_room(room, roof_slab, roof_mat, wall_tags, obstacles)
+
+    # Bay door jambs + lintel at x = L_bay (opening width 3.6 - 4.4 m)
+    door_w = float(rng.uniform(3.6, min(4.4, W - 2.4)))
+    jamb_w = 0.5 * (W - door_w) - 0.04
+    door_h = min(3.4, H_bay - 0.45)
+    if jamb_w > 0.35:
+        for j_i, jy in enumerate((0.02 + 0.5 * jamb_w, W - 0.02 - 0.5 * jamb_w)):
+            jamb = OrientedBox(
+                name=f"bay_jamb_{j_i}", kind="partition",
+                center=(L_bay - 0.14, jy, 0.002 + 0.5 * (H_bay - 0.01)),
+                size=(0.24, jamb_w, H_bay - 0.01),
+                material_name=bay_wall,
+            )
+            append_obstacle_to_room(room, jamb, cmu_mat, wall_tags, obstacles)
+    lintel_h = H_bay - door_h - 0.02
+    if lintel_h > 0.2:
+        lintel = OrientedBox(
+            name="bay_lintel", kind="partition",
+            center=(L_bay - 0.14, 0.5 * W, door_h + 0.5 * lintel_h),
+            size=(0.24, door_w, lintel_h),
+            material_name=bay_wall,
+        )
+        append_obstacle_to_room(room, lintel, cmu_mat, wall_tags, obstacles)
+
+    # Staging pallet inside bay
+    pallet = OrientedBox(
+        name="bay_pallet_0", kind="rack",
+        center=(2.6, 2.2, 0.002 + 0.55), size=(1.3, 1.1, 1.1),
+        material_name="retail_stocked_shelf",
+    )
+    rm.record("pallets", "retail_stocked_shelf")
+    append_obstacle_to_room(
+        room, pallet, make_material("retail_stocked_shelf", rng, (0.30, 0.55)), wall_tags, obstacles
+    )
+
+    scene = _finalize_scene(
+        ENV_INFOS["loading_bay_threshold"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used,
+        extra={"bay_depth_m": round(L_bay, 2), "apron_depth_m": round(L_apron, 2)},
+    )
+    return scene, PlacementHints(1.2, (1.0, min(2.4, H_bay - 0.8)), (0.6, min(2.4, H_bay - 0.8)), 0.9)
+
+
 ENV_BUILDERS: dict[str, Callable[..., tuple[EnvironmentScene, PlacementHints]]] = {
     "l_shaped_apartment": build_l_shaped_apartment,
     "domestic_kitchen": build_domestic_kitchen,
@@ -1457,4 +1651,6 @@ ENV_BUILDERS: dict[str, Callable[..., tuple[EnvironmentScene, PlacementHints]]] 
     "transit_concourse": build_transit_concourse,
     "stairwell_atrium": build_stairwell_atrium,
     "urban_street_canyon": build_urban_street_canyon,
+    "suburban_campus_courtyard": build_suburban_campus_courtyard,
+    "loading_bay_threshold": build_loading_bay_threshold,
 }
