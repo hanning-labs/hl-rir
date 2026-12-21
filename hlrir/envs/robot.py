@@ -48,6 +48,73 @@ ROBOT_LAYOUTS: tuple[str, ...] = (
     "front_linear_bar",
 )
 
+DIRECTIVITY_PATTERNS: tuple[str, ...] = (
+    "omni",
+    "subcardioid",
+    "cardioid",
+    "hypercardioid",
+    "figure8",
+)
+
+_CARDIOID_GAIN: dict[str, float] = {
+    "subcardioid": 0.70,
+    "cardioid": 0.50,
+    "hypercardioid": 0.25,
+    "figure8": 0.00,
+}
+
+
+def make_mic_directivity(
+    pattern: str | None,
+    azimuth_rad: float = 0.0,
+    colatitude_rad: float = float(np.pi / 2.0),
+):
+    """Build a `pra.directivities.CardioidFamily` or `None` for fast omni path.
+
+    Passing `None` instead of `Omnidirectional()` keeps `libroom`'s fast
+    omnidirectional histogram (~5x faster in hybrid RT+ISM).
+    """
+    if pattern is None or pattern == "omni":
+        return None
+    if pattern not in _CARDIOID_GAIN:
+        raise ValueError(
+            f"Unknown directivity pattern {pattern!r}; expected one of {DIRECTIVITY_PATTERNS}"
+        )
+    from pyroomacoustics.directivities import CardioidFamily, DirectionVector
+
+    return CardioidFamily(
+        orientation=DirectionVector(azimuth=float(azimuth_rad), colatitude=float(colatitude_rad), degrees=False),
+        p=_CARDIOID_GAIN[pattern],
+    )
+
+
+@dataclass(frozen=True)
+class RobotProfile:
+    """Metadata descriptor for a robotics form factor."""
+
+    name: str
+    title: str
+    n_mics_range: tuple[int, int]
+    layouts: tuple[str, ...]
+    default_directivity: str = "omni"
+    housing_filter: str = "metal_cavity"
+    description: str = ""
+
+
+ROBOT_PROFILES: dict[str, RobotProfile] = {
+    "wheeled_amr": RobotProfile(
+        name="wheeled_amr",
+        title="Wheeled AMR / Service Box",
+        n_mics_range=(2, 8),
+        layouts=("top_ring_turret", "perimeter_faces", "front_linear_bar"),
+        default_directivity="omni",
+        housing_filter="metal_cavity",
+        description="Mid-height wheeled ground robot chassis (0.30-0.75 m) with optional central LiDAR turret.",
+    ),
+}
+
+ROBOT_FORM_FACTORS: tuple[str, ...] = tuple(ROBOT_PROFILES.keys())
+
 
 def sample_perimeter_points(n_mics: int, L: float, W: float, offset: float) -> np.ndarray:
     """Place `n_mics` evenly around the rectangular chassis perimeter in local XY."""
@@ -298,8 +365,10 @@ def process_n_ch_rir(
     rng: np.random.Generator | None = None,
     *,
     apply_cavity: bool = True,
-    cavity_spec: CavityFilterSpec | None = None,
+    cavity_spec: HousingFilterSpec | None = None,
     direct_window_ms: float = 9.0,
+    aperture_m: float | None = None,
+    c: float = 343.0,
     t_min_s: float | None = None,
 ) -> np.ndarray:
     """Process N-channel RIRs preserving exact ITDs, ILDs, and sinc pre-ringing.
@@ -310,7 +379,7 @@ def process_n_ch_rir(
        on LOS/near-LOS paths (C5 fix) and to the earliest wavefront `- fdl2` on
        deep NLOS paths, preserving exact inter-channel ITDs and `fdl2` pre-ringing.
     3. Normalizes by array-wide direct RMS over `direct_window_ms` (default 9 ms,
-       M5 fix: covers 1.25 ms pre-ringing + 3.41 ms max chassis aperture + direct pulse).
+       automatically scaled up to `1000 * aperture_m / c + 4.5 ms` for wide arrays).
     4. Trims trailing silence below -60 dB relative to array peak.
     """
     n_mics = len(raw_rirs_list)
@@ -326,6 +395,8 @@ def process_n_ch_rir(
             cavity_spec = sample_cavity_filter(n_mics, fs, rng)
         rirs = cavity_spec.apply(rirs)
 
+    if aperture_m is not None and aperture_m > 0.0 and c > 0.0:
+        direct_window_ms = max(float(direct_window_ms), 1000.0 * float(aperture_m) / float(c) + 4.5)
     direct_samples = max(1, int(round((direct_window_ms / 1000.0) * fs)))
     earliest_onset = _resolve_geometric_onset(rirs, fs, t_min_s, direct_samples)
     rirs = rirs[:, earliest_onset:]
@@ -359,6 +430,9 @@ def attach_robot_array(
     min_src_mic_dist: float = 0.60,
     adapt_ray_tracing: bool = True,
     support_surfaces: list[tuple[np.ndarray, float, float]] | None = None,
+    form_factor: str = "wheeled_amr",
+    directivity: str | None = None,
+    housing_filter: str | None = None,
 ) -> dict:
     """Attach a rotated robot chassis + N-mic array (+ sources) to an `EnvironmentScene`.
 
@@ -366,6 +440,14 @@ def attach_robot_array(
     rebuilding the C++ libroom engine so ray tracing and polygonal ISM both see
     the rotated chassis and turret.
     """
+    if form_factor not in ROBOT_PROFILES:
+        raise ValueError(
+            f"Unknown form_factor {form_factor!r}; expected one of {ROBOT_FORM_FACTORS}"
+        )
+    profile = ROBOT_PROFILES[form_factor]
+    eff_directivity = directivity if directivity is not None else profile.default_directivity
+    eff_filter = housing_filter if housing_filter is not None else profile.housing_filter
+    has_dir_mics = eff_directivity not in (None, "omni")
     if n_mics is None:
         n_mics = int(rng.integers(2, 9))
     if n_mics < 1:
@@ -525,20 +607,41 @@ def attach_robot_array(
             min_room_span=float(min(spans)),
             min_chassis_dim=min(L, W),
             min_mic_ego_dist=min_mic_ego_dist,
+            has_directional_mics=has_dir_mics,
             energy_thres=1e-6,
         )
 
     # 4. Rebuild C++ libroom engine BEFORE adding mics/sources!
     rebuild_room_engine(scene.room)
 
-    # 5. Add microphones
-    for m in range(n_mics):
-        scene.room.add_microphone([float(v) for v in mic_coords[m]])
+    # 5. Add microphones (via add_microphone to bypass pra 0.11.1 add_microphone_array RT guard)
+    dir_meta: list[dict] | None = None
+    if has_dir_mics:
+        dir_meta = []
+        for m in range(n_mics):
+            az = float(np.arctan2(mic_coords[m, 1] - cy, mic_coords[m, 0] - cx))
+            d_obj = make_mic_directivity(eff_directivity, azimuth_rad=az, colatitude_rad=float(np.pi / 2.0))
+            scene.room.add_microphone([float(v) for v in mic_coords[m]], directivity=d_obj)
+            dir_meta.append({"pattern": eff_directivity, "azimuth_rad": round(az, 4), "colatitude_rad": round(float(np.pi / 2.0), 4)})
+    else:
+        for m in range(n_mics):
+            scene.room.add_microphone([float(v) for v in mic_coords[m]])
+
+    # Compute array aperture (max pairwise mic distance)
+    aperture_m = 0.0
+    if n_mics >= 2:
+        diffs = mic_coords[:, None, :] - mic_coords[None, :, :]
+        aperture_m = float(np.max(np.linalg.norm(diffs, axis=2)))
 
     scene.spec.mic_array = MicArraySpec(
         positions=mic_coords.astype(float),
         layout=layout,
         n_mics=n_mics,
+        form_factor=form_factor,
+        housing_filter=eff_filter,
+        aperture_m=round(aperture_m, 4),
+        directivities=dir_meta,
+        body_parts=["robot_chassis"] + (["robot_turret"] if layout == "top_ring_turret" else []),
         robot_center_xy=(cx, cy),
         yaw_rad=yaw,
         chassis_lwh=(round(L, 4), round(W, 4), round(z_top, 4)),

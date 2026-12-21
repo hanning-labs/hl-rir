@@ -54,11 +54,16 @@ from hlrir.envs.registry import (
     list_envs,
 )
 from hlrir.envs.robot import (
+    DIRECTIVITY_PATTERNS,
     HOUSING_FILTER_PRESETS,
+    ROBOT_FORM_FACTORS,
     ROBOT_LAYOUTS,
+    ROBOT_PROFILES,
     CavityFilterSpec,
     HousingFilterSpec,
+    RobotProfile,
     attach_robot_array,
+    make_mic_directivity,
     process_mono_rir,
     process_n_ch_rir,
     sample_cavity_filter,
