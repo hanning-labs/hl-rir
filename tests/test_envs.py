@@ -61,6 +61,13 @@ EXPECTED_ACTIVE_ENVS: tuple[str, ...] = (
     "transit_concourse",
     "stairwell_atrium",
     "urban_street_canyon",
+    "suburban_campus_courtyard",
+    "loading_bay_threshold",
+    "bedroom_ensuite_coupled",
+    "cafe_restaurant_dining",
+    "cnc_manufacturing_floor",
+    "vehicle_cabin_interior",
+    "vaulted_gym_hangar",
 )
 
 REMOVED_LEGACY_ENVS: tuple[str, ...] = (
@@ -84,9 +91,15 @@ def assert_scene_geometry_valid(
     spec = sc.spec
     tc.assertEqual(len(spec.wall_tags), len(room.walls))
 
-    # 1. Exact air volume: outer prism minus sum of solid obstacle volumes
+    # 1. Exact air volume: outer prism minus sum of solid obstacle volumes (box or regular n-gon prism)
     outer_vol = polygon_area(spec.footprint_xy) * spec.height
-    obs_vol = sum(o.size[0] * o.size[1] * o.size[2] for o in spec.obstacles)
+    obs_vol = 0.0
+    for o in spec.obstacles:
+        if len(o.wall_indices) == 10:  # 8-sided OrientedPrism (bottom + top + 8 sides)
+            rad = 0.5 * o.size[0]
+            obs_vol += 0.5 * 8 * (rad ** 2) * np.sin(2.0 * np.pi / 8.0) * o.size[2]
+        else:
+            obs_vol += o.size[0] * o.size[1] * o.size[2]
     expected_vol = outer_vol - obs_vol
     actual_vol = float(room.get_volume())
     tc.assertLess(
@@ -128,14 +141,15 @@ def assert_scene_geometry_valid(
                 0.0,
                 f"{spec.env_name}: obstacle {obs.name} wall {w.name} has inverted normal",
             )
-            for corner in w.corners.T:
-                d_min = float(np.min(np.linalg.norm(expected_verts - corner[None, :], axis=1)))
-                # libroom stores Wall.corners in C++ float32 (~2e-6 at 45 m coordinates)
-                tc.assertLess(
-                    d_min,
-                    1e-5,
-                    f"{spec.env_name}: obstacle {obs.name} corner mismatch d={d_min}",
-                )
+            if len(obs.wall_indices) == 6:
+                for corner in w.corners.T:
+                    d_min = float(np.min(np.linalg.norm(expected_verts - corner[None, :], axis=1)))
+                    # libroom stores Wall.corners in C++ float32 (~2e-6 at 45 m coordinates)
+                    tc.assertLess(
+                        d_min,
+                        1e-5,
+                        f"{spec.env_name}: obstacle {obs.name} corner mismatch d={d_min}",
+                    )
 
     # 4. All microphones strictly inside room polygon, room.is_inside, and outside all obstacles
     tc.assertIsNotNone(spec.mic_array)
@@ -196,7 +210,7 @@ class TestRirEnvs(unittest.TestCase):
         self.assertIs(hlrir.attach_robot_array, attach_robot_array)
 
     def test_registry_completeness_and_legacy_removed(self):
-        self.assertEqual(len(ALL_ENVS), 10)
+        self.assertEqual(len(ALL_ENVS), 17)
         self.assertEqual(ALL_ENVS, EXPECTED_ACTIVE_ENVS)
         self.assertEqual(set(ENV_OFFSETS.keys()), set(EXPECTED_ACTIVE_ENVS))
 

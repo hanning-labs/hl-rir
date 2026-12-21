@@ -197,6 +197,37 @@ ENV_INFOS: dict[str, EnvInfo] = {
         category="cluttered",
         default_count=150,
     ),
+    "cnc_manufacturing_floor": EnvInfo(
+        name="cnc_manufacturing_floor",
+        title="CNC Manufacturing / Assembly Floor",
+        description=(
+            "Industrial shop floor with steel CNC machine enclosures, open-bottom "
+            "dockable cobot workbenches, and an overhead gantry beam."
+        ),
+        category="cluttered",
+        default_count=150,
+    ),
+    "vehicle_cabin_interior": EnvInfo(
+        name="vehicle_cabin_interior",
+        title="Vehicle Cabin Interior",
+        description=(
+            "Micro-volume (4-8 m³) ultra-dry automotive/van cabin with carpeted floor, "
+            "upholstered headliner, glass windows, and seat blocks (mono/wearable)."
+        ),
+        category="acoustic_regime",
+        supports_robot=False,
+        default_count=150,
+    ),
+    "vaulted_gym_hangar": EnvInfo(
+        name="vaulted_gym_hangar",
+        title="High-Bay Gym / Exhibition Hangar",
+        description=(
+            "Large open-span high-ceiling (10-15 m) reverberant hall with bleachers, "
+            "equipment blocks, and optional hanging baffles — ideal for 3D UAV flight."
+        ),
+        category="acoustic_regime",
+        default_count=150,
+    ),
 }
 
 
@@ -1855,6 +1886,173 @@ def build_cafe_restaurant_dining(
     return scene, PlacementHints(0.50, (0.85, min(1.85, H - 0.5)), (0.75, min(1.90, H - 0.5)), 0.55)
 
 
+def build_cnc_manufacturing_floor(
+    rng: np.random.Generator, fs: int, seed: int, **_kw
+) -> tuple[EnvironmentScene, PlacementHints]:
+    L = float(rng.uniform(20.0, 32.0))
+    W = float(rng.uniform(14.0, 22.0))
+    H = float(rng.uniform(6.0, 9.0))
+    poly = _rect_poly(L, W)
+
+    rm = RoleMaterials(rng)
+    floor_name, floor_mat = rm.material(
+        "floor", {"industrial_concrete_floor": 0.70, "poured_concrete": 0.30},
+        scattering=(0.25, 0.50),
+    )
+    ceil_name, ceil_mat = rm.material(
+        "ceiling", {"acoustic_decking_perforated": 0.55, "corrugated_metal_roof": 0.45},
+        scattering=(0.25, 0.50),
+    )
+    wall_name = rm.pick_name("wall", {"painted_cmu_block": 0.65, "corridor_painted_block": 0.35})
+    for side in ("south", "east", "north", "west"):
+        rm.record(side, wall_name)
+    wall_mats = [("wall", wall_name, make_material(wall_name, rng, (0.25, 0.50))) for _ in range(4)]
+    room, wall_tags = build_extruded_room(
+        poly, H, wall_mats,
+        floor_spec=(floor_name, floor_mat),
+        ceiling_spec=(ceil_name, ceil_mat),
+        fs=fs, max_order=2, ray_tracing=False,
+        wall_names=["south", "east", "north", "west"],
+    )
+
+    obstacles: list[ObstacleSpec] = []
+    mach_mat = make_material("painted_steel_rack", rng, (0.25, 0.45))
+    bench_mat = make_material("wood_furniture", rng, (0.20, 0.40))
+    rm.record("cnc_machines", "painted_steel_rack")
+    rm.record("workbenches", "wood_furniture")
+
+    for i, frac in enumerate((0.24, 0.54, 0.80)):
+        cnc = OrientedBox(
+            name=f"cnc_enclosure_{i}", kind="rack",
+            center=(frac * L, W - 2.4, 0.002 + 1.25), size=(3.0, 2.2, 2.5),
+            material_name="painted_steel_rack",
+        )
+        append_obstacle_to_room(room, cnc, mach_mat, wall_tags, obstacles)
+
+    for i, frac in enumerate((0.32, 0.68)):
+        wb = OrientedBox(
+            name=f"cobot_workbench_{i}", kind="furniture",
+            center=(frac * L, 3.0, 0.85), size=(2.2, 1.0, 0.08),
+            material_name="wood_furniture",
+        )
+        append_obstacle_to_room(room, wb, bench_mat, wall_tags, obstacles)
+
+    gantry = OrientedBox(
+        name="overhead_gantry_beam", kind="baffle",
+        center=(0.5 * L, 0.5 * W, H - 1.15), size=(L - 0.8, 0.45, 0.45),
+        material_name="painted_steel_rack",
+    )
+    append_obstacle_to_room(room, gantry, mach_mat, wall_tags, obstacles)
+
+    scene = _finalize_scene(
+        ENV_INFOS["cnc_manufacturing_floor"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used
+    )
+    return scene, PlacementHints(0.75, (1.0, 2.2), (0.6, 2.4), 0.75)
+
+
+def build_vehicle_cabin_interior(
+    rng: np.random.Generator, fs: int, seed: int, **_kw
+) -> tuple[EnvironmentScene, PlacementHints]:
+    L = float(rng.uniform(2.2, 3.2))
+    W = float(rng.uniform(1.5, 1.8))
+    H = float(rng.uniform(1.2, 1.45))
+    poly = _rect_poly(L, W)
+
+    rm = RoleMaterials(rng)
+    floor_name, floor_mat = rm.material("floor", {"commercial_carpet": 1.0}, scattering=(0.20, 0.40))
+    ceil_name, ceil_mat = rm.material("ceiling", {"upholstered_furniture": 1.0}, scattering=(0.25, 0.45))
+    rm.record("south", "db:glass_window")
+    rm.record("north", "db:glass_window")
+    rm.record("east", "db:glass_window")
+    rm.record("west", "upholstered_furniture")
+
+    wall_mats = [
+        ("glass", "db:glass_window", make_material("db:glass_window", rng, (0.10, 0.25))),
+        ("glass", "db:glass_window", make_material("db:glass_window", rng, (0.10, 0.25))),
+        ("glass", "db:glass_window", make_material("db:glass_window", rng, (0.10, 0.25))),
+        ("wall", "upholstered_furniture", make_material("upholstered_furniture", rng, (0.25, 0.45))),
+    ]
+    room, wall_tags = build_extruded_room(
+        poly, H, wall_mats,
+        floor_spec=(floor_name, floor_mat),
+        ceiling_spec=(ceil_name, ceil_mat),
+        fs=fs, max_order=2, ray_tracing=False,
+        wall_names=["south", "east", "north", "west"],
+    )
+
+    obstacles: list[ObstacleSpec] = []
+    seat_mat = make_material("db:chairs_heavy_upholstered", rng, (0.30, 0.55))
+    rm.record("seats", "db:chairs_heavy_upholstered")
+    for s_i, sy in enumerate((0.28 * W, 0.72 * W)):
+        seat = OrientedBox(
+            name=f"cabin_seat_{s_i}", kind="furniture",
+            center=(0.62 * L, sy, 0.002 + 0.28), size=(0.55, 0.50, 0.56),
+            material_name="db:chairs_heavy_upholstered",
+        )
+        append_obstacle_to_room(room, seat, seat_mat, wall_tags, obstacles)
+
+    scene = _finalize_scene(
+        ENV_INFOS["vehicle_cabin_interior"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used
+    )
+    return scene, PlacementHints(0.18, (0.75, H - 0.18), (0.65, H - 0.18), 0.30)
+
+
+def build_vaulted_gym_hangar(
+    rng: np.random.Generator, fs: int, seed: int, **_kw
+) -> tuple[EnvironmentScene, PlacementHints]:
+    L = float(rng.uniform(24.0, 40.0))
+    W = float(rng.uniform(16.0, 24.0))
+    H = float(rng.uniform(10.0, 15.0))
+    poly = _rect_poly(L, W)
+
+    rm = RoleMaterials(rng)
+    floor_name, floor_mat = rm.material(
+        "floor", {"gym_floor_equipped": 0.65, "industrial_concrete_floor": 0.35},
+        scattering=(0.20, 0.40),
+    )
+    ceil_name, ceil_mat = rm.material(
+        "ceiling", {"corrugated_metal_roof": 0.60, "acoustic_decking_perforated": 0.40},
+        scattering=(0.25, 0.50),
+    )
+    wall_name = rm.pick_name("wall", {"painted_cmu_block": 0.60, "corridor_painted_block": 0.40})
+    for side in ("south", "east", "north", "west"):
+        rm.record(side, wall_name)
+    wall_mats = [("wall", wall_name, make_material(wall_name, rng, (0.25, 0.50))) for _ in range(4)]
+    room, wall_tags = build_extruded_room(
+        poly, H, wall_mats,
+        floor_spec=(floor_name, floor_mat),
+        ceiling_spec=(ceil_name, ceil_mat),
+        fs=fs, max_order=2, ray_tracing=False,
+        wall_names=["south", "east", "north", "west"],
+    )
+
+    obstacles: list[ObstacleSpec] = []
+    bleacher_mat = make_material("wood_furniture", rng, (0.25, 0.45))
+    rm.record("bleachers", "wood_furniture")
+    bleacher = OrientedBox(
+        name="bleacher_block_0", kind="furniture",
+        center=(0.5 * L, W - 1.6, 0.002 + 1.1), size=(0.55 * L, 2.4, 2.2),
+        material_name="wood_furniture",
+    )
+    append_obstacle_to_room(room, bleacher, bleacher_mat, wall_tags, obstacles)
+
+    if rng.random() < 0.55:
+        baffle_mat = make_material("db:hanging_absorber_panels_1", rng, (0.25, 0.50))
+        rm.record("hanging_baffles", "db:hanging_absorber_panels_1")
+        for b_i, bx in enumerate(np.linspace(0.25 * L, 0.75 * L, 3)):
+            baffle = OrientedBox(
+                name=f"hangar_baffle_{b_i}", kind="baffle",
+                center=(float(bx), 0.48 * W, H - 0.85), size=(0.35, 0.55 * W, 0.90),
+                material_name="db:hanging_absorber_panels_1",
+            )
+            append_obstacle_to_room(room, baffle, baffle_mat, wall_tags, obstacles)
+
+    scene = _finalize_scene(
+        ENV_INFOS["vaulted_gym_hangar"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used
+    )
+    return scene, PlacementHints(1.0, (1.2, 4.0), (0.8, 3.8), 1.0)
+
+
 ENV_BUILDERS: dict[str, Callable[..., tuple[EnvironmentScene, PlacementHints]]] = {
     "l_shaped_apartment": build_l_shaped_apartment,
     "domestic_kitchen": build_domestic_kitchen,
@@ -1870,4 +2068,7 @@ ENV_BUILDERS: dict[str, Callable[..., tuple[EnvironmentScene, PlacementHints]]] 
     "loading_bay_threshold": build_loading_bay_threshold,
     "bedroom_ensuite_coupled": build_bedroom_ensuite_coupled,
     "cafe_restaurant_dining": build_cafe_restaurant_dining,
+    "cnc_manufacturing_floor": build_cnc_manufacturing_floor,
+    "vehicle_cabin_interior": build_vehicle_cabin_interior,
+    "vaulted_gym_hangar": build_vaulted_gym_hangar,
 }

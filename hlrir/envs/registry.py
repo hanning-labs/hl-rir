@@ -34,6 +34,9 @@ ENV_OFFSETS: dict[str, int] = {
     "loading_bay_threshold": 21_000_000,
     "bedroom_ensuite_coupled": 22_000_000,
     "cafe_restaurant_dining": 23_000_000,
+    "cnc_manufacturing_floor": 24_000_000,
+    "vehicle_cabin_interior": 25_000_000,
+    "vaulted_gym_hangar": 26_000_000,
 }
 
 ENV_CATEGORIES: tuple[str, ...] = (
