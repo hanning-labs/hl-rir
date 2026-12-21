@@ -111,12 +111,22 @@ class MicArraySpec:
     turret_w: float | None = None
     turret_h: float | None = None
     ring_radius: float | None = None
+    form_factor: str = "wheeled_amr"
+    housing_filter: str = "metal_cavity"
+    aperture_m: float | None = None
+    directivities: list[dict[str, Any]] | None = None
+    body_parts: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "positions": [[round(float(v), 4) for v in row] for row in self.positions],
             "layout": self.layout,
             "n_mics": int(self.n_mics),
+            "form_factor": self.form_factor,
+            "housing_filter": self.housing_filter,
+            "aperture_m": round(float(self.aperture_m), 4) if self.aperture_m is not None else None,
+            "directivities": list(self.directivities) if self.directivities is not None else None,
+            "body_parts": list(self.body_parts) if self.body_parts is not None else None,
             "robot_center_xy": (
                 [round(float(v), 4) for v in self.robot_center_xy]
                 if self.robot_center_xy is not None

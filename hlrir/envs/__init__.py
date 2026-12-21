@@ -9,7 +9,9 @@ physically accurate robot N-mic array overlay.
 
 from hlrir.envs.geometry import (
     OrientedBox,
+    OrientedPrism,
     append_obstacle_to_room,
+    append_prism_to_room,
     build_extruded_room,
     configure_room_ray_tracing,
     ensure_ccw,
@@ -52,12 +54,15 @@ from hlrir.envs.registry import (
     list_envs,
 )
 from hlrir.envs.robot import (
+    HOUSING_FILTER_PRESETS,
     ROBOT_LAYOUTS,
     CavityFilterSpec,
+    HousingFilterSpec,
     attach_robot_array,
     process_mono_rir,
     process_n_ch_rir,
     sample_cavity_filter,
+    sample_housing_filter,
     sample_perimeter_points,
 )
 from hlrir.envs.schema import (

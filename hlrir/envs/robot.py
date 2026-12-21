@@ -69,11 +69,21 @@ def sample_perimeter_points(n_mics: int, L: float, W: float, offset: float) -> n
     return np.asarray(local_xy, dtype=float)
 
 
+HOUSING_FILTER_PRESETS: tuple[str, ...] = (
+    "metal_cavity",
+    "foam_windscreen",
+    "ip67_membrane",
+    "flush_boundary",
+)
+
+
 @dataclass
-class CavityFilterSpec:
-    """Per-robot physical mic housing cavity resonance & mesh low-pass parameters.
+class HousingFilterSpec:
+    """Per-robot physical mic housing / windscreen / membrane filter parameters.
 
     Sampled ONCE per robot (C4 fix) and applied identically to event, noise, and ego paths.
+    Supports presets: `metal_cavity` (default), `foam_windscreen`, `ip67_membrane`,
+    and `flush_boundary`.
     """
 
     fs: int
@@ -83,35 +93,73 @@ class CavityFilterSpec:
     base_cutoff: float
     ch_f_res: list[float]
     ch_cutoff: list[float]
+    preset: str = "metal_cavity"
+    base_hp_hz: float = 0.0
+    ch_hp_hz: list[float] | None = None
 
     def apply(self, rirs: np.ndarray) -> np.ndarray:
-        """Apply channel-matched cavity & mesh filters to `(N, L)` float32 RIRs."""
+        """Apply channel-matched housing/port filters to `(N, L)` float32 RIRs."""
         out = np.asarray(rirs, dtype=np.float32).copy()
         n_mics = out.shape[0]
         if len(self.ch_f_res) != n_mics:
             raise ValueError(
-                f"CavityFilterSpec has {len(self.ch_f_res)} channels, got RIRs with {n_mics}"
+                f"HousingFilterSpec has {len(self.ch_f_res)} channels, got RIRs with {n_mics}"
             )
         nyq = self.fs / 2.0
         for ch in range(n_mics):
-            b_peak, a_peak = iirpeak(self.ch_f_res[ch] / nyq, self.base_q)
-            filtered = out[ch] + self.base_gain * sosfilt(
-                tf2sos(b_peak, a_peak), out[ch]
-            )
+            sig_ch = out[ch]
+            if self.ch_hp_hz is not None and self.ch_hp_hz[ch] > 1.0:
+                sos_hp = butter(2, min(0.45 * nyq, self.ch_hp_hz[ch]) / nyq, btype="high", output="sos")
+                sig_ch = sosfilt(sos_hp, sig_ch)
+            if self.base_gain > 0.0:
+                b_peak, a_peak = iirpeak(self.ch_f_res[ch] / nyq, self.base_q)
+                sig_ch = sig_ch + self.base_gain * sosfilt(tf2sos(b_peak, a_peak), sig_ch)
             sos_lp = butter(2, self.ch_cutoff[ch] / nyq, btype="low", output="sos")
-            out[ch] = sosfilt(sos_lp, filtered).astype(np.float32)
+            out[ch] = sosfilt(sos_lp, sig_ch).astype(np.float32)
         return out
 
 
-def sample_cavity_filter(
-    n_mics: int, fs: int, rng: np.random.Generator
-) -> CavityFilterSpec:
-    """Sample physically consistent housing cavity + mesh filters for `n_mics` mics."""
+# Backward-compatible alias
+CavityFilterSpec = HousingFilterSpec
+
+
+def sample_housing_filter(
+    n_mics: int,
+    fs: int,
+    rng: np.random.Generator,
+    preset: str = "metal_cavity",
+) -> HousingFilterSpec:
+    """Sample physically consistent housing/port filters for `n_mics` mics."""
+    if preset not in HOUSING_FILTER_PRESETS:
+        raise ValueError(
+            f"Unknown housing filter preset {preset!r}; expected one of {HOUSING_FILTER_PRESETS}"
+        )
     nyq = fs / 2.0
-    base_f_res = float(rng.uniform(2800.0, min(5800.0, 0.42 * fs)))
-    base_q = float(rng.uniform(1.8, 4.0))
-    base_gain = float(rng.uniform(0.25, 0.75))
-    base_cutoff = float(rng.uniform(0.68 * nyq, 0.92 * nyq))
+    if preset == "foam_windscreen":
+        base_f_res = float(rng.uniform(2200.0, min(4200.0, 0.40 * fs)))
+        base_q = float(rng.uniform(1.0, 1.8))
+        base_gain = float(rng.uniform(0.0, 0.15))
+        base_cutoff = float(rng.uniform(0.45 * nyq, 0.72 * nyq))
+        base_hp = float(rng.uniform(120.0, 240.0))
+    elif preset == "ip67_membrane":
+        base_f_res = float(rng.uniform(1800.0, min(3500.0, 0.35 * fs)))
+        base_q = float(rng.uniform(1.2, 2.2))
+        base_gain = float(rng.uniform(0.15, 0.40))
+        base_cutoff = float(rng.uniform(0.38 * nyq, 0.62 * nyq))
+        base_hp = float(rng.uniform(80.0, 150.0))
+    elif preset == "flush_boundary":
+        base_f_res = float(rng.uniform(3500.0, min(7000.0, 0.44 * fs)))
+        base_q = float(rng.uniform(1.0, 2.0))
+        base_gain = float(rng.uniform(0.18, 0.45))
+        base_cutoff = float(rng.uniform(0.78 * nyq, 0.94 * nyq))
+        base_hp = 0.0
+    else:  # metal_cavity (original default)
+        base_f_res = float(rng.uniform(2800.0, min(5800.0, 0.42 * fs)))
+        base_q = float(rng.uniform(1.8, 4.0))
+        base_gain = float(rng.uniform(0.25, 0.75))
+        base_cutoff = float(rng.uniform(0.68 * nyq, 0.92 * nyq))
+        base_hp = 0.0
+
     ch_f_res = [
         min(0.95 * nyq, base_f_res * float(rng.uniform(0.96, 1.04)))
         for _ in range(n_mics)
@@ -120,7 +168,12 @@ def sample_cavity_filter(
         min(0.96 * nyq, base_cutoff * float(rng.uniform(0.96, 1.04)))
         for _ in range(n_mics)
     ]
-    return CavityFilterSpec(
+    ch_hp_hz = (
+        [base_hp * float(rng.uniform(0.94, 1.06)) for _ in range(n_mics)]
+        if base_hp > 0.0
+        else None
+    )
+    return HousingFilterSpec(
         fs=fs,
         base_f_res=base_f_res,
         base_q=base_q,
@@ -128,7 +181,17 @@ def sample_cavity_filter(
         base_cutoff=base_cutoff,
         ch_f_res=ch_f_res,
         ch_cutoff=ch_cutoff,
+        preset=preset,
+        base_hp_hz=base_hp,
+        ch_hp_hz=ch_hp_hz,
     )
+
+
+def sample_cavity_filter(
+    n_mics: int, fs: int, rng: np.random.Generator
+) -> HousingFilterSpec:
+    """Backward-compatible wrapper for `sample_housing_filter(..., preset='metal_cavity')`."""
+    return sample_housing_filter(n_mics, fs, rng, preset="metal_cavity")
 
 
 def _robust_earliest_onset(rirs: np.ndarray, threshold_ratio: float = 0.25) -> int:

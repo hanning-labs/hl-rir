@@ -668,6 +668,157 @@ def append_obstacle_to_room(
     return spec
 
 
+@dataclass
+class OrientedPrism:
+    """Regular n-sided vertical prism for cylindrical robots, columns, and tree trunks.
+
+    Follows the same `libroom` inward-normal (= air-outward) convention as `OrientedBox`.
+    """
+
+    name: str
+    kind: str
+    center: tuple[float, float, float]
+    radius: float
+    height: float
+    n_sides: int = 8
+    yaw_rad: float = 0.0
+    material_name: str = ""
+
+    @property
+    def z_min(self) -> float:
+        return float(self.center[2] - 0.5 * self.height)
+
+    @property
+    def z_max(self) -> float:
+        return float(self.center[2] + 0.5 * self.height)
+
+    @property
+    def footprint_xy(self) -> np.ndarray:
+        """`(n_sides, 2)` CCW world XY polygon vertices."""
+        angles = np.linspace(0.0, 2.0 * np.pi, self.n_sides, endpoint=False) + self.yaw_rad
+        cx, cy = float(self.center[0]), float(self.center[1])
+        return np.column_stack([cx + self.radius * np.cos(angles), cy + self.radius * np.sin(angles)])
+
+    @property
+    def bounding_box(self) -> OrientedBox:
+        """Axis-aligned circumscribing `OrientedBox` for fast collision/occupancy checks."""
+        d = 2.0 * float(self.radius)
+        return OrientedBox(
+            name=self.name,
+            kind=self.kind,
+            center=self.center,
+            size=(d, d, float(self.height)),
+            yaw_rad=self.yaw_rad,
+            material_name=self.material_name,
+        )
+
+    def build_walls(
+        self,
+        material: pra.Material,
+        inward: bool = True,
+        skip_bottom: bool = False,
+        name_prefix: str | None = None,
+    ) -> list[pra.Wall]:
+        """Build `n_sides + 2` closed quad/n-gon `pra.Wall` faces."""
+        prefix = name_prefix or self.name
+        fp = self.footprint_xy
+        z0, z1 = self.z_min, self.z_max
+        bot = np.column_stack([fp, np.full(self.n_sides, z0)])
+        top = np.column_stack([fp, np.full(self.n_sides, z1)])
+
+        walls: list[pra.Wall] = []
+        abs_c = material.energy_absorption["coeffs"]
+        scat_c = material.scattering["coeffs"]
+
+        def _add_face(pts: np.ndarray, tag: str) -> None:
+            w = pra.wall_factory(pts.T, abs_c, scat_c, name=f"{prefix}_{tag}")
+            walls.append(w)
+
+        # Bottom face: CCW from above has +Z normal (inward into prism)
+        if not skip_bottom:
+            _add_face(bot if inward else bot[::-1], "bottom")
+        # Top face: CW from above has -Z normal (inward into prism)
+        _add_face(top[::-1] if inward else top, "top")
+        # Side faces
+        for i in range(self.n_sides):
+            j = (i + 1) % self.n_sides
+            quad = np.array([bot[i], bot[j], top[j], top[i]], dtype=float)
+            # For CCW footprint, [bot[i], bot[j], top[j], top[i]] points outward; reverse for inward
+            _add_face(quad[::-1] if inward else quad, f"side_{i}")
+        return walls
+
+    def to_spec(
+        self,
+        material: pra.Material,
+        wall_indices: list[int],
+        material_name: str | None = None,
+    ) -> ObstacleSpec:
+        d = 2.0 * float(self.radius)
+        # Store 4-corner bounding box footprint in ObstacleSpec.footprint_xy for compatibility
+        # with SAT/AABB callers while the exact n-gon walls live in `room.walls[wall_indices]`.
+        return ObstacleSpec(
+            name=self.name,
+            kind=self.kind,
+            center=(float(self.center[0]), float(self.center[1]), float(self.center[2])),
+            size=(d, d, float(self.height)),
+            yaw_rad=float(self.yaw_rad),
+            material_name=str(material_name or self.material_name),
+            mean_absorption=material_mean_absorption(material),
+            mean_scattering=material_mean_scattering(material),
+            wall_indices=list(wall_indices),
+            footprint_xy=self.bounding_box.footprint_xy,
+            z_range=(self.z_min, self.z_max),
+        )
+
+
+def append_prism_to_room(
+    room: pra.Room,
+    prism: OrientedPrism,
+    material: pra.Material,
+    wall_tags: list[WallTag],
+    obstacles: list[ObstacleSpec],
+    *,
+    role: str = "obstacle",
+    material_name: str | None = None,
+    inward: bool = True,
+    skip_bottom: bool = False,
+) -> ObstacleSpec:
+    """Safely resample material, append `prism` walls to `room.walls`, and record metadata."""
+    if room.is_multi_band:
+        safe_resample_material(material, room.octave_bands, is_open=False)
+
+    start_idx = len(room.walls)
+    new_walls = prism.build_walls(
+        material,
+        inward=inward,
+        skip_bottom=skip_bottom,
+        name_prefix=prism.name,
+    )
+    room.walls.extend(new_walls)
+    wall_indices = list(range(start_idx, len(room.walls)))
+
+    m_name = str(material_name or prism.material_name or "unknown")
+    mean_abs = material_mean_absorption(material)
+    mean_scat = material_mean_scattering(material)
+    for wi in wall_indices:
+        wall_tags.append(
+            WallTag(
+                wall_index=wi,
+                wall_name=str(room.walls[wi].name),
+                role=role,
+                material_name=m_name,
+                mean_absorption=mean_abs,
+                mean_scattering=mean_scat,
+                obstacle_name=prism.name,
+                is_open=False,
+            )
+        )
+
+    spec = prism.to_spec(material, wall_indices, material_name=m_name)
+    obstacles.append(spec)
+    return spec
+
+
 # ---------------------------------------------------------------------------
 # Obstacle- & polygon-aware free-space placement
 # ---------------------------------------------------------------------------
