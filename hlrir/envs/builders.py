@@ -250,8 +250,8 @@ def build_l_shaped_apartment(
     )
     ceil_name, ceil_mat = rm.material(
         "ceiling",
-        {"db:ceiling_plasterboard": 0.60, "db:plasterboard": 0.30, "acoustic_ceiling_tile": 0.10},
-        scattering=(0.12, 0.28),
+        {"db:ceiling_plasterboard": 0.65, "db:plasterboard": 0.35},
+        scattering=(0.14, 0.30),
     )
     wall_name = rm.pick_name(
         "wall",
@@ -284,7 +284,7 @@ def build_l_shaped_apartment(
 
     obstacles: list[ObstacleSpec] = []
     p_thick = 0.14
-    door_w = float(rng.uniform(0.95, 1.25))
+    door_w = float(rng.uniform(0.80, 1.05))
     door_h = min(2.10, H - 0.25)
     door_x0 = float(rng.uniform(0.65, max(0.70, L_wing - door_w - 0.65)))
     door_x1 = door_x0 + door_w
@@ -337,21 +337,31 @@ def build_l_shaped_apartment(
             room, sofa_box, make_material("upholstered_furniture", rng, (0.30, 0.55)), wall_tags, obstacles
         )
 
+    # Elevated open-bottom study tabletop slab (z = 0.69..0.75 m)
     tbl_l = float(rng.uniform(1.3, 1.7))
     tbl_w = 0.78
-    tbl_h = 0.75
     tbl_box = OrientedBox(
         name="table_study",
         kind="furniture",
-        center=(0.12 + 0.5 * tbl_l, W_tot - 0.12 - 0.5 * tbl_w, 0.002 + 0.5 * tbl_h),
-        size=(tbl_l, tbl_w, tbl_h),
+        center=(0.12 + 0.5 * tbl_l, W_tot - 0.12 - 0.5 * tbl_w, 0.72),
+        size=(tbl_l, tbl_w, 0.06),
         material_name="wood_furniture",
     )
+    wood_mat = make_material("wood_furniture", rng, (0.20, 0.40))
     if rect_inside_polygon_2d(tbl_box.footprint_xy, poly, margin=0.05):
         rm.record("furniture_table", "wood_furniture")
-        append_obstacle_to_room(
-            room, tbl_box, make_material("wood_furniture", rng, (0.20, 0.40)), wall_tags, obstacles
-        )
+        append_obstacle_to_room(room, tbl_box, wood_mat, wall_tags, obstacles)
+
+    # Low open-bottom coffee table slab in front of living sofa
+    ct_box = OrientedBox(
+        name="coffee_table",
+        kind="furniture",
+        center=(sofa_x, 0.08 + sofa_w + 0.55 + 0.30, 0.41),
+        size=(min(1.15, 0.55 * sofa_l), 0.60, 0.06),
+        material_name="wood_furniture",
+    )
+    if rect_inside_polygon_2d(ct_box.footprint_xy, poly, margin=0.10):
+        append_obstacle_to_room(room, ct_box, wood_mat, wall_tags, obstacles)
 
     scene = _finalize_scene(
         ENV_INFOS["l_shaped_apartment"],
@@ -696,6 +706,20 @@ def build_warehouse_aisles(
             append_obstacle_to_room(room, rack, rack_mat, wall_tags, obstacles)
             rack_idx += 1
 
+    # Low floor staging pallets in the end-margin aisles
+    pallet_mat = make_material("retail_stocked_shelf", rng, (0.30, 0.55))
+    rm.record("staging_pallets", "retail_stocked_shelf")
+    for p_i, px in enumerate((0.5 * end_margin, L - 0.5 * end_margin)):
+        py = float(rng.uniform(2.5, W - 2.5))
+        pallet = OrientedBox(
+            name=f"staging_pallet_{p_i}",
+            kind="rack",
+            center=(float(px), py, 0.002 + 0.575),
+            size=(1.2, 1.1, 1.15),
+            material_name="retail_stocked_shelf",
+        )
+        append_obstacle_to_room(room, pallet, pallet_mat, wall_tags, obstacles)
+
     scene = _finalize_scene(
         ENV_INFOS["warehouse_aisles"],
         seed,
@@ -1021,14 +1045,27 @@ def build_parking_deck_pillars(
             append_obstacle_to_room(room, pil, pillar_mat, wall_tags, obstacles)
             p_idx += 1
 
+    # Shallow ceiling drop beams along pillar lines to break 18 ms floor-ceiling flutter
+    for b_i, px in enumerate(pxs):
+        beam = OrientedBox(
+            name=f"ceiling_drop_beam_{b_i}",
+            kind="baffle",
+            center=(float(px), 0.5 * W, H - 0.004 - 0.16),
+            size=(0.40, W - 0.08, 0.32),
+            material_name="parking_concrete_slab",
+        )
+        append_obstacle_to_room(room, beam, pillar_mat, wall_tags, obstacles)
+
     car_mat = make_material("vehicle_body_metal", rng, (0.20, 0.40))
     rm.record("vehicles", "vehicle_body_metal")
     bay_xs = np.linspace(3.0, L - 3.0, max(5, int(L // 4.5)))
     car_candidates = [(float(bx), 2.7, np.pi / 2.0) for bx in bay_xs] + [
         (float(bx), W - 2.7, -np.pi / 2.0) for bx in bay_xs
     ]
+    if W >= 22.0:
+        car_candidates += [(float(bx), 0.5 * W, np.pi / 2.0) for bx in bay_xs[::2]]
     rng.shuffle(car_candidates)
-    n_cars_target = int(rng.integers(4, 7))
+    n_cars_target = int(rng.integers(8, 13))
     placed_boxes = [
         OrientedBox(o.name, o.kind, o.center, o.size, o.yaw_rad) for o in obstacles
     ]
@@ -1069,7 +1106,7 @@ def build_parking_deck_pillars(
         rm.used,
         extra={"n_pillars": p_idx, "n_vehicles": v_idx},
     )
-    return scene, PlacementHints(0.80, (1.1, H - 0.45), (0.8, H - 0.45), 0.85)
+    return scene, PlacementHints(0.80, (1.0, min(2.0, H - 0.45)), (0.6, min(2.1, H - 0.45)), 0.85)
 
 
 # ---------------------------------------------------------------------------
@@ -1140,11 +1177,12 @@ def build_transit_concourse(
         )
         append_obstacle_to_room(room, col, col_mat, wall_tags, obstacles)
 
+    # Relocate kiosk flush against north wall away from the open west train tunnel portal
     k_l, k_w, k_h = 3.4, 2.0, min(2.7, H - 1.0)
     kiosk = OrientedBox(
         name="ticket_kiosk",
         kind="kiosk",
-        center=(4.2, W - 2.3, 0.002 + 0.5 * k_h),
+        center=(0.32 * L, W - 0.02 - 0.5 * k_w, 0.002 + 0.5 * k_h),
         size=(k_l, k_w, k_h),
         material_name="glass_partition",
     )
@@ -1375,9 +1413,23 @@ def build_urban_street_canyon(
         material_name="vehicle_body_metal",
     )
     rm.record("truck", "vehicle_body_metal")
-    append_obstacle_to_room(
-        room, truck, make_material("vehicle_body_metal", rng, (0.15, 0.35)), wall_tags, obstacles
-    )
+    truck_mat = make_material("vehicle_body_metal", rng, (0.15, 0.35))
+    append_obstacle_to_room(room, truck, truck_mat, wall_tags, obstacles)
+
+    # Curb-parked vehicles along opposite/open curb for realistic street scattering
+    for c_i, c_frac in enumerate((0.28, 0.72)):
+        car_cx = c_frac * L
+        car_cy = W - 2.1
+        car = OrientedBox(
+            name=f"street_car_{c_i}",
+            kind="vehicle",
+            center=(car_cx, car_cy, 0.18 + 0.75),
+            size=(4.4, 1.85, 1.50),
+            yaw_rad=float(rng.uniform(-0.05, 0.05)),
+            material_name="vehicle_body_metal",
+        )
+        if rect_inside_polygon_2d(car.footprint_xy, poly, margin=0.30) and not car.overlaps_3d(truck, pad_xy=1.0):
+            append_obstacle_to_room(room, car, truck_mat, wall_tags, obstacles)
 
     scene = _finalize_scene(
         ENV_INFOS["urban_street_canyon"],
@@ -1391,7 +1443,7 @@ def build_urban_street_canyon(
         rm.used,
         extra={"has_back_facade": has_back_wall},
     )
-    return scene, PlacementHints(1.2, (1.2, 3.2), (0.6, 2.8), 1.0)
+    return scene, PlacementHints(1.2, (1.1, 2.2), (0.6, 2.4), 1.0)
 
 
 ENV_BUILDERS: dict[str, Callable[..., tuple[EnvironmentScene, PlacementHints]]] = {

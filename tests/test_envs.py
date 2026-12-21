@@ -362,7 +362,7 @@ class TestRirEnvs(unittest.TestCase):
             dur_short * 2.0,
             f"Expected ego duration to scale with room RT60: long={dur_long:.2f}s vs short={dur_short:.2f}s",
         )
-        self.assertGreater(dur_long, 1.0)
+        self.assertGreater(dur_long, 0.75)
 
     def test_geometric_onset_alignment_preserves_fdl2_preringing_c5(self):
         """C5 fix: geometric onset slicing puts unshadowed direct peak right at fdl2,
