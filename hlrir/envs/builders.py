@@ -557,7 +557,7 @@ def build_hospital_corridor(
     )
     ceil_name, ceil_mat = rm.material(
         "ceiling",
-        {"acoustic_ceiling_tile": 0.60, "db:ceiling_fissured_tile": 0.25, "db:ceiling_plasterboard": 0.15},
+        {"acoustic_ceiling_tile": 0.60, "db:ceiling_fissured_tile": 0.25, "retail_acoustic_deck": 0.15},
         scattering=(0.15, 0.35),
     )
     wall_name = rm.pick_name(
@@ -587,7 +587,7 @@ def build_hospital_corridor(
     nurse_counter = OrientedBox(
         name="nurse_station_counter",
         kind="counter",
-        center=(x_alc + 0.5 * W_alc, W_corr + 0.55 * D_alc, 0.002 + 0.5 * cnt_h),
+        center=(x_alc + 0.5 * W_alc, W_corr + 0.36, 0.002 + 0.5 * cnt_h),
         size=(cnt_w, cnt_d, cnt_h),
         material_name="laminate_countertop",
     )
@@ -602,13 +602,17 @@ def build_hospital_corridor(
         (L_main - 2.2, 0.36),
         (x_wing + W_wing - 0.36, W_corr + 0.55 * L_wing),
     ]
+    if L_main >= 16.0:
+        cart_positions.append((max(2.2, x_alc - 2.0), 0.36))
     for idx, (cx, cy) in enumerate(cart_positions):
-        yaw_c = 0.0 if idx == 0 else np.pi / 2.0
+        yaw_c = np.pi / 2.0 if idx == 1 else 0.0
+        # Raise medical cart bottom to z_clear=0.14 m (caster clearance)
+        cart_h = 0.90
         cart = OrientedBox(
             name=f"medical_cart_{idx}",
             kind="furniture",
-            center=(cx, cy, 0.002 + 0.52),
-            size=(0.90, 0.54, 1.04),
+            center=(cx, cy, 0.14 + 0.5 * cart_h),
+            size=(0.90, 0.54, cart_h),
             yaw_rad=yaw_c,
             material_name="robot_chassis_metal",
         )
@@ -902,29 +906,39 @@ def build_retail_supermarket(
     shelf_mat = make_material("retail_stocked_shelf", rng, (0.35, 0.60))
     rm.record("shelves", "retail_stocked_shelf")
 
-    n_rows = 3 if W < 17.5 else 4
+    n_rows = max(4, int((W - 3.6) // 3.4))
     shelf_h = float(rng.uniform(2.0, 2.38))
-    shelf_w = float(rng.uniform(1.10, 1.35))
-    front_zone = 6.2
-    rear_margin = 2.6
+    shelf_w = float(rng.uniform(1.05, 1.25))
+    front_zone = 5.8
+    rear_margin = 2.4
     shelf_len = max(6.0, L - front_zone - rear_margin)
-    shelf_cx = front_zone + 0.5 * shelf_len
-    ys = np.linspace(2.6, W - 2.6, n_rows)
+    ys = np.linspace(2.2, W - 2.2, n_rows)
+
+    # Split gondolas with a realistic mid-store cross-aisle when long enough
+    if shelf_len >= 12.0:
+        cross_w = 2.6
+        seg_len = 0.5 * (shelf_len - cross_w)
+        cx_a = front_zone + 0.5 * seg_len
+        cx_b = front_zone + seg_len + cross_w + 0.5 * seg_len
+        seg_specs = [("a", cx_a, seg_len), ("b", cx_b, seg_len)]
+    else:
+        seg_specs = [("a", front_zone + 0.5 * shelf_len, shelf_len)]
 
     for i, cy in enumerate(ys):
-        gondola = OrientedBox(
-            name=f"shelf_gondola_{i}",
-            kind="shelf",
-            center=(shelf_cx, float(cy), 0.002 + 0.5 * shelf_h),
-            size=(shelf_len, shelf_w, shelf_h),
-            material_name="retail_stocked_shelf",
-        )
-        append_obstacle_to_room(room, gondola, shelf_mat, wall_tags, obstacles)
+        for tag, scx, slen in seg_specs:
+            gondola = OrientedBox(
+                name=f"shelf_gondola_{i}_{tag}",
+                kind="shelf",
+                center=(scx, float(cy), 0.002 + 0.5 * shelf_h),
+                size=(slen, shelf_w, shelf_h),
+                material_name="retail_stocked_shelf",
+            )
+            append_obstacle_to_room(room, gondola, shelf_mat, wall_tags, obstacles)
 
     chk_mat = make_material("laminate_countertop", rng, (0.15, 0.35))
     rm.record("checkouts", "laminate_countertop")
-    n_chk = 2 if W < 16.5 else 3
-    chk_ys = np.linspace(3.0, W - 3.0, n_chk)
+    n_chk = max(3, int(W // 3.8))
+    chk_ys = np.linspace(2.4, W - 2.4, n_chk)
     for i, cy in enumerate(chk_ys):
         chk = OrientedBox(
             name=f"checkout_counter_{i}",
@@ -938,7 +952,7 @@ def build_retail_supermarket(
     scene = _finalize_scene(
         ENV_INFOS["retail_supermarket"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used
     )
-    return scene, PlacementHints(0.60, (1.0, min(3.2, H - 0.6)), (0.8, min(2.8, H - 0.6)), 0.70)
+    return scene, PlacementHints(0.60, (0.9, min(1.95, H - 0.6)), (0.7, min(2.1, H - 0.6)), 0.70)
 
 
 # ---------------------------------------------------------------------------
