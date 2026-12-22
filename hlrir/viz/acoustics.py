@@ -495,6 +495,79 @@ class TriangleSoup:
         best_tri = int(idx_hits[best_local])
         return float(t_hits[best_local]), int(self.wall_idx[best_tri]), self.normals[best_tri]
 
+    def intersect_rays_batch(
+        self,
+        origins: np.ndarray,
+        directions: np.ndarray,
+        *,
+        t_min: float = 1e-4,
+        t_max: np.ndarray | float = 1e6,
+        ignore_walls: np.ndarray | None = None,
+        chunk_size: int = 64,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Vectorized Möller–Trumbore intersection for a batch of `R` rays.
+
+        Returns `(best_t, best_wall, best_normal)` with shapes `(R,)`, `(R,)`,
+        `(R, 3)`. Rays without a hit have `best_t = inf` and `best_wall = -1`.
+        """
+        origins_arr = np.asarray(origins, dtype=np.float64)
+        dirs_arr = np.asarray(directions, dtype=np.float64)
+        n_rays = origins_arr.shape[0]
+        best_t = np.full(n_rays, np.inf, dtype=np.float64)
+        best_wall = np.full(n_rays, -1, dtype=np.int32)
+        best_normal = np.zeros((n_rays, 3), dtype=np.float64)
+        if n_rays == 0 or self.count == 0:
+            return best_t, best_wall, best_normal
+
+        if np.ndim(t_max) == 0:
+            t_max_arr = np.full(n_rays, float(t_max), dtype=np.float64)
+        else:
+            t_max_arr = np.asarray(t_max, dtype=np.float64)
+        iw_arr = (
+            np.asarray(ignore_walls, dtype=np.int32)
+            if ignore_walls is not None
+            else None
+        )
+
+        for start in range(0, n_rays, chunk_size):
+            end = min(start + chunk_size, n_rays)
+            o = origins_arr[start:end]  # (B, 3)
+            d = dirs_arr[start:end]  # (B, 3)
+            bsz = end - start
+
+            h = np.cross(d[:, None, :], self.e2[None, :, :])  # (B, T, 3)
+            a = np.einsum("tj,btj->bt", self.e1, h)  # (B, T)
+            valid = np.abs(a) > 1e-9
+            if iw_arr is not None:
+                iw = iw_arr[start:end, None]
+                valid &= (iw < 0) | (self.wall_idx[None, :] != iw)
+
+            inv_a = np.zeros_like(a)
+            inv_a[valid] = 1.0 / a[valid]
+            s_vec = o[:, None, :] - self.v0[None, :, :]  # (B, T, 3)
+            u = inv_a * np.einsum("btj,btj->bt", s_vec, h)
+            valid &= (u >= -1e-6) & (u <= 1.0 + 1e-6)
+
+            q = np.cross(s_vec, self.e1[None, :, :])  # (B, T, 3)
+            v = inv_a * np.einsum("btj,bj->bt", q, d)
+            valid &= (v >= -1e-6) & (u + v <= 1.0 + 1e-6)
+
+            t = inv_a * np.einsum("tj,btj->bt", self.e2, q)
+            valid &= (t > t_min) & (t < t_max_arr[start:end, None])
+
+            t_masked = np.where(valid, t, np.inf)
+            best_tri = np.argmin(t_masked, axis=1)
+            rows = np.arange(bsz)
+            bt = t_masked[rows, best_tri]
+            hit_mask = np.isfinite(bt)
+
+            best_t[start:end] = bt
+            best_wall[start:end] = np.where(hit_mask, self.wall_idx[best_tri], -1)
+            if np.any(hit_mask):
+                best_normal[start:end][hit_mask] = self.normals[best_tri[hit_mask]]
+
+        return best_t, best_wall, best_normal
+
     def segment_occluded(
         self,
         p0: np.ndarray,
@@ -772,68 +845,281 @@ def trace_wavefront_rays(
         for a in angles:
             dirs.append(np.array([math.cos(a), math.sin(a), 0.0], dtype=float))
 
-    rays: list[WavefrontRay] = []
-    for d0 in dirs:
-        orig = s_pos.copy()
-        d = d0 / max(float(np.linalg.norm(d0)), 1e-12)
-        pts = [orig.copy()]
-        dists = [0.0]
-        amps: list[float] = []
-        w_hits: list[int] = []
-        cur_amp = 1.0
-        cur_dist = 0.0
-        last_wall: int | None = None
+    dirs_arr = np.asarray(dirs, dtype=np.float64)
+    if dirs_arr.shape[0] == 0:
+        return []
+    norms_d = np.maximum(np.linalg.norm(dirs_arr, axis=1, keepdims=True), 1e-12)
+    dirs_arr = dirs_arr / norms_d
 
-        for _ in range(max_bounces + 1):
-            rem = max_dist_m - cur_dist
-            if rem <= 1e-3 or cur_amp < 0.05:
-                break
-            hit = soup.intersect_ray(
-                orig,
-                d,
-                t_min=1e-3,
-                t_max=rem,
-                ignore_walls={last_wall} if last_wall is not None else None,
-            )
-            if hit is None:
-                pts.append(orig + rem * d)
-                dists.append(cur_dist + rem)
-                amps.append(cur_amp)
-                break
+    n_actual = dirs_arr.shape[0]
+    pts_list: list[list[np.ndarray]] = [[s_pos.copy()] for _ in range(n_actual)]
+    dists_list: list[list[float]] = [[0.0] for _ in range(n_actual)]
+    amps_list: list[list[float]] = [[] for _ in range(n_actual)]
+    whits_list: list[list[int]] = [[] for _ in range(n_actual)]
 
-            t_hit, w_idx, tri_n = hit
-            hit_pt = orig + t_hit * d
-            pts.append(hit_pt)
-            cur_dist += t_hit
-            dists.append(cur_dist)
-            amps.append(cur_amp)
+    cur_orig = np.tile(s_pos, (n_actual, 1))
+    cur_dir = dirs_arr.copy()
+    cur_amp = np.ones(n_actual, dtype=np.float64)
+    cur_dist = np.zeros(n_actual, dtype=np.float64)
+    last_wall = np.full(n_actual, -1, dtype=np.int32)
+    alive = np.arange(n_actual, dtype=np.int32)
+
+    for _ in range(max_bounces + 1):
+        if alive.size == 0:
+            break
+        rem = max_dist_m - cur_dist[alive]
+        keep = (rem > 1e-3) & (cur_amp[alive] >= 0.05)
+        alive = alive[keep]
+        if alive.size == 0:
+            break
+        rem = max_dist_m - cur_dist[alive]
+
+        t_hits, w_hits, tri_norms = soup.intersect_rays_batch(
+            cur_orig[alive],
+            cur_dir[alive],
+            t_min=1e-3,
+            t_max=rem,
+            ignore_walls=last_wall[alive],
+        )
+
+        next_alive: list[int] = []
+        for k in range(alive.size):
+            r_idx = int(alive[k])
+            w_idx = int(w_hits[k])
+            amp_k = float(cur_amp[r_idx])
+            if w_idx < 0:
+                rem_k = float(rem[k])
+                pts_list[r_idx].append(cur_orig[r_idx] + rem_k * cur_dir[r_idx])
+                dists_list[r_idx].append(float(cur_dist[r_idx]) + rem_k)
+                amps_list[r_idx].append(amp_k)
+                continue
+
+            t_hit = float(t_hits[k])
+            hit_pt = cur_orig[r_idx] + t_hit * cur_dir[r_idx]
+            new_dist = float(cur_dist[r_idx]) + t_hit
+            pts_list[r_idx].append(hit_pt)
+            dists_list[r_idx].append(new_dist)
+            amps_list[r_idx].append(amp_k)
+            cur_dist[r_idx] = new_dist
 
             wall = scene.walls[w_idx]
             if wall.role == "open_boundary" or wall.mean_absorption >= 0.95:
                 # Ray escapes outdoors — stop!
-                break
+                continue
 
-            w_hits.append(w_idx)
-            # Reflect ray
-            n = tri_n.copy()
-            if float(np.dot(d, n)) > 0:
+            whits_list[r_idx].append(w_idx)
+            d_vec = cur_dir[r_idx]
+            n = tri_norms[k].copy()
+            if float(np.dot(d_vec, n)) > 0:
                 n = -n
-            d = d - 2.0 * float(np.dot(d, n)) * n
-            d /= max(float(np.linalg.norm(d)), 1e-12)
-            cur_amp *= math.sqrt(max(1.0 - wall.mean_absorption, 0.02))
-            orig = hit_pt + 2e-3 * n
-            last_wall = w_idx
+            d_ref = d_vec - 2.0 * float(np.dot(d_vec, n)) * n
+            d_ref /= max(float(np.linalg.norm(d_ref)), 1e-12)
+            cur_dir[r_idx] = d_ref
+            cur_amp[r_idx] = amp_k * math.sqrt(max(1.0 - wall.mean_absorption, 0.02))
+            cur_orig[r_idx] = hit_pt + 2e-3 * n
+            last_wall[r_idx] = w_idx
+            next_alive.append(r_idx)
 
-        if len(pts) >= 2:
+        alive = np.asarray(next_alive, dtype=np.int32)
+
+    rays: list[WavefrontRay] = []
+    for r_idx in range(n_actual):
+        if len(pts_list[r_idx]) >= 2:
             rays.append(
                 WavefrontRay(
-                    points=np.asarray(pts, dtype=np.float64),
-                    cum_dist_m=np.asarray(dists, dtype=np.float64),
-                    amplitudes=np.asarray(amps, dtype=np.float64),
-                    wall_indices=w_hits,
+                    points=np.asarray(pts_list[r_idx], dtype=np.float64),
+                    cum_dist_m=np.asarray(dists_list[r_idx], dtype=np.float64),
+                    amplitudes=np.asarray(amps_list[r_idx], dtype=np.float64),
+                    wall_indices=whits_list[r_idx],
                 )
             )
     return rays
+
+
+@dataclass
+class PackedWavefrontRays:
+    """Contiguous 2D-projected ray pack for vectorized per-frame wavefront eval."""
+
+    n_rays: int
+    pts_2d: np.ndarray        # (R, M, 2)
+    cum_dist: np.ndarray      # (R, M), inf-padded past last valid vertex
+    seg_len: np.ndarray       # (R, M - 1), clamped >= 1e-9
+    seg_amp: np.ndarray       # (R, M - 1)
+    chain_id: np.ndarray      # (R, M - 1) int64; 0 = direct, >= 1 = exact wall-hit chain
+    max_dist: np.ndarray      # (R,)
+    n_segs: np.ndarray        # (R,) int32
+    hit_xy: np.ndarray        # (H, 2) bounce impact coordinates
+    hit_dist: np.ndarray      # (H,) bounce cumulative distance
+    hit_ray_idx: np.ndarray   # (H,) int32 originating ray index
+    hit_order: np.ndarray     # (H,) int32 bounce order (1, 2, ...)
+    hit_amp: np.ndarray       # (H,) amplitude entering bounce
+
+
+@dataclass
+class WavefrontFrameState:
+    """Vectorized wavefront particle positions, tails, and bounce chains at one frame."""
+
+    active: np.ndarray        # (R,) bool
+    seg: np.ndarray           # (R,) int32 bounce order (0 = direct, 1+ = reflected)
+    pos: np.ndarray           # (R, 2) current particle tip
+    p_mid: np.ndarray         # (R, 2) midpoint of tapered trail
+    p_back: np.ndarray        # (R, 2) back end of tapered trail
+    amp: np.ndarray           # (R,) pressure amplitude
+    chain_id: np.ndarray      # (R,) int64 bounce wall-history signature
+
+
+def pack_wavefront_rays(
+    rays: Sequence[WavefrontRay], ax0: int, ax1: int
+) -> PackedWavefrontRays:
+    """Pack a sequence of `WavefrontRay`s into dense arrays for fast animation."""
+    n_rays = len(rays)
+    if n_rays == 0:
+        return PackedWavefrontRays(
+            n_rays=0,
+            pts_2d=np.zeros((0, 2, 2), dtype=np.float64),
+            cum_dist=np.zeros((0, 2), dtype=np.float64),
+            seg_len=np.ones((0, 1), dtype=np.float64),
+            seg_amp=np.zeros((0, 1), dtype=np.float64),
+            chain_id=np.zeros((0, 1), dtype=np.int64),
+            max_dist=np.zeros((0,), dtype=np.float64),
+            n_segs=np.zeros((0,), dtype=np.int32),
+            hit_xy=np.zeros((0, 2), dtype=np.float64),
+            hit_dist=np.zeros((0,), dtype=np.float64),
+            hit_ray_idx=np.zeros((0,), dtype=np.int32),
+            hit_order=np.zeros((0,), dtype=np.int32),
+            hit_amp=np.zeros((0,), dtype=np.float64),
+        )
+
+    max_verts = max(len(r.points) for r in rays)
+    max_segs = max_verts - 1
+    pts_2d = np.zeros((n_rays, max_verts, 2), dtype=np.float64)
+    cum_dist = np.full((n_rays, max_verts), np.inf, dtype=np.float64)
+    seg_len = np.ones((n_rays, max_segs), dtype=np.float64)
+    seg_amp = np.zeros((n_rays, max_segs), dtype=np.float64)
+    chain_id = np.zeros((n_rays, max_segs), dtype=np.int64)
+    max_dist = np.zeros(n_rays, dtype=np.float64)
+    n_segs = np.zeros(n_rays, dtype=np.int32)
+
+    chain_map: dict[tuple[int, ...], int] = {}
+    hit_xy_list: list[tuple[float, float]] = []
+    hit_dist_list: list[float] = []
+    hit_ray_list: list[int] = []
+    hit_order_list: list[int] = []
+    hit_amp_list: list[float] = []
+
+    for i, r in enumerate(rays):
+        k = len(r.points)
+        ns = k - 1
+        pts_2d[i, :k, 0] = r.points[:, ax0]
+        pts_2d[i, :k, 1] = r.points[:, ax1]
+        cum_dist[i, :k] = r.cum_dist_m
+        seg_len[i, :ns] = np.maximum(np.diff(r.cum_dist_m), 1e-9)
+        n_a = min(len(r.amplitudes), ns)
+        seg_amp[i, :n_a] = r.amplitudes[:n_a]
+        if n_a < ns and n_a > 0:
+            seg_amp[i, n_a:ns] = r.amplitudes[n_a - 1]
+        max_dist[i] = float(r.cum_dist_m[-1])
+        n_segs[i] = ns
+
+        # Map each bounce history prefix (w0, ..., w_{s-1}) to a unique chain ID
+        for s in range(1, ns):
+            key = tuple(r.wall_indices[:s])
+            cid = chain_map.get(key)
+            if cid is None:
+                cid = len(chain_map) + 1
+                chain_map[key] = cid
+            chain_id[i, s] = cid
+
+        # Bounce vertices (interior vertices 1 .. k-2) for wall-impact flashes
+        for b_i in range(1, k - 1):
+            hit_xy_list.append((float(r.points[b_i, ax0]), float(r.points[b_i, ax1])))
+            hit_dist_list.append(float(r.cum_dist_m[b_i]))
+            hit_ray_list.append(i)
+            hit_order_list.append(b_i)
+            hit_amp_list.append(float(r.amplitudes[min(b_i - 1, len(r.amplitudes) - 1)]))
+
+    if hit_xy_list:
+        hit_xy = np.asarray(hit_xy_list, dtype=np.float64)
+        hit_dist = np.asarray(hit_dist_list, dtype=np.float64)
+        hit_ray_idx = np.asarray(hit_ray_list, dtype=np.int32)
+        hit_order = np.asarray(hit_order_list, dtype=np.int32)
+        hit_amp = np.asarray(hit_amp_list, dtype=np.float64)
+    else:
+        hit_xy = np.zeros((0, 2), dtype=np.float64)
+        hit_dist = np.zeros((0,), dtype=np.float64)
+        hit_ray_idx = np.zeros((0,), dtype=np.int32)
+        hit_order = np.zeros((0,), dtype=np.int32)
+        hit_amp = np.zeros((0,), dtype=np.float64)
+
+    return PackedWavefrontRays(
+        n_rays=n_rays,
+        pts_2d=pts_2d,
+        cum_dist=cum_dist,
+        seg_len=seg_len,
+        seg_amp=seg_amp,
+        chain_id=chain_id,
+        max_dist=max_dist,
+        n_segs=n_segs,
+        hit_xy=hit_xy,
+        hit_dist=hit_dist,
+        hit_ray_idx=hit_ray_idx,
+        hit_order=hit_order,
+        hit_amp=hit_amp,
+    )
+
+
+def evaluate_packed_wavefront(
+    packed: PackedWavefrontRays,
+    dist_m: float,
+    *,
+    tail_m: float = 0.35,
+    direct_tail_m: float = 0.14,
+) -> WavefrontFrameState:
+    """Evaluate all packed wavefront rays simultaneously at travel distance `dist_m`."""
+    r = packed.n_rays
+    if r == 0:
+        return WavefrontFrameState(
+            active=np.zeros((0,), dtype=bool),
+            seg=np.zeros((0,), dtype=np.int32),
+            pos=np.zeros((0, 2), dtype=np.float64),
+            p_mid=np.zeros((0, 2), dtype=np.float64),
+            p_back=np.zeros((0, 2), dtype=np.float64),
+            amp=np.zeros((0,), dtype=np.float64),
+            chain_id=np.zeros((0,), dtype=np.int64),
+        )
+
+    active = (dist_m > 1e-4) & (dist_m <= packed.max_dist)
+    seg = np.sum(packed.cum_dist[:, 1:] < dist_m, axis=1, dtype=np.int32)
+    seg = np.minimum(seg, packed.n_segs - 1)
+    rows = np.arange(r)
+
+    p0 = packed.pts_2d[rows, seg]
+    p1 = packed.pts_2d[rows, seg + 1]
+    d0 = packed.cum_dist[rows, seg]
+    slen = packed.seg_len[rows, seg]
+    amp = packed.seg_amp[rows, seg]
+    cid = packed.chain_id[rows, seg]
+
+    frac = np.clip((dist_m - d0) / slen, 0.0, 1.0)
+    eff_tail = np.where(seg == 0, direct_tail_m, tail_m)
+    d_back = np.maximum(dist_m - eff_tail, d0)
+    frac_back = np.clip((d_back - d0) / slen, 0.0, 1.0)
+    frac_mid = 0.5 * (frac_back + frac)
+
+    delta = p1 - p0
+    pos = p0 + frac[:, None] * delta
+    p_mid = p0 + frac_mid[:, None] * delta
+    p_back = p0 + frac_back[:, None] * delta
+
+    return WavefrontFrameState(
+        active=active,
+        seg=seg,
+        pos=pos,
+        p_mid=p_mid,
+        p_back=p_back,
+        amp=amp,
+        chain_id=cid,
+    )
 
 
 def evaluate_polyline_at_dist(

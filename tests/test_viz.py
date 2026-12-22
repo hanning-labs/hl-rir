@@ -279,6 +279,27 @@ def run_tests() -> None:
         _, _, std_wf = assert_non_blank_png(wf_prev)
         check("wavefront preview frame non-blank", std_wf > 10.0, f"std={std_wf:.1f}")
 
+        # Blit vs non-blit pixel parity + packed wavefront evaluation parity
+        from hlrir.viz.acoustics import evaluate_packed_wavefront, evaluate_polyline_at_dist, pack_wavefront_rays
+
+        packed_l = pack_wavefront_rays(rays, 0, 1)
+        st_l = evaluate_packed_wavefront(packed_l, 3.5, tail_m=0.4)
+        pos_ok = True
+        for ri, r_obj in enumerate(rays):
+            if 3.5 <= r_obj.cum_dist_m[-1]:
+                p_ref, s_ref = evaluate_polyline_at_dist(r_obj.points, r_obj.cum_dist_m, 3.5)
+                if (not st_l.active[ri]) or (int(st_l.seg[ri]) != s_ref) or (not np.allclose(st_l.pos[ri], p_ref[:2], atol=1e-9)):
+                    pos_ok = False
+                    break
+        check("packed vectorized wavefront matches polyline evaluator", pos_ok and int(np.max(packed_l.chain_id)) >= 1)
+
+        wf_nb_prev = tmp / "wf_nb_prev.png"
+        animate_wavefront(l_room, tmp / "wf_nb.mp4", n_frames=16, fps=12, dpi=80, preview_out=wf_nb_prev, blit=False)
+        b_img = np.asarray(Image.open(wf_prev), dtype=np.int16)
+        nb_img = np.asarray(Image.open(wf_nb_prev), dtype=np.int16)
+        blit_mad = float(np.mean(np.abs(b_img - nb_img)))
+        check("blitted wavefront matches full draw", blit_mad < 0.05, f"mad={blit_mad:.4f}")
+
         wf_gif = tmp / "wf.gif"
         animate_wavefront(make_custom_l_baffle_room(compute_rir=False), wf_gif, n_frames=10, fps=10, dpi=72)
         im_wf = Image.open(wf_gif)

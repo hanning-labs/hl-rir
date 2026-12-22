@@ -30,6 +30,7 @@ from hlrir.viz import (
     animate_orbit,
     animate_wavefront,
     export_interactive_html,
+    use_theme,
     visualize_env,
 )
 
@@ -113,7 +114,8 @@ def _cmd_viz(args: argparse.Namespace) -> None:
         directivity=args.directivity,
         compute_rir=not args.no_rir,
     )
-    visualize_env(scene, out=args.out, dpi=args.dpi)
+    with use_theme(args.theme):
+        visualize_env(scene, out=args.out, dpi=args.dpi)
     print(f"[viz] wrote {args.out}")
 
 
@@ -129,25 +131,30 @@ def _cmd_animate(args: argparse.Namespace) -> None:
         directivity=args.directivity,
         compute_rir=not args.no_rir,
     )
-    if args.mode == "wavefront":
-        duration_s = (args.t_max_ms / 1000.0) if args.t_max_ms is not None else None
-        out = animate_wavefront(
-            scene,
-            out=args.out,
-            fps=args.fps,
-            n_frames=args.n_frames,
-            duration_s=duration_s,
-            view=args.view,
-            preview_out=args.preview_out,
-        )
-    else:
-        out = animate_orbit(
-            scene,
-            out=args.out,
-            fps=args.fps,
-            n_frames=args.n_frames,
-            preview_out=args.preview_out,
-        )
+    with use_theme(args.theme):
+        if args.mode == "wavefront":
+            duration_s = (args.t_max_ms / 1000.0) if args.t_max_ms is not None else None
+            n_frames = args.n_frames if args.n_frames is not None else 180
+            out = animate_wavefront(
+                scene,
+                out=args.out,
+                fps=args.fps,
+                n_frames=n_frames,
+                n_rays=args.n_rays,
+                reflected_arcs=not args.no_reflected_arcs,
+                duration_s=duration_s,
+                view=args.view,
+                preview_out=args.preview_out,
+            )
+        else:
+            n_frames = args.n_frames if args.n_frames is not None else 72
+            out = animate_orbit(
+                scene,
+                out=args.out,
+                fps=args.fps,
+                n_frames=n_frames,
+                preview_out=args.preview_out,
+            )
     print(f"[animate:{args.mode}] wrote {out}")
 
 
@@ -219,6 +226,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_scene_args(p_viz)
     p_viz.add_argument("--out", "-o", required=True, help="Output image path (e.g. sheet.png)")
     p_viz.add_argument("--dpi", type=int, default=150, help="Output DPI (default 150)")
+    p_viz.add_argument(
+        "--theme",
+        choices=["light", "hanning_dark"],
+        default="light",
+        help="Color theme (default light)",
+    )
     p_viz.set_defaults(func=_cmd_viz)
 
     # animate
@@ -234,8 +247,33 @@ def build_parser() -> argparse.ArgumentParser:
         default="wavefront",
         help="Animation type (default wavefront)",
     )
-    p_anim.add_argument("--fps", type=int, default=24, help="Frames per second (default 24)")
-    p_anim.add_argument("--n-frames", dest="n_frames", type=int, default=64, help="Frame count (default 64)")
+    p_anim.add_argument("--fps", type=int, default=30, help="Frames per second (default 30)")
+    p_anim.add_argument(
+        "--n-frames",
+        dest="n_frames",
+        type=int,
+        default=None,
+        help="Frame count (default 180 for wavefront, 72 for orbit)",
+    )
+    p_anim.add_argument(
+        "--n-rays",
+        dest="n_rays",
+        type=int,
+        default=240,
+        help="Angular wavefront ray count (wavefront mode only, default 240)",
+    )
+    p_anim.add_argument(
+        "--no-reflected-arcs",
+        dest="no_reflected_arcs",
+        action="store_true",
+        help="Disable coherent 1st/2nd-order reflected wavefront arc stitching",
+    )
+    p_anim.add_argument(
+        "--theme",
+        choices=["light", "hanning_dark"],
+        default="light",
+        help="Color theme (default light)",
+    )
     p_anim.add_argument(
         "--t-max-ms",
         dest="t_max_ms",
