@@ -86,6 +86,19 @@ _OBSTACLE_ROLE_KEYWORDS: tuple[tuple[str, str], ...] = (
     ("vehicle", "vehicle"),
     ("truck", "vehicle"),
     ("car", "vehicle"),
+    ("human", "occupant"),
+    ("occupant", "occupant"),
+    ("person", "occupant"),
+    ("plant", "plant"),
+    ("foliage", "plant"),
+    ("tree", "plant"),
+    ("fridge", "appliance"),
+    ("appliance", "appliance"),
+    ("monitor", "equipment"),
+    ("sofa", "furniture"),
+    ("chair", "furniture"),
+    ("bed", "furniture"),
+    ("bench", "furniture"),
     ("table", "furniture"),
     ("desk", "furniture"),
     ("counter", "furniture"),
@@ -180,6 +193,7 @@ class ObstacleSpec:
     footprint_xy: np.ndarray  # (K, 2) 2D footprint polygon/convex hull or segment
     mean_absorption: float
     wall_indices: list[int] = field(default_factory=list)
+    object_id: str | None = None
 
 
 @dataclass
@@ -872,6 +886,7 @@ def _from_env_scene(obj: Any) -> VizScene:
                 mean_abs = float(obs.get("mean_absorption", 0.15))
                 center = obs.get("center")
                 size = obs.get("size")
+                obj_id = obs.get("object_id")
             else:
                 o_name = str(getattr(obs, "name", f"obstacle_{o_idx + 1}"))
                 o_kind = str(getattr(obs, "kind", None) or getattr(obs, "category", "obstacle"))
@@ -887,15 +902,34 @@ def _from_env_scene(obj: Any) -> VizScene:
                 mean_abs = float(getattr(obs, "mean_absorption", 0.15))
                 center = getattr(obs, "center", None)
                 size = getattr(obs, "size", None)
+                obj_id = getattr(obs, "object_id", None)
 
             obs_kind_by_name[o_name] = o_kind
             for wi in w_idxs:
                 wall_roles[int(wi)] = o_kind
-                wall_groups[int(wi)] = o_name
+                wall_groups[int(wi)] = str(obj_id or o_name)
                 if o_mat:
                     wall_tags[int(wi)] = o_mat
 
-            if fp is not None:
+            # For n-sided prisms (len(w_idxs) >= 8), extract the true octagonal/polygonal
+            # horizontal footprint from `room.walls` so round tables, plants, tree canopies,
+            # and human heads render as crisp polygons rather than bounding squares!
+            prism_fp: np.ndarray | None = None
+            if room is not None and len(w_idxs) >= 8:
+                best_z = -float("inf")
+                for wi in w_idxs:
+                    if 0 <= int(wi) < len(room.walls):
+                        rw = room.walls[int(wi)]
+                        nrm = np.asarray(rw.normal, dtype=float)
+                        if abs(float(nrm[2])) > 0.9 and rw.corners.shape[1] >= 5:
+                            z_mean = float(np.mean(rw.corners[2, :]))
+                            if z_mean > best_z:
+                                best_z = z_mean
+                                prism_fp = ensure_ccw_2d(rw.corners[:2, :].T)
+
+            if prism_fp is not None:
+                fp_arr = prism_fp
+            elif fp is not None:
                 fp_arr = np.asarray(fp, dtype=float)[:, :2]
             elif center is not None and size is not None:
                 fp_arr = rect_corners_2d(center[:2], float(size[0]), float(size[1]), 0.0)
@@ -926,6 +960,7 @@ def _from_env_scene(obj: Any) -> VizScene:
                     footprint_xy=fp_arr,
                     mean_absorption=mean_abs,
                     wall_indices=[int(wi) for wi in w_idxs],
+                    object_id=str(obj_id) if obj_id else None,
                 )
             )
 
@@ -961,7 +996,7 @@ def _from_env_scene(obj: Any) -> VizScene:
             wall_roles[wi] = mapped_role
             if mat_name:
                 wall_tags[wi] = mat_name
-            if obs_name:
+            if obs_name and wi not in wall_groups:
                 wall_groups[wi] = str(obs_name)
     elif isinstance(raw_wall_tags, Mapping):
         for k, v in raw_wall_tags.items():

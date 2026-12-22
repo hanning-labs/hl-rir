@@ -115,6 +115,10 @@ _LIGHT_OBSTACLE_COLORS = {
     "canopy": ("#0369A1", "#0C4A6E"),
     "vehicle": ("#4F46E5", "#1E1B4B"),
     "truck": ("#4F46E5", "#1E1B4B"),
+    "occupant": ("#7C3AED", "#4C1D95"),
+    "plant": ("#15803D", "#14532D"),
+    "appliance": ("#64748B", "#334155"),
+    "equipment": ("#475569", "#1E293B"),
     "obstacle": ("#D97706", "#78350F"),
 }
 
@@ -135,6 +139,10 @@ HANNING_DARK_OBSTACLE_COLORS = {
     "canopy": ("#293D42", "#B5D3C4"),
     "vehicle": ("#3A4852", "#D8C0A1"),
     "truck": ("#3A4852", "#D8C0A1"),
+    "occupant": ("#4A3F5C", "#A994C9"),
+    "plant": ("#2B473D", "#8EB8A4"),
+    "appliance": ("#36454E", "#B4BFC5"),
+    "equipment": ("#33414A", "#B5D3C4"),
     "obstacle": ("#5E4E3D", "#D8C0A1"),
 }
 
@@ -274,6 +282,10 @@ def absorption_to_rgba(
         "baffle",
         "canopy",
         "vehicle",
+        "occupant",
+        "plant",
+        "appliance",
+        "equipment",
     ):
         # Look for semantic hint in material_tag or role
         for key, (fc, _) in OBSTACLE_COLORS.items():

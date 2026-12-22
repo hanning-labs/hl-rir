@@ -262,7 +262,7 @@ class TestRirEnvs(unittest.TestCase):
         self.assertLessEqual(float(sc.room.rt_args["receiver_radius"]), 0.20 + 1e-9)
 
         for obs in sc.obstacles:
-            self.assertEqual(len(obs.wall_indices), 6)
+            self.assertIn(len(obs.wall_indices), (6, 10))
             for wi in obs.wall_indices:
                 self.assertTrue(0 <= wi < len(sc.room.walls))
                 self.assertEqual(sc.wall_tags[wi].obstacle_name, obs.name)
@@ -272,6 +272,7 @@ class TestRirEnvs(unittest.TestCase):
         self.assertEqual(parsed["env_name"], "l_shaped_apartment")
         self.assertFalse(parsed["is_convex"])
         self.assertGreaterEqual(len(parsed["obstacles"]), 4)
+        self.assertGreaterEqual(len(parsed["objects"]), 1)
 
     def test_rotated_chassis_all_layouts_and_tight_corridor_clearance(self):
         """H4: Stress tight non-convex `hospital_corridor` across all 3 robot layouts & yaws."""
@@ -949,6 +950,99 @@ class TestRirEnvs(unittest.TestCase):
             self.assertGreater(len(html_txt), 20_000)
             self.assertNotIn("https://cdn", html_txt)
             self.assertNotIn("unpkg.com", html_txt)
+
+    def test_all_composite_object_templates_physics(self):
+        from hlrir.envs import (
+            ALL_OBJECT_TYPES,
+            OrientedPrism,
+            append_object_to_room,
+            build_extruded_room,
+            build_object_primitives,
+            make_material,
+            rebuild_room_engine,
+        )
+
+        self.assertGreaterEqual(len(ALL_OBJECT_TYPES), 20)
+        rng = np.random.default_rng(1234)
+        poly = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], dtype=float)
+        H = 6.0
+        outer_vol = 10.0 * 10.0 * H
+
+        for obj_type in ALL_OBJECT_TYPES:
+            _, prims, _ = build_object_primitives(obj_type, name=obj_type, center_xy=(5.0, 5.0), yaw_rad=0.45)
+            boxes = [p.bounding_box if isinstance(p, OrientedPrism) else p for p, _ in prims]
+            for i in range(len(boxes)):
+                self.assertGreaterEqual(boxes[i].z_min, 0.0029, f"{obj_type}:{boxes[i].name}")
+                for j in range(i + 1, len(boxes)):
+                    self.assertFalse(
+                        boxes[i].overlaps_3d(boxes[j], pad_xy=-1e-4, pad_z=-1e-4),
+                        f"{obj_type}: sub-parts overlap ({boxes[i].name} vs {boxes[j].name})",
+                    )
+
+            mat = make_material("gypsum_drywall", rng)
+            room, wtags = build_extruded_room(
+                poly, H,
+                [("wall", "gypsum_drywall", mat)] * 4,
+                floor_spec=("poured_concrete", make_material("poured_concrete", rng)),
+                ceiling_spec=("gypsum_drywall", mat),
+                fs=16000, max_order=1, ray_tracing=False,
+            )
+            obstacles, objects = [], []
+            obj_spec = append_object_to_room(
+                room, obj_type, rng, wtags, obstacles, objects,
+                name=obj_type, center_xy=(5.0, 5.0), yaw_rad=0.45,
+            )
+            rebuild_room_engine(room)
+            self.assertEqual(len(objects), 1)
+            self.assertEqual(len(obj_spec.part_names), len(obstacles))
+            obs_vol = 0.0
+            for o in obstacles:
+                self.assertEqual(o.object_id, obj_type)
+                self.assertFalse(room.is_inside(o.center), f"{obj_type}: {o.name} center inside air")
+                if len(o.wall_indices) == 10:
+                    r = 0.5 * o.size[0]
+                    obs_vol += 0.5 * 8 * (r ** 2) * np.sin(2.0 * np.pi / 8.0) * o.size[2]
+                else:
+                    obs_vol += o.size[0] * o.size[1] * o.size[2]
+            self.assertLess(abs(float(room.get_volume()) - (outer_vol - obs_vol)), 1e-3, obj_type)
+
+    def test_dynamic_add_and_populate_objects(self):
+        # Test adding multi-part objects dynamically onto a live robot scene & recomputing RIR
+        sc = build_scene(
+            "vaulted_gym_hangar",
+            seed=99,
+            fs=16000,
+            robot=True,
+            n_mics=4,
+            form_factor="wheeled_amr",
+            compute_rir=False,
+        )
+        n_obs_before = len(sc.obstacles)
+        vol_before = float(sc.room.get_volume())
+        sofa = sc.add_object("sofa", yaw_rad=0.3)
+        self.assertEqual(sofa.object_type, "sofa")
+        self.assertEqual(len(sofa.part_names), 5)
+        self.assertGreater(len(sc.obstacles), n_obs_before)
+
+        added = sc.populate_objects(["cafe_bistro_set", "potted_plant", "human_standing"])
+        self.assertEqual(len(added), 3)
+        self.assertLess(float(sc.room.get_volume()), vol_before - 0.5)
+        sc.compute_rir(force=True)
+        assert_scene_geometry_valid(self, sc)
+
+        # Verify built-in composite rooms carry ObjectSpec entries
+        for env_name in (
+            "l_shaped_apartment",
+            "bedroom_ensuite_coupled",
+            "cafe_restaurant_dining",
+            "open_plan_office",
+            "suburban_campus_courtyard",
+            "loading_bay_threshold",
+        ):
+            s_env = build_scene(env_name, seed=42, fs=16000, robot=False, compute_rir=False)
+            self.assertGreaterEqual(len(s_env.objects), 1, f"{env_name} should include composite objects")
+            d = s_env.to_dict()
+            self.assertEqual(len(d["objects"]), len(s_env.objects))
 
 
 if __name__ == "__main__":

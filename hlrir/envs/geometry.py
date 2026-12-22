@@ -490,7 +490,9 @@ def configure_room_ray_tracing(
 def rebuild_room_engine(room: pra.Room) -> None:
     """Rebuild `room.room_engine` from `room.walls` with non-convex wall detection.
 
-    Must be called after modifying `room.walls` and BEFORE adding sources/mics.
+    Preserves any already-attached `room.mic_array` microphones and resets
+    simulation-done flags so `room.compute_rir()` cleanly re-runs after wall
+    or object edits.
     """
     obstructing = find_non_convex_walls(room.walls)
     room.room_engine = libroom.Room(
@@ -506,6 +508,12 @@ def rebuild_room_engine(room: pra.Room) -> None:
         room.simulator_state["ism_needed"] and room.simulator_state["rt_needed"],
     )
     room._wall_mapping()
+    if getattr(room, "mic_array", None) is not None:
+        for m in range(len(room.mic_array)):
+            room.room_engine.add_mic(room.mic_array.R[:, None, m])
+    room.simulator_state["ism_done"] = False
+    room.simulator_state["rt_done"] = False
+    room.simulator_state["rir_done"] = False
 
 
 def build_extruded_room(
@@ -631,6 +639,7 @@ def append_obstacle_to_room(
     material_name: str | None = None,
     inward: bool = True,
     skip_bottom: bool = False,
+    object_id: str | None = None,
 ) -> ObstacleSpec:
     """Safely resample material, append `box` walls to `room.walls`, and record metadata."""
     if room.is_multi_band:
@@ -664,6 +673,7 @@ def append_obstacle_to_room(
         )
 
     spec = box.to_spec(material, wall_indices, material_name=m_name)
+    spec.object_id = object_id
     obstacles.append(spec)
     return spec
 
@@ -782,6 +792,7 @@ def append_prism_to_room(
     material_name: str | None = None,
     inward: bool = True,
     skip_bottom: bool = False,
+    object_id: str | None = None,
 ) -> ObstacleSpec:
     """Safely resample material, append `prism` walls to `room.walls`, and record metadata."""
     if room.is_multi_band:
@@ -815,6 +826,7 @@ def append_prism_to_room(
         )
 
     spec = prism.to_spec(material, wall_indices, material_name=m_name)
+    spec.object_id = object_id
     obstacles.append(spec)
     return spec
 

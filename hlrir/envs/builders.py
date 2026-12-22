@@ -40,9 +40,11 @@ from hlrir.envs.geometry import (
     rect_inside_polygon_2d,
 )
 from hlrir.envs.materials import RoleMaterials, make_material
+from hlrir.envs.objects import append_object_to_room, try_place_object_in_builder
 from hlrir.envs.schema import (
     EnvInfo,
     EnvironmentScene,
+    ObjectSpec,
     ObstacleSpec,
     PlacementHints,
     SceneSpec,
@@ -246,6 +248,7 @@ def _finalize_scene(
     obstacles: list[ObstacleSpec],
     materials_used: dict[str, str],
     extra: dict | None = None,
+    objects: list[ObjectSpec] | None = None,
 ) -> EnvironmentScene:
     poly = ensure_ccw(footprint_xy)
     spans = poly.max(axis=0) - poly.min(axis=0)
@@ -277,6 +280,7 @@ def _finalize_scene(
         materials_used=dict(materials_used),
         wall_tags=wall_tags,
         obstacles=obstacles,
+        objects=list(objects or []),
         sources=[],
         mic_array=None,
         extra=dict(extra or {}),
@@ -395,48 +399,49 @@ def build_l_shaped_apartment(
         )
         append_obstacle_to_room(room, lintel, part_mat, wall_tags, obstacles)
 
-    sofa_l = float(rng.uniform(1.9, 2.4))
-    sofa_w = 0.88
-    sofa_h = 0.84
-    sofa_x = float(rng.uniform(L_wing + 0.4, max(L_wing + 0.5, L_main - sofa_l * 0.5 - 0.4)))
-    sofa_box = OrientedBox(
-        name="sofa_living",
-        kind="furniture",
-        center=(sofa_x, 0.08 + 0.5 * sofa_w, 0.002 + 0.5 * sofa_h),
-        size=(sofa_l, sofa_w, sofa_h),
-        material_name="upholstered_furniture",
-    )
-    if rect_inside_polygon_2d(sofa_box.footprint_xy, poly, margin=0.05):
+    objects: list[ObjectSpec] = []
+    mat_cache: dict[str, pra.Material] = {}
+
+    sofa_x = float(rng.uniform(L_wing + 1.15, max(L_wing + 1.20, L_main - 1.25)))
+    if try_place_object_in_builder(
+        room, poly, H, "sofa", rng, wall_tags, obstacles, objects,
+        name="sofa_living", center_xy=(sofa_x, 0.56), yaw_rad=0.0,
+        wall_margin=0.06, obstacle_margin=0.08, material_cache=mat_cache,
+    ) is not None:
         rm.record("furniture_sofa", "upholstered_furniture")
-        append_obstacle_to_room(
-            room, sofa_box, make_material("upholstered_furniture", rng, (0.30, 0.55)), wall_tags, obstacles
-        )
+        if try_place_object_in_builder(
+            room, poly, H, "coffee_table", rng, wall_tags, obstacles, objects,
+            name="coffee_table", center_xy=(sofa_x, 1.66), yaw_rad=0.0,
+            wall_margin=0.10, obstacle_margin=0.12, material_cache=mat_cache,
+        ) is not None:
+            rm.record("furniture_table", "wood_furniture")
 
-    # Elevated open-bottom study tabletop slab (z = 0.69..0.75 m)
-    tbl_l = float(rng.uniform(1.3, 1.7))
-    tbl_w = 0.78
-    tbl_box = OrientedBox(
-        name="table_study",
-        kind="furniture",
-        center=(0.12 + 0.5 * tbl_l, W_tot - 0.12 - 0.5 * tbl_w, 0.72),
-        size=(tbl_l, tbl_w, 0.06),
-        material_name="wood_furniture",
-    )
-    wood_mat = make_material("wood_furniture", rng, (0.20, 0.40))
-    if rect_inside_polygon_2d(tbl_box.footprint_xy, poly, margin=0.05):
-        rm.record("furniture_table", "wood_furniture")
-        append_obstacle_to_room(room, tbl_box, wood_mat, wall_tags, obstacles)
+    # Multi-part desk workstation (desk + drawers + monitor + office chair) in the study wing
+    if try_place_object_in_builder(
+        room, poly, H, "desk_workstation", rng, wall_tags, obstacles, objects,
+        name="study_workstation", center_xy=(0.95, W_tot - 0.78), yaw_rad=np.pi,
+        wall_margin=0.08, obstacle_margin=0.12, material_cache=mat_cache,
+    ) is not None:
+        rm.record("furniture_desk", "wood_furniture")
 
-    # Low open-bottom coffee table slab in front of living sofa
-    ct_box = OrientedBox(
-        name="coffee_table",
-        kind="furniture",
-        center=(sofa_x, 0.08 + sofa_w + 0.55 + 0.30, 0.41),
-        size=(min(1.15, 0.55 * sofa_l), 0.60, 0.06),
-        material_name="wood_furniture",
-    )
-    if rect_inside_polygon_2d(ct_box.footprint_xy, poly, margin=0.10):
-        append_obstacle_to_room(room, ct_box, wood_mat, wall_tags, obstacles)
+    # Optional realistic accents (bookshelf, potted plant, standing occupant) where free space permits
+    if try_place_object_in_builder(
+        room, poly, H, "bookshelf", rng, wall_tags, obstacles, objects,
+        name="living_bookshelf", center_xy=(L_main - 0.30, W_main - 0.85), yaw_rad=-np.pi / 2.0,
+        wall_margin=0.06, obstacle_margin=0.15, material_cache=mat_cache,
+    ) is not None:
+        rm.record("bookshelf", "retail_stocked_shelf")
+    if try_place_object_in_builder(
+        room, poly, H, "potted_plant", rng, wall_tags, obstacles, objects,
+        name="living_plant", center_xy=(L_main - 0.45, 0.48), yaw_rad=0.0,
+        wall_margin=0.08, obstacle_margin=0.14, material_cache=mat_cache,
+    ) is not None:
+        rm.record("plants", "foliage_canopy")
+    if try_place_object_in_builder(
+        room, poly, H, "human_standing", rng, wall_tags, obstacles, objects,
+        name="occupant_0", wall_margin=0.35, obstacle_margin=0.35, material_cache=mat_cache,
+    ) is not None:
+        rm.record("occupants", "clothed_human")
 
     scene = _finalize_scene(
         ENV_INFOS["l_shaped_apartment"],
@@ -448,7 +453,8 @@ def build_l_shaped_apartment(
         wall_tags,
         obstacles,
         rm.used,
-        extra={"doorway_width_m": round(door_w, 2), "doorway_height_m": round(door_h, 2)},
+        extra={"doorway_width_m": round(door_w, 2), "doorway_height_m": round(door_h, 2), "n_objects": len(objects)},
+        objects=objects,
     )
     return scene, PlacementHints(0.40, (0.7, min(2.0, H - 0.5)), (0.6, min(2.1, H - 0.4)), 0.55)
 
@@ -890,17 +896,30 @@ def build_open_plan_office(
         )
         append_obstacle_to_room(room, conf_south, glass_mat, wall_tags, obstacles)
 
-    # Elevated open-bottom conference tabletop slab (z = 0.70..0.76 m)
-    ct_box = OrientedBox(
-        name="conference_table",
-        kind="furniture",
-        center=(cx0 + 0.52 * conf_l, cy0 + 0.52 * conf_w, 0.73),
-        size=(min(2.6, conf_l - 1.8), min(1.15, conf_w - 1.8), 0.06),
-        material_name="wood_furniture",
-    )
+    # Multi-part conference table + flanking chairs inside glass conference zone
+    objects: list[ObjectSpec] = []
+    mat_cache: dict[str, pra.Material] = {}
     desk_mat = make_material("wood_furniture", rng, (0.15, 0.35))
-    rm.record("conference_table", "wood_furniture")
-    append_obstacle_to_room(room, ct_box, desk_mat, wall_tags, obstacles)
+    mat_cache["wood_furniture"] = desk_mat
+    conf_cx = cx0 + 0.52 * conf_l
+    conf_cy = cy0 + 0.52 * conf_w
+    if try_place_object_in_builder(
+        room, poly, H, "dining_set", rng, wall_tags, obstacles, objects,
+        name="conference_table_set", center_xy=(conf_cx, conf_cy), yaw_rad=0.0,
+        scale=min(1.25, max(0.85, (conf_l - 1.6) / 1.45)),
+        wall_margin=0.10, obstacle_margin=0.14, material_cache=mat_cache,
+    ) is not None:
+        rm.record("conference_table", "wood_furniture")
+    else:
+        ct_box = OrientedBox(
+            name="conference_table",
+            kind="furniture",
+            center=(conf_cx, conf_cy, 0.73),
+            size=(min(2.6, conf_l - 1.8), min(1.15, conf_w - 1.8), 0.06),
+            material_name="wood_furniture",
+        )
+        rm.record("conference_table", "wood_furniture")
+        append_obstacle_to_room(room, ct_box, desk_mat, wall_tags, obstacles)
 
     cub_h = float(rng.uniform(1.38, 1.65))
     cub_mat = make_material("cubicle_fabric_panel", rng, (0.28, 0.50))
@@ -948,8 +967,23 @@ def build_open_plan_office(
             append_obstacle_to_room(room, desk, desk_mat, wall_tags, obstacles)
             c_idx += 1
 
+    # Add realistic office greenery and standing occupants collision-free
+    for p_i in range(2):
+        if try_place_object_in_builder(
+            room, poly, H, "potted_plant", rng, wall_tags, obstacles, objects,
+            name=f"office_plant_{p_i}", wall_margin=0.25, obstacle_margin=0.35, material_cache=mat_cache,
+        ) is not None:
+            rm.record("plants", "foliage_canopy")
+    for h_i in range(2):
+        if try_place_object_in_builder(
+            room, poly, H, "human_standing", rng, wall_tags, obstacles, objects,
+            name=f"office_occupant_{h_i}", wall_margin=0.45, obstacle_margin=0.40, material_cache=mat_cache,
+        ) is not None:
+            rm.record("occupants", "clothed_human")
+
     scene = _finalize_scene(
-        ENV_INFOS["open_plan_office"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used
+        ENV_INFOS["open_plan_office"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used,
+        extra={"n_objects": len(objects)}, objects=objects,
     )
     return scene, PlacementHints(0.50, (0.9, min(1.85, H - 0.5)), (0.85, min(1.80, H - 0.5)), 0.60)
 
@@ -1131,7 +1165,10 @@ def build_parking_deck_pillars(
         )
         append_obstacle_to_room(room, beam, pillar_mat, wall_tags, obstacles)
 
-    car_mat = make_material("vehicle_body_metal", rng, (0.20, 0.40))
+    objects: list[ObjectSpec] = []
+    mat_cache: dict[str, pra.Material] = {
+        "vehicle_body_metal": make_material("vehicle_body_metal", rng, (0.20, 0.40)),
+    }
     rm.record("vehicles", "vehicle_body_metal")
     bay_xs = np.linspace(3.0, L - 3.0, max(5, int(L // 4.5)))
     car_candidates = [(float(bx), 2.7, np.pi / 2.0) for bx in bay_xs] + [
@@ -1140,34 +1177,20 @@ def build_parking_deck_pillars(
     if W >= 22.0:
         car_candidates += [(float(bx), 0.5 * W, np.pi / 2.0) for bx in bay_xs[::2]]
     rng.shuffle(car_candidates)
-    n_cars_target = int(rng.integers(8, 13))
-    placed_boxes = [
-        OrientedBox(o.name, o.kind, o.center, o.size, o.yaw_rad) for o in obstacles
-    ]
+    n_cars_target = int(rng.integers(7, 11))
     v_idx = 0
     for bx, by, base_yaw in car_candidates:
         if v_idx >= n_cars_target:
             break
-        car_l = float(rng.uniform(4.1, 4.8))
-        car_w = float(rng.uniform(1.75, 2.00))
-        car_h = float(rng.uniform(1.38, min(1.72, H - 0.75)))
-        z_tire = 0.18
         yaw = base_yaw + float(rng.uniform(-0.08, 0.08))
-        car = OrientedBox(
-            name=f"parked_vehicle_{v_idx}",
-            kind="vehicle",
-            center=(bx, by, z_tire + 0.5 * car_h),
-            size=(car_l, car_w, car_h),
-            yaw_rad=yaw,
-            material_name="vehicle_body_metal",
-        )
-        if not rect_inside_polygon_2d(car.footprint_xy, poly, margin=0.25):
-            continue
-        if any(car.overlaps_3d(pb, pad_xy=0.55) for pb in placed_boxes):
-            continue
-        append_obstacle_to_room(room, car, car_mat, wall_tags, obstacles)
-        placed_boxes.append(car)
-        v_idx += 1
+        car_scale = float(rng.uniform(0.94, min(1.08, (H - 0.65) / 1.48)))
+        if try_place_object_in_builder(
+            room, poly, H, "parked_car", rng, wall_tags, obstacles, objects,
+            name=f"parked_vehicle_{v_idx}", center_xy=(bx, by), yaw_rad=yaw,
+            scale=car_scale, wall_margin=0.25, obstacle_margin=0.55,
+            material_cache=mat_cache,
+        ) is not None:
+            v_idx += 1
 
     scene = _finalize_scene(
         ENV_INFOS["parking_deck_pillars"],
@@ -1179,7 +1202,8 @@ def build_parking_deck_pillars(
         wall_tags,
         obstacles,
         rm.used,
-        extra={"n_pillars": p_idx, "n_vehicles": v_idx},
+        extra={"n_pillars": p_idx, "n_vehicles": v_idx, "n_objects": len(objects)},
+        objects=objects,
     )
     return scene, PlacementHints(0.80, (1.0, min(2.0, H - 0.45)), (0.6, min(2.1, H - 0.45)), 0.85)
 
@@ -1491,20 +1515,25 @@ def build_urban_street_canyon(
     truck_mat = make_material("vehicle_body_metal", rng, (0.15, 0.35))
     append_obstacle_to_room(room, truck, truck_mat, wall_tags, obstacles)
 
-    # Curb-parked vehicles along opposite/open curb for realistic street scattering
+    # Curb-parked multi-part vehicles & sidewalk pedestrians for realistic street scattering
+    objects: list[ObjectSpec] = []
+    mat_cache: dict[str, pra.Material] = {"vehicle_body_metal": truck_mat}
     for c_i, c_frac in enumerate((0.28, 0.72)):
         car_cx = c_frac * L
         car_cy = W - 2.1
-        car = OrientedBox(
-            name=f"street_car_{c_i}",
-            kind="vehicle",
-            center=(car_cx, car_cy, 0.18 + 0.75),
-            size=(4.4, 1.85, 1.50),
+        try_place_object_in_builder(
+            room, poly, H, "parked_car", rng, wall_tags, obstacles, objects,
+            name=f"street_car_{c_i}", center_xy=(car_cx, car_cy),
             yaw_rad=float(rng.uniform(-0.05, 0.05)),
-            material_name="vehicle_body_metal",
+            wall_margin=0.30, obstacle_margin=0.85, material_cache=mat_cache,
         )
-        if rect_inside_polygon_2d(car.footprint_xy, poly, margin=0.30) and not car.overlaps_3d(truck, pad_xy=1.0):
-            append_obstacle_to_room(room, car, truck_mat, wall_tags, obstacles)
+    for h_i in range(2):
+        if try_place_object_in_builder(
+            room, poly, H, "human_standing", rng, wall_tags, obstacles, objects,
+            name=f"street_pedestrian_{h_i}", wall_margin=0.60, obstacle_margin=0.55,
+            material_cache=mat_cache,
+        ) is not None:
+            rm.record("occupants", "clothed_human")
 
     scene = _finalize_scene(
         ENV_INFOS["urban_street_canyon"],
@@ -1516,7 +1545,8 @@ def build_urban_street_canyon(
         wall_tags,
         obstacles,
         rm.used,
-        extra={"has_back_facade": has_back_wall},
+        extra={"has_back_facade": has_back_wall, "n_objects": len(objects)},
+        objects=objects,
     )
     return scene, PlacementHints(1.2, (1.1, 2.2), (0.6, 2.4), 1.0)
 
@@ -1524,8 +1554,6 @@ def build_urban_street_canyon(
 def build_suburban_campus_courtyard(
     rng: np.random.Generator, fs: int, seed: int, **_kw
 ) -> tuple[EnvironmentScene, PlacementHints]:
-    from hlrir.envs.geometry import OrientedPrism, append_prism_to_room
-
     L = float(rng.uniform(18.0, 32.0))
     W = float(rng.uniform(14.0, 24.0))
     H = float(rng.uniform(10.0, 14.0))
@@ -1564,10 +1592,16 @@ def build_suburban_campus_courtyard(
     )
 
     obstacles: list[ObstacleSpec] = []
+    objects: list[ObjectSpec] = []
     planter_mat = make_material("painted_cmu_block", rng, (0.25, 0.50))
     bench_mat = make_material("wood_furniture", rng, (0.20, 0.40))
+    mat_cache: dict[str, pra.Material] = {
+        "painted_cmu_block": planter_mat,
+        "wood_furniture": bench_mat,
+    }
     rm.record("planters", "painted_cmu_block")
     rm.record("benches", "wood_furniture")
+    rm.record("trees", "foliage_canopy")
 
     for i, frac in enumerate((0.30, 0.68)):
         px = frac * L
@@ -1578,23 +1612,32 @@ def build_suburban_campus_courtyard(
             material_name="painted_cmu_block",
         )
         append_obstacle_to_room(room, planter, planter_mat, wall_tags, obstacles)
-        bench = OrientedBox(
-            name=f"courtyard_bench_{i}", kind="furniture",
-            center=(px, py + (1.6 if i == 1 else -1.6), 0.46), size=(2.0, 0.55, 0.06),
-            material_name="wood_furniture",
+        try_place_object_in_builder(
+            room, poly, H, "park_bench", rng, wall_tags, obstacles, objects,
+            name=f"courtyard_bench_{i}",
+            center_xy=(px, py + (1.65 if i == 1 else -1.65)),
+            yaw_rad=(0.0 if i == 1 else np.pi),
+            wall_margin=0.40, obstacle_margin=0.18, material_cache=mat_cache,
         )
-        append_obstacle_to_room(room, bench, bench_mat, wall_tags, obstacles)
 
-    trunk = OrientedPrism(
-        name="courtyard_tree_0", kind="pillar",
-        center=(0.50 * L, 0.50 * W, 0.002 + 1.8), radius=0.35, height=3.6,
-        n_sides=8, material_name="wood_furniture",
+    # Multi-part shade tree (octagonal timber trunk + wide overhead octagonal foliage canopy)
+    try_place_object_in_builder(
+        room, poly, H, "courtyard_tree", rng, wall_tags, obstacles, objects,
+        name="courtyard_tree_0", center_xy=(0.50 * L, 0.50 * W), yaw_rad=0.0,
+        wall_margin=1.2, obstacle_margin=0.35, material_cache=mat_cache,
     )
-    append_prism_to_room(room, trunk, bench_mat, wall_tags, obstacles, material_name="wood_furniture")
+    for h_i in range(2):
+        if try_place_object_in_builder(
+            room, poly, H, "human_standing", rng, wall_tags, obstacles, objects,
+            name=f"courtyard_person_{h_i}", wall_margin=1.0, obstacle_margin=0.55,
+            material_cache=mat_cache,
+        ) is not None:
+            rm.record("occupants", "clothed_human")
 
     scene = _finalize_scene(
         ENV_INFOS["suburban_campus_courtyard"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used,
-        extra={"n_facades": 2 if two_facades else 1},
+        extra={"n_facades": 2 if two_facades else 1, "n_objects": len(objects)},
+        objects=objects,
     )
     return scene, PlacementHints(2.0, (1.1, 2.2), (0.6, 2.2), 1.0)
 
@@ -1673,20 +1716,38 @@ def build_loading_bay_threshold(
         )
         append_obstacle_to_room(room, lintel, cmu_mat, wall_tags, obstacles)
 
-    # Staging pallet inside bay
-    pallet = OrientedBox(
-        name="bay_pallet_0", kind="rack",
-        center=(2.6, 2.2, 0.002 + 0.55), size=(1.3, 1.1, 1.1),
-        material_name="retail_stocked_shelf",
-    )
-    rm.record("pallets", "retail_stocked_shelf")
-    append_obstacle_to_room(
-        room, pallet, make_material("retail_stocked_shelf", rng, (0.30, 0.55)), wall_tags, obstacles
-    )
+    # Multi-part staging pallets, pallet rack, apron vehicle, and dock worker
+    objects: list[ObjectSpec] = []
+    mat_cache: dict[str, pra.Material] = {}
+    if try_place_object_in_builder(
+        room, poly, H, "pallet_stack", rng, wall_tags, obstacles, objects,
+        name="bay_pallet_0", center_xy=(2.4, 2.0), yaw_rad=0.0,
+        wall_margin=0.35, obstacle_margin=0.25, material_cache=mat_cache,
+    ) is not None:
+        rm.record("pallets", "cardboard_boxes")
+    if try_place_object_in_builder(
+        room, poly, H, "pallet_rack", rng, wall_tags, obstacles, objects,
+        name="bay_rack_0", center_xy=(2.6, W - 1.3), yaw_rad=0.0,
+        wall_margin=0.35, obstacle_margin=0.30, material_cache=mat_cache,
+    ) is not None:
+        rm.record("pallet_rack", "painted_steel_rack")
+    if try_place_object_in_builder(
+        room, poly, H, "parked_car", rng, wall_tags, obstacles, objects,
+        name="apron_vehicle_0", center_xy=(L_bay + 0.55 * L_apron, W - 2.3), yaw_rad=0.0,
+        wall_margin=0.45, obstacle_margin=0.50, material_cache=mat_cache,
+    ) is not None:
+        rm.record("apron_vehicle", "vehicle_body_metal")
+    if try_place_object_in_builder(
+        room, poly, H, "human_standing", rng, wall_tags, obstacles, objects,
+        name="dock_worker_0", center_xy=(L_bay - 2.0, 0.5 * W - 1.2), yaw_rad=0.0,
+        wall_margin=0.40, obstacle_margin=0.35, material_cache=mat_cache,
+    ) is not None:
+        rm.record("occupants", "clothed_human")
 
     scene = _finalize_scene(
         ENV_INFOS["loading_bay_threshold"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used,
-        extra={"bay_depth_m": round(L_bay, 2), "apron_depth_m": round(L_apron, 2)},
+        extra={"bay_depth_m": round(L_bay, 2), "apron_depth_m": round(L_apron, 2), "n_objects": len(objects)},
+        objects=objects,
     )
     return scene, PlacementHints(1.2, (1.0, min(2.4, H_bay - 0.8)), (0.6, min(2.4, H_bay - 0.8)), 0.9)
 
@@ -1772,17 +1833,42 @@ def build_bedroom_ensuite_coupled(
             p_mat, wall_tags, obstacles,
         )
 
-    # Elevated open-underneath bed (z = 0.18..0.58 m) — vacuum pucks travel cleanly underneath
-    bed_l, bed_w = 2.0, 1.55
-    bed = OrientedBox(
-        name="bed_platform", kind="furniture",
-        center=(0.12 + 0.5 * bed_l, W - 0.25 - 0.5 * bed_w, 0.18 + 0.20),
-        size=(bed_l, bed_w, 0.40), material_name="upholstered_furniture",
-    )
-    rm.record("bed", "upholstered_furniture")
-    append_obstacle_to_room(
-        room, bed, make_material("upholstered_furniture", rng, (0.30, 0.55)), wall_tags, obstacles
-    )
+    # Multi-part queen bed (headboard + open-underneath mattress + 2 pillows — vacuum pucks travel cleanly underneath)
+    objects: list[ObjectSpec] = []
+    mat_cache: dict[str, pra.Material] = {}
+    bed_cx = 1.15
+    bed_cy = W - 1.05
+    if try_place_object_in_builder(
+        room, poly, H, "bed", rng, wall_tags, obstacles, objects,
+        name="bed_queen", center_xy=(bed_cx, bed_cy), yaw_rad=0.0,
+        wall_margin=0.06, obstacle_margin=0.10, material_cache=mat_cache,
+    ) is not None:
+        rm.record("bed", "upholstered_furniture")
+    else:
+        bed_l, bed_w = 2.0, 1.55
+        bed = OrientedBox(
+            name="bed_platform", kind="furniture",
+            center=(0.12 + 0.5 * bed_l, W - 0.25 - 0.5 * bed_w, 0.18 + 0.20),
+            size=(bed_l, bed_w, 0.40), material_name="upholstered_furniture",
+        )
+        rm.record("bed", "upholstered_furniture")
+        append_obstacle_to_room(
+            room, bed, make_material("upholstered_furniture", rng, (0.30, 0.55)), wall_tags, obstacles
+        )
+
+    # Bedroom reading chair & potted plant in free corner
+    if try_place_object_in_builder(
+        room, poly, H, "chair", rng, wall_tags, obstacles, objects,
+        name="bedroom_chair_0", center_xy=(0.55, 0.55), yaw_rad=np.pi / 4.0,
+        wall_margin=0.12, obstacle_margin=0.18, material_cache=mat_cache,
+    ) is not None:
+        rm.record("chair", "upholstered_furniture")
+    if try_place_object_in_builder(
+        room, poly, H, "potted_plant", rng, wall_tags, obstacles, objects,
+        name="bedroom_plant_0", center_xy=(L_bed - 0.55, 0.48), yaw_rad=0.0,
+        wall_margin=0.10, obstacle_margin=0.16, material_cache=mat_cache,
+    ) is not None:
+        rm.record("plants", "foliage_canopy")
 
     # Ensuite vanity counter (hard surface)
     vanity = OrientedBox(
@@ -1796,7 +1882,8 @@ def build_bedroom_ensuite_coupled(
     )
 
     scene = _finalize_scene(
-        ENV_INFOS["bedroom_ensuite_coupled"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used
+        ENV_INFOS["bedroom_ensuite_coupled"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used,
+        extra={"n_objects": len(objects)}, objects=objects,
     )
     return scene, PlacementHints(0.35, (0.7, min(1.8, H - 0.4)), (0.6, min(1.9, H - 0.4)), 0.50)
 
@@ -1850,23 +1937,46 @@ def build_cafe_restaurant_dining(
         room, barista, make_material("laminate_countertop", rng, (0.18, 0.35)), wall_tags, obstacles
     )
 
-    # Open-bottom dining tabletops (z = 0.72..0.77 m)
-    tbl_mat = make_material("wood_furniture", rng, (0.20, 0.40))
+    # Multi-part cafe bistro sets (round tabletop + pedestal + 2 chairs) & rectangular dining sets
+    objects: list[ObjectSpec] = []
+    mat_cache: dict[str, pra.Material] = {
+        "wood_furniture": make_material("wood_furniture", rng, (0.20, 0.40)),
+        "upholstered_furniture": make_material("upholstered_furniture", rng, (0.30, 0.52)),
+    }
     rm.record("dining_tables", "wood_furniture")
+    rm.record("dining_chairs", "upholstered_furniture")
     n_tx = 2 if L < 13.5 else 3
     n_ty = 2
-    txs = np.linspace(2.2, L - 2.2, n_tx)
-    tys = np.linspace(2.0, W - 3.2, n_ty)
+    txs = np.linspace(2.3, L - 2.3, n_tx)
+    tys = np.linspace(2.0, W - 3.3, n_ty)
     t_idx = 0
-    for ty in tys:
-        for tx in txs:
-            tbl = OrientedBox(
-                name=f"dining_table_{t_idx}", kind="furniture",
-                center=(float(tx), float(ty), 0.745), size=(1.15, 0.78, 0.05),
-                material_name="wood_furniture",
-            )
-            append_obstacle_to_room(room, tbl, tbl_mat, wall_tags, obstacles)
-            t_idx += 1
+    for r_i, ty in enumerate(tys):
+        for c_i, tx in enumerate(txs):
+            obj_type = "cafe_bistro_set" if (r_i + c_i) % 2 == 0 else "dining_set"
+            yaw = 0.0 if obj_type == "cafe_bistro_set" else (0.0 if c_i % 2 == 0 else np.pi / 2.0)
+            if try_place_object_in_builder(
+                room, poly, H, obj_type, rng, wall_tags, obstacles, objects,
+                name=f"cafe_table_set_{t_idx}", center_xy=(float(tx), float(ty)),
+                yaw_rad=yaw, wall_margin=0.25, obstacle_margin=0.25,
+                material_cache=mat_cache,
+            ) is not None:
+                t_idx += 1
+
+    # Storefront greenery and standing cafe patrons
+    for p_i, px in enumerate((0.85, L - 0.85)):
+        if try_place_object_in_builder(
+            room, poly, H, "potted_plant", rng, wall_tags, obstacles, objects,
+            name=f"cafe_plant_{p_i}", center_xy=(px, 0.65), yaw_rad=0.0,
+            wall_margin=0.15, obstacle_margin=0.25, material_cache=mat_cache,
+        ) is not None:
+            rm.record("plants", "foliage_canopy")
+    for h_i in range(2):
+        if try_place_object_in_builder(
+            room, poly, H, "human_standing", rng, wall_tags, obstacles, objects,
+            name=f"cafe_patron_{h_i}", wall_margin=0.45, obstacle_margin=0.35,
+            material_cache=mat_cache,
+        ) is not None:
+            rm.record("occupants", "clothed_human")
 
     # Suspended ceiling acoustic clouds (hanging_absorber_panels_1)
     cloud_mat = make_material("db:hanging_absorber_panels_1", rng, (0.25, 0.50))
@@ -1881,7 +1991,8 @@ def build_cafe_restaurant_dining(
 
     scene = _finalize_scene(
         ENV_INFOS["cafe_restaurant_dining"], seed, fs, poly, H, room, wall_tags, obstacles, rm.used,
-        extra={"n_tables": t_idx},
+        extra={"n_tables": t_idx, "n_objects": len(objects)},
+        objects=objects,
     )
     return scene, PlacementHints(0.50, (0.85, min(1.85, H - 0.5)), (0.75, min(1.90, H - 0.5)), 0.55)
 

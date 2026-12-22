@@ -73,6 +73,11 @@ SURFACE_PRESETS: dict[str, list[float]] = {
     "retail_acoustic_deck": [0.22, 0.30, 0.40, 0.46, 0.46, 0.44, 0.42],
     "transit_ceiling_baffle": [0.15, 0.22, 0.30, 0.32, 0.28, 0.25, 0.22],
     "open_doorway_coupling": [0.55, 0.65, 0.75, 0.80, 0.82, 0.82, 0.80],
+    # Realistic composite room-object materials (calibrated 125..8000 Hz)
+    "clothed_human": [0.16, 0.28, 0.46, 0.60, 0.68, 0.70, 0.68],
+    "foliage_canopy": [0.08, 0.14, 0.24, 0.34, 0.45, 0.52, 0.56],
+    "cardboard_boxes": [0.12, 0.18, 0.26, 0.34, 0.40, 0.42, 0.44],
+    "appliance_enamel": [0.03, 0.04, 0.05, 0.05, 0.06, 0.07, 0.08],
 }
 
 # Bundled pyroomacoustics DB (preserving each entry's native center_freqs grid).

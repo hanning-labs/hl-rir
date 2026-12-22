@@ -302,14 +302,23 @@ def draw_floor_plan(
         elif "glass" in (w.material_tag or "").lower():
             ax.plot([p0[0], p1[0]], [p0[1], p1[1]], color=THEME.get("glass_edge", "#38BDF8"), lw=2.8, zorder=3)
 
-    # Internal obstacles / partitions / racks / pillars
+    # Internal obstacles / partitions / racks / pillars / composite multi-part objects
+    # Sort bottom-to-top by z_max so composite object tiers (legs -> table/bed -> pillows/monitors/heads)
+    # layer with crisp CAD architectural depth in top-down plan view!
     z_floor = float(scene.bbox[0, 2])
-    for obs in scene.obstacles:
-        if obs.kind in ("robot_chassis", "robot_turret"):
-            continue  # drawn sharply below via RobotSpec or fallback
+    plan_obs = [o for o in scene.obstacles if o.kind not in ("robot_chassis", "robot_turret")]
+    plan_obs.sort(
+        key=lambda o: (
+            1 if ((o.bbox[0, 2] - z_floor) > 1.8 or o.kind in ("canopy",)) else 0,
+            float(o.bbox[1, 2]),
+            float(o.bbox[0, 2]),
+        )
+    )
+    for obs in plan_obs:
         fc, ec = obstacle_colors(obs.kind, obs.material_tag)
-        # Overhead elements (canopies, high stairwell landings/baffles above 1.8 m) use CAD dashed translucent style
+        # Overhead elements (canopies, tree crowns, high baffles above 1.8 m) use CAD dashed translucent style
         is_overhead = (obs.bbox[0, 2] - z_floor) > 1.8 or obs.kind in ("canopy",)
+        is_subpart = obs.object_id is not None
         if len(obs.footprint_xy) >= 3:
             ax.add_patch(
                 Polygon(
@@ -317,9 +326,9 @@ def draw_floor_plan(
                     closed=True,
                     facecolor=fc,
                     edgecolor=ec,
-                    linewidth=1.05 if not is_overhead else 1.2,
+                    linewidth=1.15 if is_overhead else (0.85 if is_subpart else 1.05),
                     linestyle="--" if is_overhead else "-",
-                    alpha=0.22 if is_overhead else 0.68,
+                    alpha=0.24 if is_overhead else (0.76 if is_subpart else 0.68),
                     zorder=3 if is_overhead else 4,
                 )
             )
@@ -577,14 +586,16 @@ def draw_elevation(
     )
 
     # Obstacles projected into (H, Z)
-    for obs in scene.obstacles:
+    for obs in sorted(scene.obstacles, key=lambda o: (float(o.bbox[0, 2]), float(o.bbox[1, 2]))):
         fc, ec = obstacle_colors(obs.kind, obs.material_tag)
         oh0, oh1 = float(obs.bbox[0, h_idx]), float(obs.bbox[1, h_idx])
         oz0, oz1 = float(obs.bbox[0, 2]), float(obs.bbox[1, 2])
+        is_subpart = obs.object_id is not None
         ax.add_patch(
             Rectangle(
-                (oh0, oz0), max(oh1 - oh0, 0.05), max(oz1 - oz0, 0.05),
-                facecolor=fc, edgecolor=ec, lw=0.85, alpha=0.68, zorder=4,
+                (oh0, oz0), max(oh1 - oh0, 0.03), max(oz1 - oz0, 0.03),
+                facecolor=fc, edgecolor=ec, lw=0.72 if is_subpart else 0.85,
+                alpha=0.74 if is_subpart else 0.68, zorder=4,
             )
         )
 
@@ -785,7 +796,7 @@ def draw_mic_zoom(ax: Any, scene: VizScene) -> None:
         if rob.turret_w > 0:
             tc = rect_corners_2d(center, rob.turret_w, rob.turret_w, rob.yaw_deg)
             ax.add_patch(
-                Polygon(tc, closed=True, facecolor=ROLE_COLORS["robot_turret"], edgecolor="white", lw=0.8, zorder=7)
+                Polygon(tc, closed=True, facecolor=ROLE_COLORS["robot_turret"], edgecolor=THEME.get("marker_edge", "white"), lw=0.8, zorder=7)
             )
 
     # Ego source if inside window (keep label compact & clear of mic badges)
@@ -794,7 +805,7 @@ def draw_mic_zoom(ax: Any, scene: VizScene) -> None:
             ax.plot(
                 [s.position[0]], [s.position[1]],
                 marker=source_marker(s.role), ms=7.2 if s.role != "event" else 11,
-                color=s.color, mec="white", mew=0.6, zorder=9,
+                color=s.color, mec=THEME.get("marker_edge", "white"), mew=0.6, zorder=9,
             )
             short_lbl = "ego" if s.role == "ego" else s.name
             ax.annotate(
@@ -802,7 +813,7 @@ def draw_mic_zoom(ax: Any, scene: VizScene) -> None:
                 xytext=(-14, -12) if s.role == "ego" else (6, -10),
                 textcoords="offset points",
                 fontsize=7.0, fontweight="bold", color=s.color,
-                bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.90),
+                bbox=dict(boxstyle="round,pad=0.14", fc=THEME.get("label_bg", "white"), ec="none", alpha=0.90),
                 zorder=12,
             )
 
@@ -813,7 +824,7 @@ def draw_mic_zoom(ax: Any, scene: VizScene) -> None:
         mp = scene.mics.positions
         ax.scatter(
             mp[:, 0], mp[:, 1],
-            s=48, c=ROLE_COLORS["mic"], edgecolors="white", linewidths=0.9, zorder=10,
+            s=48, c=ROLE_COLORS["mic"], edgecolors=THEME.get("marker_edge", "white"), linewidths=0.9, zorder=10,
         )
         min_pair = 999.0
         if scene.mics.count >= 2:
@@ -835,7 +846,7 @@ def draw_mic_zoom(ax: Any, scene: VizScene) -> None:
                 xytext=(ox, oy), textcoords="offset points",
                 ha="center", va="center", fontsize=7.2 if tight_pack else 7.5, fontweight="bold",
                 color=ROLE_COLORS["mic"],
-                bbox=dict(boxstyle="circle,pad=0.12", fc="white", ec=ROLE_COLORS["mic"], lw=0.5, alpha=0.92),
+                bbox=dict(boxstyle="circle,pad=0.12", fc=THEME.get("label_bg", "white"), ec=ROLE_COLORS["mic"], lw=0.5, alpha=0.92),
                 zorder=13,
             )
 
@@ -860,7 +871,7 @@ def draw_mic_zoom(ax: Any, scene: VizScene) -> None:
         format_distance(sb), (sx0 + 0.5 * sb, sy0),
         xytext=(0, 4), textcoords="offset points", ha="center", va="bottom",
         fontsize=7.2, fontweight="bold", color=THEME["ink"],
-        bbox=dict(boxstyle="round,pad=0.1", fc="white", ec="none", alpha=0.8),
+        bbox=dict(boxstyle="round,pad=0.1", fc=THEME.get("label_bg", "white"), ec="none", alpha=0.85),
         zorder=20,
     )
 
@@ -928,7 +939,7 @@ def draw_rir_waveform(ax: Any, rir: np.ndarray, fs: int, metrics: AcousticMetric
     i1 = min(n_s, int(metrics.onset_samples.min()) + int(0.012 * fs))
     if i1 - i0 >= 12:
         ins = ax.inset_axes([0.52, 0.56, 0.45, 0.39])
-        ins.set_facecolor("#F8FAFC")
+        ins.set_facecolor(THEME["fig_bg"])
         tz = np.arange(i0, i1) / float(fs) * 1000.0
         cmap_m = plt.cm.viridis(np.linspace(0.15, 0.85, max(n_m, 2)))
         for m in range(min(n_m, 8)):
@@ -1005,10 +1016,13 @@ def draw_schroeder_edc(
             0.97, 0.95, "\n".join(lines),
             transform=ax.transAxes, ha="right", va="top",
             fontsize=7.3, family="monospace", color=THEME["ink"],
-            bbox=dict(boxstyle="round,pad=0.35", fc="#F8FAFC", ec=THEME["panel_border"], lw=0.7, alpha=0.94),
+            bbox=dict(boxstyle="round,pad=0.35", fc=THEME["badge_bg"], ec=THEME["panel_border"], lw=0.7, alpha=0.94),
             zorder=10,
         )
-    ax.legend(loc="lower left", fontsize=7.0, frameon=True, facecolor="white", edgecolor=THEME["grid"])
+    ax.legend(
+        loc="lower left", fontsize=7.0, frameon=True,
+        facecolor=THEME["badge_bg"], edgecolor=THEME["panel_border"], labelcolor=THEME["ink"],
+    )
     ax.set_title("Schroeder Energy Decay Curve", fontsize=9.5, fontweight="bold", color=THEME["ink"], pad=4, loc="left")
 
 
@@ -1053,7 +1067,10 @@ def draw_spatial_or_spectral(ax: Any, scene: VizScene, metrics: AcousticMetrics 
 
         h1, l1 = ax.get_legend_handles_labels()
         h2, l2 = ax2.get_legend_handles_labels()
-        ax.legend(h1 + h2, l1 + l2, loc="upper right", ncol=2, fontsize=6.6, frameon=True, facecolor="white", edgecolor=THEME["grid"], framealpha=0.94)
+        ax.legend(
+            h1 + h2, l1 + l2, loc="upper right", ncol=2, fontsize=6.6, frameon=True,
+            facecolor=THEME["badge_bg"], edgecolor=THEME["panel_border"], framealpha=0.94, labelcolor=THEME["ink"],
+        )
         itd_span = float(np.ptp(metrics.itd_us))
         ild_span = float(np.ptp(metrics.ild_db))
         ax.set_title(
@@ -1113,7 +1130,10 @@ def draw_spatial_or_spectral(ax: Any, scene: VizScene, metrics: AcousticMetrics 
     for sp in ax.spines.values():
         sp.set_edgecolor(THEME["panel_border"])
         sp.set_linewidth(0.8)
-    ax.legend(loc="upper right", fontsize=6.8, ncol=2, frameon=True, facecolor="white", edgecolor=THEME["grid"])
+    ax.legend(
+        loc="upper right", fontsize=6.8, ncol=2, frameon=True,
+        facecolor=THEME["badge_bg"], edgecolor=THEME["panel_border"], labelcolor=THEME["ink"],
+    )
     ax.set_title("Surface Absorption & Band Profile", fontsize=9.3, fontweight="bold", color=THEME["ink"], pad=4, loc="left")
 
 
@@ -1210,8 +1230,14 @@ def visualize_env(
     pills: list[str] = [f"Dim {dims[0]:.1f}×{dims[1]:.1f}×{dims[2]:.1f} m", f"Vol {scene.volume_m3:.0f} m³"]
     non_robot_obs = [o for o in scene.obstacles if o.kind not in ("robot_chassis", "robot_turret")]
     if non_robot_obs:
-        n_ob = len(non_robot_obs)
-        pills.append(f"{n_ob} obstacle{'s' if n_ob != 1 else ''}")
+        obj_ids = {o.object_id for o in non_robot_obs if o.object_id}
+        standalone_obs = [o for o in non_robot_obs if not o.object_id]
+        if obj_ids:
+            n_items = len(obj_ids) + len(standalone_obs)
+            pills.append(f"{len(obj_ids)} object{'s' if len(obj_ids) != 1 else ''}" + (f" · {len(standalone_obs)} struct" if standalone_obs else ""))
+        else:
+            n_ob = len(non_robot_obs)
+            pills.append(f"{n_ob} obstacle{'s' if n_ob != 1 else ''}")
     if metrics is not None and metrics.rt60_s is not None:
         pills.append(f"RT60 {metrics.rt60_s:.2f} s")
     elif scene.rirs is not None and scene.rirs.rt60_reported is not None:
@@ -1226,20 +1252,22 @@ def visualize_env(
     fig.text(
         0.978, 0.964, "   ·   ".join(pills),
         fontsize=8.6, fontweight="bold", color=THEME["accent_dark"], va="top", ha="right",
-        bbox=dict(boxstyle="round,pad=0.38", fc="#FFFFFF", ec=THEME["badge_border"], lw=0.8),
+        bbox=dict(boxstyle="round,pad=0.38", fc=THEME["badge_bg"], ec=THEME["badge_border"], lw=0.8),
     )
 
     # Legend strip just below header
+    mec_col = THEME.get("marker_edge", "white")
     legend_handles = [
-        Line2D([0], [0], marker="*", color="none", mfc=ROLE_COLORS["event"], mec="white", ms=10, label="Event src"),
-        Line2D([0], [0], marker="o", color="none", mfc=ROLE_COLORS["mic"], mec="white", ms=7, label="Mics"),
+        Line2D([0], [0], marker="*", color="none", mfc=ROLE_COLORS["event"], mec=mec_col, ms=10, label="Event src"),
+        Line2D([0], [0], marker="o", color="none", mfc=ROLE_COLORS["mic"], mec=mec_col, ms=7, label="Mics"),
     ]
     if any(s.role == "noise" for s in scene.sources):
-        legend_handles.append(Line2D([0], [0], marker="^", color="none", mfc=ROLE_COLORS["noise"], mec="white", ms=7.5, label="Noise src"))
+        legend_handles.append(Line2D([0], [0], marker="^", color="none", mfc=ROLE_COLORS["noise"], mec=mec_col, ms=7.5, label="Noise src"))
     if any(s.role == "ego" for s in scene.sources):
-        legend_handles.append(Line2D([0], [0], marker="s", color="none", mfc=ROLE_COLORS["ego"], mec="white", ms=6.5, label="Ego src"))
+        legend_handles.append(Line2D([0], [0], marker="s", color="none", mfc=ROLE_COLORS["ego"], mec=mec_col, ms=6.5, label="Ego src"))
     if non_robot_obs:
-        legend_handles.append(Line2D([0], [0], marker="s", color="none", mfc="#D97706", mec="#78350F", ms=7, label="Obstacles / partitions"))
+        ofc, oec = obstacle_colors("furniture")
+        legend_handles.append(Line2D([0], [0], marker="s", color="none", mfc=ofc, mec=oec, ms=7, label="Objects / obstacles"))
     if scene.robot is not None:
         legend_handles.append(Line2D([0], [0], marker="s", color="none", mfc=ROLE_COLORS["robot_chassis"], mec=ROLE_COLORS["robot_chassis_edge"], ms=7, label="Robot chassis"))
     if show_paths and paths:
@@ -1255,6 +1283,7 @@ def visualize_env(
         frameon=False,
         handletextpad=0.4,
         columnspacing=1.1,
+        labelcolor=THEME["ink_muted"],
     )
 
     if has_rir:

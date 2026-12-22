@@ -31,6 +31,7 @@ class ObstacleSpec:
     wall_indices: list[int] = field(default_factory=list)
     footprint_xy: np.ndarray | None = None  # (4, 2) CCW world XY corners
     z_range: tuple[float, float] = (0.0, 0.0)
+    object_id: str | None = None  # Parent composite ObjectSpec.name, if part of a multi-part object
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -43,6 +44,44 @@ class ObstacleSpec:
             "material_name": self.material_name,
             "mean_absorption": round(float(self.mean_absorption), 4),
             "mean_scattering": round(float(self.mean_scattering), 4),
+            "wall_indices": list(self.wall_indices),
+            "footprint_xy": (
+                [[round(float(x), 4), round(float(y), 4)] for x, y in self.footprint_xy]
+                if self.footprint_xy is not None
+                else None
+            ),
+            "z_range": [round(float(self.z_range[0]), 4), round(float(self.z_range[1]), 4)],
+            "object_id": self.object_id,
+        }
+
+
+@dataclass
+class ObjectSpec:
+    """Semantic multi-part 3D object composed of one or more `ObstacleSpec` sub-parts."""
+
+    name: str
+    object_type: str  # e.g. "sofa", "dining_set", "desk_workstation", "human_standing", ...
+    kind: str  # furniture, occupant, plant, appliance, rack, vehicle, equipment
+    center_xy: tuple[float, float]
+    yaw_rad: float = 0.0
+    z_base: float = 0.0
+    footprint_lwh: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    part_names: list[str] = field(default_factory=list)
+    wall_indices: list[int] = field(default_factory=list)
+    footprint_xy: np.ndarray | None = None  # (4, 2) CCW bounding footprint in world XY
+    z_range: tuple[float, float] = (0.0, 0.0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "object_type": self.object_type,
+            "kind": self.kind,
+            "center_xy": [round(float(v), 4) for v in self.center_xy],
+            "yaw_rad": round(float(self.yaw_rad), 6),
+            "yaw_deg": round(float(np.degrees(self.yaw_rad)), 2),
+            "z_base": round(float(self.z_base), 4),
+            "footprint_lwh": [round(float(v), 4) for v in self.footprint_lwh],
+            "part_names": list(self.part_names),
             "wall_indices": list(self.wall_indices),
             "footprint_xy": (
                 [[round(float(x), 4), round(float(y), 4)] for x, y in self.footprint_xy]
@@ -236,6 +275,7 @@ class SceneSpec:
     materials_used: dict[str, str] = field(default_factory=dict)
     wall_tags: list[WallTag] = field(default_factory=list)
     obstacles: list[ObstacleSpec] = field(default_factory=list)
+    objects: list[ObjectSpec] = field(default_factory=list)
     sources: list[SourceSpec] = field(default_factory=list)
     mic_array: MicArraySpec | None = None
     acoustics: AcousticStats = field(default_factory=AcousticStats)
@@ -270,6 +310,7 @@ class SceneSpec:
             "materials_used": dict(self.materials_used),
             "wall_tags": [t.to_dict() for t in self.wall_tags],
             "obstacles": [o.to_dict() for o in self.obstacles],
+            "objects": [obj.to_dict() for obj in self.objects],
             "sources": [s.to_dict() for s in self.sources],
             "mic_array": self.mic_array.to_dict() if self.mic_array is not None else None,
             "acoustics": self.acoustics.to_dict(),
@@ -535,6 +576,70 @@ class EnvironmentScene:
     @property
     def obstacles(self) -> list[ObstacleSpec]:
         return self.spec.obstacles
+
+    @property
+    def objects(self) -> list[ObjectSpec]:
+        return self.spec.objects
+
+    def add_object(
+        self,
+        object_type: str,
+        *,
+        center_xy: tuple[float, float] | None = None,
+        yaw_rad: float | None = None,
+        z_base: float = 0.0,
+        scale: float = 1.0,
+        name: str | None = None,
+        rng: np.random.Generator | None = None,
+        wall_margin: float = 0.12,
+        obstacle_margin: float = 0.14,
+        source_margin: float = 0.25,
+        rebuild: bool = True,
+        allow_overlap: bool = False,
+    ) -> ObjectSpec:
+        """Add a realistic multi-part 3D object into this live scene."""
+        from hlrir.envs.objects import add_object as _add_object
+
+        return _add_object(
+            self,
+            object_type,
+            center_xy=center_xy,
+            yaw_rad=yaw_rad,
+            z_base=z_base,
+            scale=scale,
+            name=name,
+            rng=rng,
+            wall_margin=wall_margin,
+            obstacle_margin=obstacle_margin,
+            source_margin=source_margin,
+            rebuild=rebuild,
+            allow_overlap=allow_overlap,
+        )
+
+    def populate_objects(
+        self,
+        object_types: list[str] | tuple[str, ...] | None = None,
+        *,
+        n_objects: int | None = None,
+        rng: np.random.Generator | None = None,
+        wall_margin: float = 0.15,
+        obstacle_margin: float = 0.20,
+        source_margin: float = 0.30,
+        rebuild: bool = True,
+    ) -> list[ObjectSpec]:
+        """Auto-place multiple collision-free realistic objects into this live scene."""
+        from hlrir.envs.objects import populate_objects as _populate_objects
+
+        return _populate_objects(
+            self,
+            object_types=object_types,
+            n_objects=n_objects,
+            rng=rng,
+            wall_margin=wall_margin,
+            obstacle_margin=obstacle_margin,
+            source_margin=source_margin,
+            rebuild=rebuild,
+        )
 
     @property
     def wall_tags(self) -> list[WallTag]:
