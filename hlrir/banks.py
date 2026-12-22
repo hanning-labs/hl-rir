@@ -297,6 +297,18 @@ def add_synth_args(parser: argparse.ArgumentParser) -> None:
             f"(available: {', '.join(ROBOT_FORM_FACTORS)}; default: wheeled_amr)"
         ),
     )
+    parser.add_argument(
+        "--n-mics",
+        "--n_mics",
+        dest="n_mics",
+        type=str,
+        default=None,
+        help=(
+            "Override mic count for all form factors: single integer (e.g. '6'), "
+            "inclusive range (e.g. '1-8'), or comma-separated list (e.g. '2,4,6,8'). "
+            "When omitted, samples from each form factor's default range."
+        ),
+    )
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     parser.add_argument("--seed", type=int, default=2026)
 
@@ -427,21 +439,76 @@ ROBOT_ENVS: tuple[str, ...] = ALL_ENVS
 _sample_perimeter_points = sample_perimeter_points
 
 
+def parse_n_mics_spec(spec: str | int | Sequence[int] | None) -> tuple[int, ...] | None:
+    """Parse an `--n-mics` specification into a tuple of valid mic-count choices.
+
+    Accepts:
+      - `None`: use each form factor's default `n_mics_range`.
+      - Single integer (e.g. `6` or `"6"`): pin all rooms to that mic count.
+      - Inclusive range (e.g. `"1-8"` or `"2:12"`): sample uniformly in `[lo, hi]`.
+      - Comma-separated list (e.g. `"2,4,6,8"`): sample uniformly from the list.
+    """
+    if spec is None:
+        return None
+    if isinstance(spec, (int, np.integer)) and not isinstance(spec, bool):
+        val = int(spec)
+        if val < 1:
+            raise ValueError(f"n_mics must be >= 1, got {val}")
+        return (val,)
+    if isinstance(spec, str):
+        raw = spec.strip()
+        if not raw:
+            raise ValueError("n_mics specification must not be empty")
+        if "," in raw:
+            vals = [int(x.strip()) for x in raw.split(",") if x.strip()]
+            if not vals or any(v < 1 for v in vals):
+                raise ValueError(f"n_mics values must be integers >= 1, got {spec!r}")
+            return tuple(vals)
+        for sep in ("-", ":"):
+            if sep in raw:
+                parts = raw.split(sep)
+                if len(parts) != 2:
+                    raise ValueError(f"Invalid n_mics range {spec!r}; expected e.g. '2-8'")
+                lo, hi = int(parts[0].strip()), int(parts[1].strip())
+                if lo < 1 or hi < lo:
+                    raise ValueError(
+                        f"Invalid n_mics range {spec!r}; require 1 <= min <= max"
+                    )
+                return tuple(range(lo, hi + 1))
+        val = int(raw)
+        if val < 1:
+            raise ValueError(f"n_mics must be >= 1, got {val}")
+        return (val,)
+    vals = [int(x) for x in spec]
+    if not vals or any(v < 1 for v in vals):
+        raise ValueError(f"n_mics values must be integers >= 1, got {spec!r}")
+    return tuple(vals)
+
+
 def generate_robot_task(task):
-    """One robot-room task: (rid, idx, fs, out_dir, base_seed, envs[, form_factors]) -> manifest row."""
-    if len(task) == 7:
+    """One robot-room task: (rid, idx, fs, out_dir, base_seed, envs[, form_factors[, n_mics_choices]]) -> manifest row."""
+    if len(task) == 8:
+        rid, idx, fs, out_dir, base_seed, envs, form_factors, n_mics_choices = task
+    elif len(task) == 7:
         rid, idx, fs, out_dir, base_seed, envs, form_factors = task
+        n_mics_choices = None
     else:
         rid, idx, fs, out_dir, base_seed, envs = task
         form_factors = ("wheeled_amr",)
+        n_mics_choices = None
     seed_used = int(base_seed) + int(idx)
     rng = np.random.default_rng(seed=seed_used)
 
     env = str(rng.choice(list(envs)))
     form_factor = str(rng.choice(list(form_factors)))
     profile = ROBOT_PROFILES[form_factor]
-    lo_m, hi_m = profile.n_mics_range
-    n_mics = int(rng.integers(lo_m, hi_m + 1))
+    if n_mics_choices is not None:
+        choices = parse_n_mics_spec(n_mics_choices)
+        assert choices is not None
+        n_mics = int(choices[0]) if len(choices) == 1 else int(rng.choice(choices))
+    else:
+        lo_m, hi_m = profile.n_mics_range
+        n_mics = int(rng.integers(lo_m, hi_m + 1))
 
     scene = build_scene(
         env,
@@ -702,6 +769,18 @@ def add_robot_args(parser: argparse.ArgumentParser) -> None:
             f"(available: {', '.join(ROBOT_FORM_FACTORS)}; default: wheeled_amr)"
         ),
     )
+    parser.add_argument(
+        "--n-mics",
+        "--n_mics",
+        dest="n_mics",
+        type=str,
+        default=None,
+        help=(
+            "Override mic count for all form factors: single integer (e.g. '6'), "
+            "inclusive range (e.g. '1-8'), or comma-separated list (e.g. '2,4,6,8'). "
+            "When omitted, samples from each form factor's default range."
+        ),
+    )
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     parser.add_argument("--seed", type=int, default=2027)
     parser.add_argument(
@@ -734,6 +813,10 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
             _err(f"unknown form_factors: {bad_ff} (available: {list(ROBOT_FORM_FACTORS)})")
     if args.rooms <= 0:
         _err("--rooms must be > 0")
+    try:
+        n_mics_choices = parse_n_mics_spec(getattr(args, "n_mics", None))
+    except ValueError as e:
+        _err(str(e))
 
     _check_robot_design_version(args.out_dir)
     os.makedirs(os.path.join(args.out_dir, "npz"), exist_ok=True)
@@ -745,12 +828,17 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
         if os.path.exists(os.path.join(args.out_dir, "npz", f"{rid}.npz")):
             skipped += 1
             continue
-        tasks.append((rid, idx, args.fs, args.out_dir, args.seed, envs, form_factors))
+        tasks.append((rid, idx, args.fs, args.out_dir, args.seed, envs, form_factors, n_mics_choices))
 
+    n_mics_desc = (
+        f"choices={list(n_mics_choices)}"
+        if n_mics_choices is not None
+        else "per_form_factor_default"
+    )
     print(
         f"[start] pra {pra.__version__} generator {GENERATOR_TAG} | rooms={args.rooms} "
         f"to_generate={len(tasks)} already_present={skipped} workers={args.workers} "
-        f"fs={args.fs} seed={args.seed} envs={len(envs)}"
+        f"fs={args.fs} seed={args.seed} envs={len(envs)} n_mics={n_mics_desc}"
     )
 
     manifest_path = os.path.join(args.out_dir, "manifest.jsonl")

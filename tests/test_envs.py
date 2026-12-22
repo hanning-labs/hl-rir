@@ -1044,6 +1044,54 @@ class TestRirEnvs(unittest.TestCase):
             d = s_env.to_dict()
             self.assertEqual(len(d["objects"]), len(s_env.objects))
 
+    def test_configurable_n_mics_any_form_factor(self):
+        from hlrir.banks import generate_robot_task, parse_n_mics_spec
+        from hlrir.cli import build_parser
+
+        # Parser accepts single int, range, list, None
+        self.assertIsNone(parse_n_mics_spec(None))
+        self.assertEqual(parse_n_mics_spec(6), (6,))
+        self.assertEqual(parse_n_mics_spec("1"), (1,))
+        self.assertEqual(parse_n_mics_spec("2-5"), (2, 3, 4, 5))
+        self.assertEqual(parse_n_mics_spec("3:4"), (3, 4))
+        self.assertEqual(parse_n_mics_spec("1, 4, 12"), (1, 4, 12))
+        self.assertEqual(parse_n_mics_spec([2, 8]), (2, 8))
+        for bad in (0, -1, "", "5-2", "0-4", "1-2-3", "abc", "4,0"):
+            with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                parse_n_mics_spec(bad)
+
+        # CLI exposes --n-mics on gen-robot
+        args = build_parser().parse_args(["gen-robot", "--n-mics", "2,4,10", "--rooms", "1"])
+        self.assertEqual(args.n_mics, "2,4,10")
+
+        # Explicit n_mics outside a form factor's default range works cleanly
+        for ff, n in (("floor_vacuum_puck", 1), ("floor_vacuum_puck", 10), ("quadrotor_uav", 2)):
+            sc = build_scene(
+                "l_shaped_apartment",
+                seed=77,
+                fs=16000,
+                robot=True,
+                form_factor=ff,
+                n_mics=n,
+                compute_rir=False,
+            )
+            self.assertEqual(sc.mic_array.n_mics, n)
+            self.assertEqual(sc.mic_array.positions.shape, (n, 3))
+
+        # generate_robot_task honors explicit n_mics_choices override
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "npz"), exist_ok=True)
+            row = generate_robot_task(
+                ("robot_00000", 0, 16000, tmp, 42, ("l_shaped_apartment",), ("quadrotor_uav",), (10,))
+            )
+            self.assertEqual(row["form_factor"], "quadrotor_uav")
+            self.assertEqual(row["n_mics"], 10)
+            with np.load(os.path.join(tmp, row["npz"])) as d:
+                self.assertEqual(d["event_rir"].shape[0], 10)
+                self.assertEqual(d["mic_coords"].shape, (10, 3))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
