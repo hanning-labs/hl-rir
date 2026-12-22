@@ -307,6 +307,19 @@ def run_tests() -> None:
         _, _, std_wf3 = assert_non_blank_png(wf3_prev)
         check("3D cutaway wavefront MP4 renders cleanly", wf3_mp4.stat().st_size > 10_000 and b"ftyp" in wf3_mp4.read_bytes()[:16] and std_wf3 > 10.0, f"size={wf3_mp4.stat().st_size} std={std_wf3:.1f}")
 
+        # Continuous FDTD wavefield in both 2D XY and 3D cutaway
+        wf_fdtd_2d = tmp / "wf_fdtd_2d.mp4"
+        wf_fdtd_2d_p = tmp / "wf_fdtd_2d.png"
+        animate_wavefront(l_room, wf_fdtd_2d, view="xy", style="wavefield", n_frames=12, fps=12, grid_res=100, dpi=80, preview_out=wf_fdtd_2d_p)
+        _, _, std_f2 = assert_non_blank_png(wf_fdtd_2d_p)
+        check("2D continuous FDTD wavefield MP4 renders cleanly", wf_fdtd_2d.stat().st_size > 10_000 and std_f2 > 10.0, f"size={wf_fdtd_2d.stat().st_size} std={std_f2:.1f}")
+
+        wf_fdtd_3d = tmp / "wf_fdtd_3d.mp4"
+        wf_fdtd_3d_p = tmp / "wf_fdtd_3d.png"
+        animate_wavefront(l_room, wf_fdtd_3d, view="3d", style="wavefield", n_frames=12, fps=12, grid_res=100, dpi=80, preview_out=wf_fdtd_3d_p)
+        _, _, std_f3 = assert_non_blank_png(wf_fdtd_3d_p)
+        check("3D cutaway continuous FDTD wavefield MP4 renders cleanly", wf_fdtd_3d.stat().st_size > 10_000 and std_f3 > 10.0, f"size={wf_fdtd_3d.stat().st_size} std={std_f3:.1f}")
+
         wf_gif = tmp / "wf.gif"
         animate_wavefront(make_custom_l_baffle_room(compute_rir=False), wf_gif, n_frames=10, fps=10, dpi=72)
         im_wf = Image.open(wf_gif)

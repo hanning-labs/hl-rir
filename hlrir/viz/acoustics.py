@@ -805,17 +805,19 @@ def _select_obstacle_rich_slice_z(
             cands.append(float(np.clip(oz1 - 0.03, z_lo, z_hi)))
 
     best_z = float(np.clip(default_z, z_lo, z_hi))
-    best_score = (-1, -float("inf"))
+    best_score = (-1, -1, -float("inf"))
     for cz in cands:
         pt = np.array([s_pos[0], s_pos[1], cz], dtype=float)
         if _point_inside_any_obstacle(pt, scene, margin=0.05):
             continue
-        # Count distinct composite objects / standalone obstacles sliced at cz
+        # Count distinct composite objects / standalone obstacles AND total sub-parts sliced at cz
         hit_groups: set[str] = set()
+        n_parts = 0
         for o in non_overhead:
             if float(o.bbox[0, 2]) <= cz <= float(o.bbox[1, 2]):
                 hit_groups.add(o.object_id or o.name)
-        score = (len(hit_groups), -abs(cz - default_z))
+                n_parts += 1
+        score = (len(hit_groups), n_parts, -abs(cz - default_z))
         if score > best_score:
             best_score = score
             best_z = cz

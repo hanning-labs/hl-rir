@@ -22,6 +22,7 @@ from matplotlib.gridspec import GridSpec
 from matplotlib.lines import Line2D
 from matplotlib.patches import Circle, Polygon
 from mpl_toolkits.mplot3d import proj3d
+from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 import numpy as np
 from PIL import Image
 
@@ -42,10 +43,20 @@ from .palette import (
     ORDER_COLORS,
     ROLE_COLORS,
     THEME,
+    absorption_to_rgba,
+    get_theme,
+    obstacle_colors,
+    shade_rgb,
     source_marker,
 )
 from .scene import VizScene, normalize_scene
 from .static_sheet import draw_3d_room, draw_elevation, draw_floor_plan
+from .wavefield import (
+    WavefieldSimulation,
+    field_to_rgba,
+    pressure_to_rgba_lut,
+    simulate_wavefield_2d,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +321,229 @@ def _project_pts_3d(
     return np.column_stack([x2, y2]), np.asarray(z2, dtype=np.float64)
 
 
+class _WavePlaneProjector3D:
+    """Exact projective homography sampler mapping a 2D FDTD grid onto `z = z_s` in `Axes3D`."""
+
+    def __init__(
+        self,
+        wf: WavefieldSimulation,
+        proj_m: np.ndarray,
+        view_bounds: tuple[float, float, float, float],
+        width_px: int,
+        height_px: int,
+    ) -> None:
+        self.width_px = max(int(width_px), 8)
+        self.height_px = max(int(height_px), 8)
+        vx0, vy0, vw, vh = view_bounds
+        ny, nx = wf.frames.shape[1], wf.frames.shape[2]
+        z_s = float(wf.slice_z)
+
+        # 3x3 world (x, y, 1) on plane z = z_s -> projected 2D (x_proj, y_proj, w)
+        h_w2p = np.column_stack(
+            [
+                proj_m[[0, 1, 3], 0],
+                proj_m[[0, 1, 3], 1],
+                proj_m[[0, 1, 3], 2] * z_s + proj_m[[0, 1, 3], 3],
+            ]
+        )
+        h_p2w = np.linalg.inv(h_w2p)
+
+        cols = np.arange(self.width_px, dtype=np.float64)
+        rows = np.arange(self.height_px, dtype=np.float64)
+        xp = vx0 + (cols + 0.5) / float(self.width_px) * vw
+        yp = (vy0 + vh) - (rows + 0.5) / float(self.height_px) * vh
+        xxp, yyp = np.meshgrid(xp, yp)
+
+        wh = h_p2w[2, 0] * xxp + h_p2w[2, 1] * yyp + h_p2w[2, 2]
+        safe_wh = np.where(np.abs(wh) > 1e-12, wh, 1.0)
+        wx = (h_p2w[0, 0] * xxp + h_p2w[0, 1] * yyp + h_p2w[0, 2]) / safe_wh
+        wy = (h_p2w[1, 0] * xxp + h_p2w[1, 1] * yyp + h_p2w[1, 2]) / safe_wh
+
+        gx = (wx - wf.x0) / wf.dx - 0.5
+        gy = (wy - wf.y0) / wf.dx - 0.5
+        in_grid = (gx >= 0.0) & (gx < nx - 1.0001) & (gy >= 0.0) & (gy < ny - 1.0001)
+        iy_n = np.clip(np.round(gy).astype(np.int32), 0, ny - 1)
+        ix_n = np.clip(np.round(gx).astype(np.int32), 0, nx - 1)
+        valid = in_grid & wf.air_mask[iy_n, ix_n]
+
+        v_rows, v_cols = np.nonzero(valid)
+        self.v_rows = v_rows
+        self.v_cols = v_cols
+        gx_v = gx[valid]
+        gy_v = gy[valid]
+        self.ix0 = np.floor(gx_v).astype(np.int32)
+        self.iy0 = np.floor(gy_v).astype(np.int32)
+        self.ix1 = np.minimum(self.ix0 + 1, nx - 1)
+        self.iy1 = np.minimum(self.iy0 + 1, ny - 1)
+        fx = (gx_v - self.ix0).astype(np.float32)
+        fy = (gy_v - self.iy0).astype(np.float32)
+        self.w00 = (1.0 - fx) * (1.0 - fy)
+        self.w01 = fx * (1.0 - fy)
+        self.w10 = (1.0 - fx) * fy
+        self.w11 = fx * fy
+        self._buf = np.zeros((self.height_px, self.width_px, 4), dtype=np.uint8)
+
+    def render_frame(self, p_grid: np.ndarray, lut: np.ndarray, scale: float) -> np.ndarray:
+        """Bilinearly project signed pressure field `p_grid` into `(H, W, 4)` uint8 RGBA."""
+        self._buf.fill(0)
+        if self.v_rows.size == 0:
+            return self._buf
+        p_val = (
+            self.w00 * p_grid[self.iy0, self.ix0]
+            + self.w01 * p_grid[self.iy0, self.ix1]
+            + self.w10 * p_grid[self.iy1, self.ix0]
+            + self.w11 * p_grid[self.iy1, self.ix1]
+        )
+        norm = np.arcsinh(np.float32(scale) * p_val) / np.float32(math.asinh(max(scale, 1.0)))
+        norm = np.clip(norm, -1.0, 1.0)
+        idx = np.clip(np.round((norm * 0.5 + 0.5) * (lut.shape[0] - 1)).astype(np.int32), 0, lut.shape[0] - 1)
+        self._buf[self.v_rows, self.v_cols] = lut[idx]
+        return self._buf
+
+
+def _render_3d_above_plane_rgba(
+    scene: VizScene,
+    z_slice: float,
+    ax_room: Any,
+    *,
+    figsize: tuple[float, float],
+    dpi: int,
+    elev: float,
+    azim: float,
+    zoom: float = 0.92,
+) -> np.ndarray:
+    """Render all 3D furniture/objects, sources & mics strictly ABOVE `z_slice` onto transparent RGBA.
+
+    For any elevated camera (`elev > 0`), geometry with `z > z_slice` is guaranteed
+    closer to the camera than the horizontal wave plane `z = z_slice`, giving exact
+    3D depth occlusion where tables, chairs, sofas, plants, people, and robots rise
+    cleanly up out of the glowing acoustic pressure wave!
+    """
+    fig_fg = plt.figure(figsize=figsize, dpi=dpi, facecolor=(0.0, 0.0, 0.0, 0.0))
+    fig_fg.patch.set_alpha(0.0)
+    ax_fg = fig_fg.add_axes(ax_room.get_position(), projection="3d")
+    ax_fg.set_facecolor((0.0, 0.0, 0.0, 0.0))
+    ax_fg.patch.set_alpha(0.0)
+
+    el_r = math.radians(elev)
+    az_r = math.radians(azim)
+    eye = np.array(
+        [math.cos(el_r) * math.cos(az_r), math.cos(el_r) * math.sin(az_r), math.sin(el_r)],
+        dtype=float,
+    )
+
+    obs_polys: list[np.ndarray] = []
+    obs_fc: list[tuple[float, float, float, float]] = []
+    obs_ec: list[str] = []
+    obs_lw: list[float] = []
+    front_outlines: list[np.ndarray] = []
+
+    for w in scene.walls:
+        if len(w.triangles) == 0:
+            continue
+        vz = w.vertices[:, 2]
+        if float(vz.max()) <= z_slice + 1e-3:
+            continue
+
+        if w.is_shell:
+            if w.role != "open_boundary" and float(np.dot(w.normal, eye)) > 0.10:
+                v_clip = w.vertices.copy()
+                v_clip[:, 2] = np.maximum(v_clip[:, 2], z_slice)
+                front_outlines.append(v_clip)
+            continue
+
+        if w.role == "open_boundary":
+            continue
+
+        # Skip downward/horizontal faces resting below z_slice
+        if abs(float(w.normal[2])) > 0.9 and float(np.mean(vz)) <= z_slice + 1e-3:
+            continue
+
+        v_use = w.vertices.copy()
+        if float(vz.min()) < z_slice:
+            v_use[:, 2] = np.maximum(v_use[:, 2], z_slice)
+        base = absorption_to_rgba(w.mean_absorption, role=w.role, material_tag=w.material_tag, alpha=0.92)
+        shaded = shade_rgb(base, w.normal, ambient=0.58)
+        _, edge_hex = obstacle_colors(w.role, w.material_tag)
+        for tri in w.triangles:
+            tri_pts = v_use[tri]
+            # Skip collapsed zero-area triangles after z clipping
+            if float(np.linalg.norm(np.cross(tri_pts[1] - tri_pts[0], tri_pts[2] - tri_pts[0]))) < 1e-7:
+                continue
+            obs_polys.append(tri_pts)
+            obs_fc.append(shaded)
+            obs_ec.append(edge_hex)
+            obs_lw.append(0.35)
+
+    if obs_polys:
+        c_obs = Poly3DCollection(obs_polys, facecolors=obs_fc, edgecolors=obs_ec, linewidths=obs_lw, zsort="average")
+        c_obs.set_zorder(5)
+        ax_fg.add_collection3d(c_obs)
+
+    for poly in front_outlines:
+        if len(poly) >= 3:
+            pts = np.vstack([poly, poly[0]])
+            ax_fg.plot(pts[:, 0], pts[:, 1], pts[:, 2], color=THEME.get("front_outline_3d", "#64748B"), lw=0.68, alpha=0.26, zorder=8)
+
+    # Sources & microphones above the wave plane
+    for s in scene.sources:
+        p = s.position
+        if p[2] >= z_slice - 0.04:
+            if p[2] > z_slice + 0.05:
+                ax_fg.plot([p[0], p[0]], [p[1], p[1]], [z_slice, p[2]], color=s.color, lw=0.85, ls=":", alpha=0.55)
+            ms = 120 if s.role == "event" else (55 if s.role == "noise" else 40)
+            ax_fg.scatter(
+                [p[0]], [p[1]], [p[2]],
+                s=ms, c=[s.color], marker=source_marker(s.role),
+                edgecolors=THEME.get("marker_edge", "white"), linewidths=0.7, depthshade=False, zorder=25,
+            )
+
+    if scene.mics.count > 0:
+        mp = scene.mics.positions
+        above_m = mp[:, 2] >= z_slice - 0.04
+        if np.any(above_m):
+            mp_a = mp[above_m]
+            ax_fg.scatter(
+                mp_a[:, 0], mp_a[:, 1], mp_a[:, 2],
+                s=36, c=ROLE_COLORS["mic"], marker="o",
+                edgecolors=THEME.get("marker_edge", "white"), linewidths=0.7, depthshade=False, zorder=26,
+            )
+
+    # Match ax_room projection 1-to-1 while hiding all axes panes/ticks/labels
+    ax_fg.set_xlim(*ax_room.get_xlim())
+    ax_fg.set_ylim(*ax_room.get_ylim())
+    ax_fg.set_zlim(*ax_room.get_zlim())
+    lo, hi = scene.bbox[0], scene.bbox[1]
+    dims = np.maximum(hi - lo, 0.5)
+    box_asp = np.maximum(dims / float(np.max(dims)), 0.18)
+    try:
+        ax_fg.set_box_aspect(box_asp, zoom=zoom)
+    except TypeError:
+        ax_fg.set_box_aspect(box_asp)
+    ax_fg.view_init(elev=elev, azim=azim)
+    for axis in (ax_fg.xaxis, ax_fg.yaxis, ax_fg.zaxis):
+        axis.pane.fill = False
+        axis.pane.set_edgecolor((0.0, 0.0, 0.0, 0.0))
+        axis.line.set_color((0.0, 0.0, 0.0, 0.0))
+        axis._axinfo["grid"]["color"] = (0.0, 0.0, 0.0, 0.0)
+        axis.set_ticks([])
+    ax_fg.set_xlabel("")
+    ax_fg.set_ylabel("")
+    ax_fg.set_zlabel("")
+
+    fig_fg.canvas.draw()
+    buf = np.asarray(fig_fg.canvas.buffer_rgba())
+    h_fig, w_fig, _ = buf.shape
+    bb = ax_room.bbox
+    x_lt = max(0, int(round(bb.x0)))
+    x_rt = min(w_fig, int(round(bb.x1)))
+    y_top = max(0, h_fig - int(round(bb.y1)))
+    y_bot = min(h_fig, h_fig - int(round(bb.y0)))
+    fg_crop = buf[y_top:y_bot, x_lt:x_rt].copy()
+    plt.close(fig_fg)
+    return fg_crop
+
+
 def animate_wavefront(
     env: Any,
     out: str | Path,
@@ -320,6 +554,8 @@ def animate_wavefront(
     fps: int = 30,
     n_rays: int | None = None,
     max_bounces: int | None = None,
+    style: str = "particles",
+    grid_res: int = 220,
     reflected_arcs: bool = True,
     particle_size: float | None = None,
     blit: bool = True,
@@ -362,7 +598,12 @@ def animate_wavefront(
     dims = scene.dims
     diag = float(np.linalg.norm(dims))
 
-    # Choose projection mode: 2D ("xy", "xz", "yz") or full 3D cutaway ("3d")
+    # Choose visual style ("particles" or continuous FDTD "wavefield") and projection mode
+    style_l = (style or "particles").lower()
+    if style_l not in ("particles", "wavefield"):
+        raise ValueError(f"Unsupported style={style!r}; expected 'particles' or 'wavefield'.")
+    is_wavefield = style_l == "wavefield"
+
     view_l = (view or "auto").lower()
     is_3d = view_l == "3d"
     if view_l == "auto":
@@ -398,17 +639,30 @@ def animate_wavefront(
     else:
         t_max = max(float(duration_s), 0.005)
 
+    times_s = np.linspace(0.0, t_max, n_frames)
     max_dist = c * t_max * 1.05
-    rays = trace_wavefront_rays(
-        scene,
-        source_idx=source_idx,
-        n_rays=n_rays_eff,
-        max_bounces=max_bounces_eff,
-        mode_3d=is_3d,
-        plane="xy" if is_3d else plane,
-        max_dist_m=max_dist,
-        slice_z=slice_z,
-    )
+    wf_sim: WavefieldSimulation | None = None
+    rays = []
+    if is_wavefield:
+        wf_sim = simulate_wavefield_2d(
+            scene,
+            source_idx=source_idx,
+            times_s=times_s,
+            plane="xy" if is_3d else plane,
+            slice_z=slice_z,
+            grid_res=grid_res,
+        )
+    else:
+        rays = trace_wavefront_rays(
+            scene,
+            source_idx=source_idx,
+            n_rays=n_rays_eff,
+            max_bounces=max_bounces_eff,
+            mode_3d=is_3d,
+            plane="xy" if is_3d else plane,
+            max_dist_m=max_dist,
+            slice_z=slice_z,
+        )
 
     # Prepare RIR signal (real or geometric echogram fallback)
     rir = scene.rir_for_source(source_idx)
@@ -513,10 +767,17 @@ def animate_wavefront(
             show_title=False,
             zoom=0.92,
         )
-        plane_label = "3D Cutaway"
+        if is_wavefield and wf_sim is not None:
+            plane_label = f"3D Pressure (z = {wf_sim.slice_z:.2f} m)"
+        else:
+            plane_label = "3D Cutaway"
     elif plane == "xy":
         draw_floor_plan(ax_room, scene, paths=None, show_paths=False, show_labels=True, show_title=False)
-        z_slice_val = float(rays[0].points[0, 2]) if rays else float(src.position[2])
+        z_slice_val = (
+            float(wf_sim.slice_z)
+            if (is_wavefield and wf_sim is not None)
+            else (float(rays[0].points[0, 2]) if rays else float(src.position[2]))
+        )
         plane_label = f"Plan XY (z = {z_slice_val:.2f} m)"
     else:
         draw_elevation(
@@ -524,17 +785,27 @@ def animate_wavefront(
             axis_idx=ax0, show_labels=True, show_title=False, equal_aspect=True,
         )
         plane_label = f"Elevation {plane.upper()}"
-    ax_room.set_title(
-        f"Wavefront & Early Reflections · {plane_label} ({src.name} · c = {c:.0f} m/s)",
-        fontsize=10.0, fontweight="bold", color=THEME["ink"], pad=5, loc="left",
-    )
+    if is_wavefield:
+        ax_room.set_title(
+            f"Acoustic Wavefield · {plane_label} · c = {c:.0f} m/s",
+            fontsize=10.0, fontweight="bold", color=THEME["ink"], pad=5, loc="left",
+        )
+    else:
+        ax_room.set_title(
+            f"Wavefront & Early Reflections · {plane_label} ({src.name} · c = {c:.0f} m/s)",
+            fontsize=10.0, fontweight="bold", color=THEME["ink"], pad=5, loc="left",
+        )
 
     # For 3D view, lock a transparent 2D overlay axes to ax_room's exact projected viewport
-    # so 500+ depth-sorted 3D particles & trails blit at 0.0 px error and ~14 ms/frame!
+    # so 500+ depth-sorted 3D particles or the projective FDTD wave plane blit at 0.0 px error!
     ax_dyn = ax_room
     proj_m: np.ndarray | None = None
     z_near = -1.1
     z_far = -0.9
+    wf_projector_3d: _WavePlaneProjector3D | None = None
+    im_wave: Any = None
+    im_fg_3d: Any = None
+    wf_lut: np.ndarray | None = pressure_to_rgba_lut(get_theme()) if is_wavefield else None
     if is_3d:
         fig.canvas.draw()
         proj_m = ax_room.get_proj()
@@ -557,13 +828,61 @@ def animate_wavefront(
         z_near = float(np.min(cz))
         z_far = float(np.max(cz))
 
+        if is_wavefield and wf_sim is not None:
+            fg_rgba = _render_3d_above_plane_rgba(
+                scene,
+                wf_sim.slice_z,
+                ax_room,
+                figsize=figsize,
+                dpi=dpi,
+                elev=elev,
+                azim=azim,
+                zoom=0.92,
+            )
+            h_ov, w_ov = fg_rgba.shape[0], fg_rgba.shape[1]
+            wf_projector_3d = _WavePlaneProjector3D(
+                wf_sim, proj_m, (vx0, vy0, vw, vh), w_ov, h_ov
+            )
+            im_wave = ax_dyn.imshow(
+                np.zeros((h_ov, w_ov, 4), dtype=np.uint8),
+                origin="upper",
+                extent=[vx0, vx0 + vw, vy0, vy0 + vh],
+                aspect="auto",
+                interpolation="nearest",
+                zorder=8,
+            )
+            im_fg_3d = ax_dyn.imshow(
+                fg_rgba,
+                origin="upper",
+                extent=[vx0, vx0 + vw, vy0, vy0 + vh],
+                aspect="auto",
+                interpolation="nearest",
+                zorder=9,
+            )
+    elif is_wavefield and wf_sim is not None:
+        ny_w, nx_w = wf_sim.frames.shape[1], wf_sim.frames.shape[2]
+        im_wave = ax_room.imshow(
+            np.zeros((ny_w, nx_w, 4), dtype=np.uint8),
+            origin="lower",
+            extent=[wf_sim.x0, wf_sim.x1, wf_sim.y0, wf_sim.y1],
+            interpolation="bilinear",
+            zorder=8,
+        )
+
     # Legend in room panel
-    leg_h = [
-        Line2D([0], [0], color=ORDER_COLORS[0], lw=2.2, label="Direct wavefront"),
-        Line2D([0], [0], color=ORDER_COLORS[1], lw=1.8, label="1st reflection"),
-        Line2D([0], [0], color=ORDER_COLORS[2], lw=1.4, label="2nd reflection"),
-        Line2D([0], [0], color=ORDER_COLORS[3], lw=1.2, label="3rd reflection"),
-    ]
+    if is_wavefield:
+        leg_h = [
+            Line2D([0], [0], color=ORDER_COLORS[0], lw=3.0, label="Compression (+p)"),
+            Line2D([0], [0], color=ORDER_COLORS[2], lw=3.0, label="Rarefaction (-p)"),
+            Line2D([0], [0], color=ORDER_COLORS[1], lw=1.4, label="1st-order specular"),
+        ]
+    else:
+        leg_h = [
+            Line2D([0], [0], color=ORDER_COLORS[0], lw=2.2, label="Direct wavefront"),
+            Line2D([0], [0], color=ORDER_COLORS[1], lw=1.8, label="1st reflection"),
+            Line2D([0], [0], color=ORDER_COLORS[2], lw=1.4, label="2nd reflection"),
+            Line2D([0], [0], color=ORDER_COLORS[3], lw=1.2, label="3rd reflection"),
+        ]
     room_legend = ax_dyn.legend(
         handles=leg_h, loc="upper right", fontsize=7.2,
         frameon=True, facecolor=THEME["badge_bg"], edgecolor=THEME["panel_border"],
@@ -671,8 +990,8 @@ def animate_wavefront(
         )
         for p in m0_spec
     ]
-    packed_rays_3d = pack_wavefront_rays_3d(rays, walls=scene.walls) if is_3d else None
-    packed_rays = None if is_3d else pack_wavefront_rays(rays, ax0, ax1)
+    packed_rays_3d = pack_wavefront_rays_3d(rays, walls=scene.walls) if (is_3d and not is_wavefield) else None
+    packed_rays = None if (is_3d or is_wavefield) else pack_wavefront_rays(rays, ax0, ax1)
     order_rgb = np.array(
         [matplotlib.colors.to_rgb(ORDER_COLORS[k]) for k in (0, 1, 2, 3)],
         dtype=np.float64,
@@ -691,7 +1010,16 @@ def animate_wavefront(
     # Disable static bg blitting if 3D camera is orbiting frame-by-frame.
     use_blit = bool(blit) and (not is_3d or abs(float(orbit_deg)) <= 1e-3)
     room_overlay_texts = [] if is_3d else [t for t in ax_room.texts if t.get_zorder() >= 15]
+    # Also lift source & mic markers above the 2D wavefield image so they stay razor-sharp!
+    room_overlay_markers = (
+        [l for l in ax_room.lines if l.get_zorder() >= 10]
+        + [c for c in ax_room.collections if c not in (lc_tails, lc_refl_arcs, lc_direct_arc, lc_spec, sc_tips, sc_hits, sc_mic_pulse) and c.get_zorder() >= 10]
+        if (is_wavefield and not is_3d)
+        else []
+    )
+    wave_artists = [a for a in (im_wave, im_fg_3d) if a is not None]
     room_dyn_artists = [
+        *wave_artists,
         lc_tails,
         lc_refl_arcs,
         lc_direct_arc,
@@ -699,6 +1027,7 @@ def animate_wavefront(
         sc_tips,
         sc_hits,
         sc_mic_pulse,
+        *room_overlay_markers,
         *room_overlay_texts,
         room_legend,
     ]
@@ -713,11 +1042,13 @@ def animate_wavefront(
         bg_full = fig.canvas.copy_from_bbox(fig.bbox)
 
     # --- Render frames ---
-    times_s = np.linspace(0.0, t_max, n_frames)
     tail_m = max(diag * (0.048 if is_3d else 0.042), 0.22)
     direct_tail_m = tail_m * (0.55 if is_3d else 0.32)
     flash_m = max(diag * 0.048, 0.24)
-    if is_3d:
+    if is_wavefield:
+        hit_stride_mask_3d = np.zeros(0, dtype=bool)
+        hit_stride_mask = np.zeros(0, dtype=bool)
+    elif is_3d:
         assert packed_rays_3d is not None
         shell_stride = max(1, packed_rays_3d.n_rays // 90)
         hit_stride_mask_3d = (
@@ -757,8 +1088,29 @@ def animate_wavefront(
             _, cz = _project_pts_3d(corners_3d, proj_m)
             z_near = float(np.min(cz))
             z_far = float(np.max(cz))
+            if is_wavefield and wf_sim is not None and im_wave is not None and im_fg_3d is not None:
+                fg_rgba = _render_3d_above_plane_rgba(
+                    scene, wf_sim.slice_z, ax_room, figsize=figsize, dpi=dpi, elev=elev, azim=az_now, zoom=0.92
+                )
+                wf_projector_3d = _WavePlaneProjector3D(
+                    wf_sim, proj_m, (vx0, vy0, vw, vh), fg_rgba.shape[1], fg_rgba.shape[0]
+                )
+                im_wave.set_extent([vx0, vx0 + vw, vy0, vy0 + vh])
+                im_fg_3d.set_extent([vx0, vx0 + vw, vy0, vy0 + vh])
+                im_fg_3d.set_data(fg_rgba)
 
-        if is_3d:
+        if is_wavefield:
+            assert wf_sim is not None and wf_lut is not None and im_wave is not None
+            active_bounces = 0
+            # Gentle time-varying automatic gain so both initial crest and late diffracted ripples pop
+            t_frac = float(t_now / max(t_max, 1e-6))
+            agc_scale = (4.4 + 9.2 * (t_frac ** 0.72)) / max(wf_sim.p_ref, 1e-6)
+            p_frame = wf_sim.frames[fi]
+            if is_3d and wf_projector_3d is not None:
+                im_wave.set_data(wf_projector_3d.render_frame(p_frame, wf_lut, agc_scale))
+            else:
+                im_wave.set_data(field_to_rgba(p_frame, wf_lut, scale=agc_scale, air_mask=wf_sim.air_mask))
+        elif is_3d:
             assert packed_rays_3d is not None and proj_m is not None
             state3 = evaluate_packed_wavefront_3d(
                 packed_rays_3d, d_now, tail_m=tail_m, direct_tail_m=direct_tail_m
@@ -1053,10 +1405,16 @@ def animate_wavefront(
             bars[m].set_width(val)
             bars[m].set_color(ORDER_COLORS[0] if val > 0.55 else ROLE_COLORS["mic"])
 
-        hud_text.set_text(
-            f"t = {t_ms_now:5.1f} ms  |  r = {format_distance(d_now):>6s}  |  "
-            f"mics arrived: {arrived_mics}/{scene.mics.count}  |  refl rays: {active_bounces:3d}"
-        )
+        if is_wavefield and wf_sim is not None:
+            hud_text.set_text(
+                f"t = {t_ms_now:5.1f} ms  |  r = {format_distance(d_now):>6s}  |  "
+                f"mics arrived: {arrived_mics}/{scene.mics.count}  |  z = {wf_sim.slice_z:.2f} m"
+            )
+        else:
+            hud_text.set_text(
+                f"t = {t_ms_now:5.1f} ms  |  r = {format_distance(d_now):>6s}  |  "
+                f"mics arrived: {arrived_mics}/{scene.mics.count}  |  refl rays: {active_bounces:3d}"
+            )
 
         if use_blit and bg_full is not None:
             fig.canvas.restore_region(bg_full)

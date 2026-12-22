@@ -141,6 +141,8 @@ def _cmd_animate(args: argparse.Namespace) -> None:
                 fps=args.fps,
                 n_frames=n_frames,
                 n_rays=args.n_rays,
+                style=args.style,
+                grid_res=args.grid_res,
                 reflected_arcs=not args.no_reflected_arcs,
                 duration_s=duration_s,
                 view=args.view,
@@ -264,6 +266,19 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Wavefront ray count (wavefront mode only; default 240 in 2D, 540 in 3D)",
+    )
+    p_anim.add_argument(
+        "--style",
+        choices=["particles", "wavefield"],
+        default="particles",
+        help="Wavefront visual style: discrete ray particles or continuous 2D FDTD pressure wavefield (default particles)",
+    )
+    p_anim.add_argument(
+        "--grid-res",
+        dest="grid_res",
+        type=int,
+        default=220,
+        help="FDTD grid resolution along longest room axis for --style wavefield (default 220)",
     )
     p_anim.add_argument(
         "--no-reflected-arcs",

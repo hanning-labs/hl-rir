@@ -45,6 +45,7 @@ from .scene import (
     normalize_scene,
 )
 from .static_sheet import visualize_env
+from .wavefield import WavefieldSimulation, simulate_wavefield_2d
 
 __all__ = [
     "visualize_env",
@@ -61,6 +62,8 @@ __all__ = [
     "sabine_rt60_estimate",
     "trace_specular_paths",
     "trace_wavefront_rays",
+    "WavefieldSimulation",
+    "simulate_wavefield_2d",
     "VizScene",
     "WallMesh",
     "ObstacleSpec",
