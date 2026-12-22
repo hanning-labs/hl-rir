@@ -144,6 +144,9 @@ def _cmd_animate(args: argparse.Namespace) -> None:
                 reflected_arcs=not args.no_reflected_arcs,
                 duration_s=duration_s,
                 view=args.view,
+                elev=args.elev,
+                azim=args.azim,
+                orbit_deg=args.orbit_deg,
                 preview_out=args.preview_out,
             )
         else:
@@ -259,8 +262,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--n-rays",
         dest="n_rays",
         type=int,
-        default=240,
-        help="Angular wavefront ray count (wavefront mode only, default 240)",
+        default=None,
+        help="Wavefront ray count (wavefront mode only; default 240 in 2D, 540 in 3D)",
     )
     p_anim.add_argument(
         "--no-reflected-arcs",
@@ -283,9 +286,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_anim.add_argument(
         "--view",
-        choices=["auto", "xy", "xz", "yz"],
+        choices=["auto", "xy", "xz", "yz", "3d"],
         default="auto",
-        help="Wavefront projection plane (default auto)",
+        help="Wavefront projection mode: auto, xy, xz, yz, or 3d cutaway (default auto)",
+    )
+    p_anim.add_argument(
+        "--elev",
+        type=float,
+        default=26.0,
+        help="3D camera elevation angle in degrees (wavefront --view 3d, default 26)",
+    )
+    p_anim.add_argument(
+        "--azim",
+        type=float,
+        default=-54.0,
+        help="3D camera azimuth angle in degrees (wavefront --view 3d, default -54)",
+    )
+    p_anim.add_argument(
+        "--orbit-deg",
+        dest="orbit_deg",
+        type=float,
+        default=0.0,
+        help="Optional 3D camera azimuth sweep in degrees during wavefront playback (default 0)",
     )
     p_anim.add_argument(
         "--preview-out",

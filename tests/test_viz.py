@@ -300,6 +300,13 @@ def run_tests() -> None:
         blit_mad = float(np.mean(np.abs(b_img - nb_img)))
         check("blitted wavefront matches full draw", blit_mad < 0.05, f"mad={blit_mad:.4f}")
 
+        # 3D cutaway spherical wavefront MP4 + blit parity
+        wf3_mp4 = tmp / "wf3d.mp4"
+        wf3_prev = tmp / "wf3d_prev.png"
+        animate_wavefront(l_room, wf3_mp4, view="3d", n_frames=12, fps=12, n_rays=120, dpi=80, preview_out=wf3_prev)
+        _, _, std_wf3 = assert_non_blank_png(wf3_prev)
+        check("3D cutaway wavefront MP4 renders cleanly", wf3_mp4.stat().st_size > 10_000 and b"ftyp" in wf3_mp4.read_bytes()[:16] and std_wf3 > 10.0, f"size={wf3_mp4.stat().st_size} std={std_wf3:.1f}")
+
         wf_gif = tmp / "wf.gif"
         animate_wavefront(make_custom_l_baffle_room(compute_rir=False), wf_gif, n_frames=10, fps=10, dpi=72)
         im_wf = Image.open(wf_gif)

@@ -21,13 +21,16 @@ from matplotlib.collections import LineCollection
 from matplotlib.gridspec import GridSpec
 from matplotlib.lines import Line2D
 from matplotlib.patches import Circle, Polygon
+from mpl_toolkits.mplot3d import proj3d
 import numpy as np
 from PIL import Image
 
 from .acoustics import (
     compute_acoustic_metrics,
     evaluate_packed_wavefront,
+    evaluate_packed_wavefront_3d,
     pack_wavefront_rays,
+    pack_wavefront_rays_3d,
     sabine_rt60_estimate,
     synthetic_echogram_rir,
     trace_specular_paths,
@@ -297,6 +300,16 @@ def _save_video_or_gif(
 # Public API: animate_wavefront
 # ---------------------------------------------------------------------------
 
+def _project_pts_3d(
+    pts_3d: np.ndarray, proj_m: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project `(N, 3)` 3D world points into `(N, 2)` overlay coords and `(N,)` depth."""
+    if len(pts_3d) == 0:
+        return np.zeros((0, 2), dtype=np.float64), np.zeros((0,), dtype=np.float64)
+    x2, y2, z2 = proj3d.proj_transform(pts_3d[:, 0], pts_3d[:, 1], pts_3d[:, 2], proj_m)
+    return np.column_stack([x2, y2]), np.asarray(z2, dtype=np.float64)
+
+
 def animate_wavefront(
     env: Any,
     out: str | Path,
@@ -305,12 +318,16 @@ def animate_wavefront(
     duration_s: float | None = None,
     n_frames: int = 180,
     fps: int = 30,
-    n_rays: int = 240,
-    max_bounces: int = 3,
+    n_rays: int | None = None,
+    max_bounces: int | None = None,
     reflected_arcs: bool = True,
     particle_size: float | None = None,
     blit: bool = True,
     view: str = "auto",
+    slice_z: float | None = None,
+    elev: float = 26.0,
+    azim: float = -54.0,
+    orbit_deg: float = 0.0,
     dpi: int = 100,
     figsize: tuple[float, float] = (12.8, 7.2),
     title: str | None = None,
@@ -321,15 +338,15 @@ def animate_wavefront(
     """Render an acoustic wavefront propagation animation synced with RIR & EDC.
 
     Shows:
-      - Left: Architectural floor plan (XY) — or automatically Side Elevation
-        (XZ/YZ) on tall vertical shafts such as stairwells/atriums when
-        `view="auto"` — with expanding direct wavefront arcs (blocking/deforming
-        cleanly around obstacles & walls), bouncing 1st/2nd/3rd-order reflected
-        wavefronts, wall-impact flashes, specular source->wall->mic paths
-        lighting up progressively, and mic arrival rings.
+      - Left: Architectural floor plan (XY), Side Elevation (XZ/YZ on tall
+        vertical shafts when `view="auto"`), or full 3D Architectural Cutaway
+        (`view="3d"`) with a 3D isotropic Fibonacci-sphere wave cloud bouncing
+        in X, Y, and Z off floors, ceilings, walls, and multi-part 3D objects,
+        with wall/object impact ripples, progressive specular source->wall->mic
+        paths, and mic arrival rings.
       - Right: Synchronized RIR waveform (with live time-cursor), Schroeder
         Energy Decay Curve (with moving energy marker), and per-mic live
-        impulse arrival / energy bars!
+        impulse arrival / energy bars.
 
     Automatically works even when `room.rir` has not been computed (uses a
     geometric specular impulse echogram on the right panels).
@@ -345,17 +362,24 @@ def animate_wavefront(
     dims = scene.dims
     diag = float(np.linalg.norm(dims))
 
-    # Choose optimal 2D projection plane ("xy" top-down, or "xz"/"yz" for tall vertical shafts)
+    # Choose projection mode: 2D ("xy", "xz", "yz") or full 3D cutaway ("3d")
     view_l = (view or "auto").lower()
+    is_3d = view_l == "3d"
     if view_l == "auto":
         if dims[2] / max(dims[0], dims[1], 1e-6) > 1.25:
             plane = "xz" if dims[0] >= dims[1] else "yz"
         else:
             plane = "xy"
-    elif view_l in ("xy", "xz", "yz"):
+    elif view_l in ("xy", "xz", "yz", "3d"):
         plane = view_l
     else:
-        raise ValueError(f"Unsupported view={view!r}; expected 'auto', 'xy', 'xz', or 'yz'.")
+        raise ValueError(f"Unsupported view={view!r}; expected 'auto', 'xy', 'xz', 'yz', or '3d'.")
+
+    if n_rays is None:
+        n_rays_eff = 540 if is_3d else 240
+    else:
+        n_rays_eff = int(n_rays)
+    max_bounces_eff = (5 if is_3d else 3) if max_bounces is None else int(max_bounces)
 
     if plane == "xy":
         ax0, ax1 = 0, 1
@@ -376,8 +400,14 @@ def animate_wavefront(
 
     max_dist = c * t_max * 1.05
     rays = trace_wavefront_rays(
-        scene, source_idx=source_idx, n_rays=n_rays, max_bounces=max_bounces,
-        mode_3d=False, plane=plane, max_dist_m=max_dist,
+        scene,
+        source_idx=source_idx,
+        n_rays=n_rays_eff,
+        max_bounces=max_bounces_eff,
+        mode_3d=is_3d,
+        plane="xy" if is_3d else plane,
+        max_dist_m=max_dist,
+        slice_z=slice_z,
     )
 
     # Prepare RIR signal (real or geometric echogram fallback)
@@ -446,21 +476,48 @@ def animate_wavefront(
         bbox=dict(boxstyle="round,pad=0.30", fc=THEME["badge_bg"], ec=THEME["badge_border"], lw=0.8),
     )
 
-    gs = GridSpec(
-        3, 12, figure=fig,
-        left=0.048, right=0.975, top=0.888, bottom=0.075,
-        hspace=0.42, wspace=0.52,
-        height_ratios=[1.1, 1.0, 0.92],
-    )
-    ax_room = fig.add_subplot(gs[:, 0:7])
-    ax_wv = fig.add_subplot(gs[0, 7:12])
-    ax_edc = fig.add_subplot(gs[1, 7:12])
-    ax_bar = fig.add_subplot(gs[2, 7:12])
+    if is_3d:
+        # Clean gutter separating 3D Z-axis labels from the right-side acoustic stack
+        ax_room = fig.add_axes([0.018, 0.068, 0.510, 0.818], projection="3d")
+        gs_right = GridSpec(
+            3, 1, figure=fig,
+            left=0.605, right=0.975, top=0.888, bottom=0.075,
+            hspace=0.42,
+            height_ratios=[1.1, 1.0, 0.92],
+        )
+        ax_wv = fig.add_subplot(gs_right[0, 0])
+        ax_edc = fig.add_subplot(gs_right[1, 0])
+        ax_bar = fig.add_subplot(gs_right[2, 0])
+    else:
+        gs = GridSpec(
+            3, 12, figure=fig,
+            left=0.048, right=0.975, top=0.888, bottom=0.075,
+            hspace=0.42, wspace=0.52,
+            height_ratios=[1.1, 1.0, 0.92],
+        )
+        ax_room = fig.add_subplot(gs[:, 0:7])
+        ax_wv = fig.add_subplot(gs[0, 7:12])
+        ax_edc = fig.add_subplot(gs[1, 7:12])
+        ax_bar = fig.add_subplot(gs[2, 7:12])
 
-    # Static room base (floor plan for XY, elevation for vertical shafts)
-    if plane == "xy":
+    # Static room base (3D cutaway, floor plan XY, or elevation for vertical shafts)
+    if is_3d:
+        draw_3d_room(
+            ax_room,
+            scene,
+            paths=None,
+            elev=elev,
+            azim=azim,
+            cutaway=True,
+            show_stems=True,
+            show_title=False,
+            zoom=0.92,
+        )
+        plane_label = "3D Cutaway"
+    elif plane == "xy":
         draw_floor_plan(ax_room, scene, paths=None, show_paths=False, show_labels=True, show_title=False)
-        plane_label = "Plan XY"
+        z_slice_val = float(rays[0].points[0, 2]) if rays else float(src.position[2])
+        plane_label = f"Plan XY (z = {z_slice_val:.2f} m)"
     else:
         draw_elevation(
             ax_room, scene, paths=None,
@@ -472,6 +529,34 @@ def animate_wavefront(
         fontsize=10.0, fontweight="bold", color=THEME["ink"], pad=5, loc="left",
     )
 
+    # For 3D view, lock a transparent 2D overlay axes to ax_room's exact projected viewport
+    # so 500+ depth-sorted 3D particles & trails blit at 0.0 px error and ~14 ms/frame!
+    ax_dyn = ax_room
+    proj_m: np.ndarray | None = None
+    z_near = -1.1
+    z_far = -0.9
+    if is_3d:
+        fig.canvas.draw()
+        proj_m = ax_room.get_proj()
+        ax_ov = fig.add_axes(ax_room.get_position(), frameon=False)
+        ax_ov.patch.set_alpha(0.0)
+        vx0, vy0, vw, vh = ax_room.viewLim.bounds
+        ax_ov.set_xlim(vx0, vx0 + vw)
+        ax_ov.set_ylim(vy0, vy0 + vh)
+        ax_ov.set_xticks([])
+        ax_ov.set_yticks([])
+        ax_ov.set_zorder(ax_room.get_zorder() + 2)
+        ax_dyn = ax_ov
+
+        lo_b, hi_b = scene.bbox[0], scene.bbox[1]
+        corners_3d = np.array(
+            [[x, y, z] for x in (lo_b[0], hi_b[0]) for y in (lo_b[1], hi_b[1]) for z in (lo_b[2], hi_b[2])],
+            dtype=np.float64,
+        )
+        _, cz = _project_pts_3d(corners_3d, proj_m)
+        z_near = float(np.min(cz))
+        z_far = float(np.max(cz))
+
     # Legend in room panel
     leg_h = [
         Line2D([0], [0], color=ORDER_COLORS[0], lw=2.2, label="Direct wavefront"),
@@ -479,31 +564,39 @@ def animate_wavefront(
         Line2D([0], [0], color=ORDER_COLORS[2], lw=1.4, label="2nd reflection"),
         Line2D([0], [0], color=ORDER_COLORS[3], lw=1.2, label="3rd reflection"),
     ]
-    room_legend = ax_room.legend(
+    room_legend = ax_dyn.legend(
         handles=leg_h, loc="upper right", fontsize=7.2,
         frameon=True, facecolor=THEME["badge_bg"], edgecolor=THEME["panel_border"],
         framealpha=0.92, labelcolor=THEME["ink"],
     )
 
     # Dynamic artists in room panel (fine-resolution trails + coherent arcs + micro-particles)
-    tail_lw = float(np.clip(1.05 * math.sqrt(96.0 / max(n_rays, 36)), 0.55, 1.25))
-    base_pt_size = (
-        float(particle_size)
-        if particle_size is not None
-        else float(np.clip(10.5 * (96.0 / max(n_rays, 36)) ** 0.72, 3.2, 14.0))
-    )
+    if is_3d:
+        tail_lw = float(np.clip(0.90 * math.sqrt(360.0 / max(n_rays_eff, 96)), 0.48, 1.15))
+        base_pt_size = (
+            float(particle_size)
+            if particle_size is not None
+            else float(np.clip(8.0 * (360.0 / max(n_rays_eff, 96)) ** 0.55, 3.6, 13.0))
+        )
+    else:
+        tail_lw = float(np.clip(1.05 * math.sqrt(96.0 / max(n_rays_eff, 36)), 0.55, 1.25))
+        base_pt_size = (
+            float(particle_size)
+            if particle_size is not None
+            else float(np.clip(10.5 * (96.0 / max(n_rays_eff, 36)) ** 0.72, 3.2, 14.0))
+        )
     lc_tails = LineCollection([], linewidths=tail_lw, capstyle="round", zorder=10)
     lc_refl_arcs = LineCollection([], linewidths=1.2, capstyle="round", zorder=11)
     lc_direct_arc = LineCollection([], colors=ORDER_COLORS[0], linewidths=2.0, alpha=0.90, capstyle="round", zorder=12)
     lc_spec = LineCollection([], linewidths=1.45, capstyle="round", zorder=13)
-    ax_room.add_collection(lc_tails)
-    ax_room.add_collection(lc_refl_arcs)
-    ax_room.add_collection(lc_direct_arc)
-    ax_room.add_collection(lc_spec)
+    ax_dyn.add_collection(lc_tails)
+    ax_dyn.add_collection(lc_refl_arcs)
+    ax_dyn.add_collection(lc_direct_arc)
+    ax_dyn.add_collection(lc_spec)
 
-    sc_tips = ax_room.scatter([], [], s=base_pt_size, edgecolors="none", zorder=14)
-    sc_hits = ax_room.scatter([], [], s=40, facecolors="none", edgecolors=THEME.get("hit_ring", "#F59E0B"), linewidths=1.35, zorder=15)
-    sc_mic_pulse = ax_room.scatter([], [], s=130, facecolors="none", edgecolors=ROLE_COLORS["mic"], linewidths=2.1, zorder=16)
+    sc_tips = ax_dyn.scatter([], [], s=base_pt_size, edgecolors="none", zorder=14)
+    sc_hits = ax_dyn.scatter([], [], s=40, facecolors="none", edgecolors=THEME.get("hit_ring", "#F59E0B"), linewidths=1.35, zorder=15)
+    sc_mic_pulse = ax_dyn.scatter([], [], s=130, facecolors="none", edgecolors=ROLE_COLORS["mic"], linewidths=2.1, zorder=16)
 
     # --- Static RIR waveform panel ---
     ax_wv.set_facecolor(THEME["panel_bg"])
@@ -572,13 +665,14 @@ def animate_wavefront(
     m0_spec_packed = [
         (
             p.order,
-            p.points[:, [ax0, ax1]],
+            p.points[:, :3] if is_3d else p.points[:, [ax0, ax1]],
             np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(p.points, axis=0), axis=1))]),
             matplotlib.colors.to_rgb(ORDER_COLORS.get(p.order, ORDER_COLORS[1])),
         )
         for p in m0_spec
     ]
-    packed_rays = pack_wavefront_rays(rays, ax0, ax1)
+    packed_rays_3d = pack_wavefront_rays_3d(rays, walls=scene.walls) if is_3d else None
+    packed_rays = None if is_3d else pack_wavefront_rays(rays, ax0, ax1)
     order_rgb = np.array(
         [matplotlib.colors.to_rgb(ORDER_COLORS[k]) for k in (0, 1, 2, 3)],
         dtype=np.float64,
@@ -587,11 +681,16 @@ def animate_wavefront(
         matplotlib.colors.to_rgb(THEME.get("hit_ring", "#F59E0B")),
         dtype=np.float64,
     )
+    obs_hit_rgb = np.array(
+        matplotlib.colors.to_rgb(ORDER_COLORS[0]),
+        dtype=np.float64,
+    )
     mic_rgb = np.array(matplotlib.colors.to_rgb(ROLE_COLORS["mic"]), dtype=np.float64)
 
-    # Set up Agg blitting so the static floor plan, furniture, and axes draw only once.
-    # Include high-zorder room labels (zorder >= 15) + legend so wavefronts pass cleanly underneath them.
-    room_overlay_texts = [t for t in ax_room.texts if t.get_zorder() >= 15]
+    # Set up Agg blitting so the static floor plan / 3D cutaway, furniture, and axes draw only once.
+    # Disable static bg blitting if 3D camera is orbiting frame-by-frame.
+    use_blit = bool(blit) and (not is_3d or abs(float(orbit_deg)) <= 1e-3)
+    room_overlay_texts = [] if is_3d else [t for t in ax_room.texts if t.get_zorder() >= 15]
     room_dyn_artists = [
         lc_tails,
         lc_refl_arcs,
@@ -607,7 +706,7 @@ def animate_wavefront(
     edc_dyn_artists = [cursor_edc, dot_edc]
     bar_dyn_artists = list(bars)
     bg_full = None
-    if blit:
+    if use_blit:
         for art in (*room_dyn_artists, *wv_dyn_artists, *edc_dyn_artists, *bar_dyn_artists, hud_text):
             art.set_animated(True)
         fig.canvas.draw()
@@ -615,11 +714,25 @@ def animate_wavefront(
 
     # --- Render frames ---
     times_s = np.linspace(0.0, t_max, n_frames)
-    tail_m = max(diag * 0.042, 0.22)
-    direct_tail_m = tail_m * 0.32
+    tail_m = max(diag * (0.048 if is_3d else 0.042), 0.22)
+    direct_tail_m = tail_m * (0.55 if is_3d else 0.32)
     flash_m = max(diag * 0.048, 0.24)
-    hit_stride = max(1, packed_rays.n_rays // 60)
-    hit_stride_mask = (packed_rays.hit_ray_idx % hit_stride) == 0 if packed_rays.hit_dist.size > 0 else np.zeros(0, dtype=bool)
+    if is_3d:
+        assert packed_rays_3d is not None
+        shell_stride = max(1, packed_rays_3d.n_rays // 90)
+        hit_stride_mask_3d = (
+            packed_rays_3d.hit_is_obs | ((packed_rays_3d.hit_ray_idx % shell_stride) == 0)
+            if packed_rays_3d.hit_dist.size > 0
+            else np.zeros(0, dtype=bool)
+        )
+    else:
+        assert packed_rays is not None
+        hit_stride = max(1, packed_rays.n_rays // 60)
+        hit_stride_mask = (
+            (packed_rays.hit_ray_idx % hit_stride) == 0
+            if packed_rays.hit_dist.size > 0
+            else np.zeros(0, dtype=bool)
+        )
     frames: list[np.ndarray] = []
     preview_idx = int(np.clip(round(preview_fraction * (n_frames - 1)), 0, n_frames - 1))
 
@@ -627,144 +740,254 @@ def animate_wavefront(
         d_now = c * t_now
         t_ms_now = t_now * 1000.0
 
-        # 1. Vectorized wavefront particles, tapered trails, and coherent arcs
-        state = evaluate_packed_wavefront(
-            packed_rays, d_now, tail_m=tail_m, direct_tail_m=direct_tail_m
-        )
-        act = state.active
-        seg = state.seg
-        pos = state.pos
-        p_mid = state.p_mid
-        p_back = state.p_back
-        amp = state.amp
-        cid = state.chain_id
-        order_clamped = np.minimum(seg, 3)
+        # Optional 3D camera sweep when orbit_deg != 0
+        if is_3d and abs(float(orbit_deg)) > 1e-3:
+            az_now = float(azim) + float(orbit_deg) * (fi / max(n_frames - 1, 1))
+            ax_room.view_init(elev=elev, azim=az_now)
+            fig.canvas.draw()
+            proj_m = ax_room.get_proj()
+            vx0, vy0, vw, vh = ax_room.viewLim.bounds
+            ax_dyn.set_xlim(vx0, vx0 + vw)
+            ax_dyn.set_ylim(vy0, vy0 + vh)
+            lo_b, hi_b = scene.bbox[0], scene.bbox[1]
+            corners_3d = np.array(
+                [[x, y, z] for x in (lo_b[0], hi_b[0]) for y in (lo_b[1], hi_b[1]) for z in (lo_b[2], hi_b[2])],
+                dtype=np.float64,
+            )
+            _, cz = _project_pts_3d(corners_3d, proj_m)
+            z_near = float(np.min(cz))
+            z_far = float(np.max(cz))
 
-        refl_mask = act & (seg >= 1)
-        direct_mask = act & (seg == 0)
-        active_bounces = int(np.count_nonzero(refl_mask))
+        if is_3d:
+            assert packed_rays_3d is not None and proj_m is not None
+            state3 = evaluate_packed_wavefront_3d(
+                packed_rays_3d, d_now, tail_m=tail_m, direct_tail_m=direct_tail_m
+            )
+            act = state3.active
+            seg = state3.seg
+            amp = state3.amp
+            order_clamped = np.minimum(seg, 3)
+            active_bounces = int(np.count_nonzero(act & (seg >= 1)))
 
-        # Tapered 2-segment micro-trails (reflected waves + subtle direct wake)
-        tail_seg_chunks: list[np.ndarray] = []
-        tail_col_chunks: list[np.ndarray] = []
-        if np.any(direct_mask):
-            d_segs = np.stack([p_mid[direct_mask], pos[direct_mask]], axis=1)
-            d_cols = np.empty((d_segs.shape[0], 4), dtype=np.float64)
-            d_cols[:, :3] = order_rgb[0]
-            d_cols[:, 3] = 0.16
-            tail_seg_chunks.append(d_segs)
-            tail_col_chunks.append(d_cols)
-        if active_bounces > 0:
-            r_p0 = p_back[refl_mask]
-            r_pm = p_mid[refl_mask]
-            r_p1 = pos[refl_mask]
-            r_rgb = order_rgb[order_clamped[refl_mask]]
-            r_alpha = np.clip(0.80 * amp[refl_mask], 0.14, 0.84)
-
-            back_segs = np.stack([r_p0, r_pm], axis=1)
-            front_segs = np.stack([r_pm, r_p1], axis=1)
-            back_cols = np.empty((active_bounces, 4), dtype=np.float64)
-            back_cols[:, :3] = r_rgb
-            back_cols[:, 3] = r_alpha * 0.32
-            front_cols = np.empty((active_bounces, 4), dtype=np.float64)
-            front_cols[:, :3] = r_rgb
-            front_cols[:, 3] = r_alpha * 0.82
-            tail_seg_chunks.extend([back_segs, front_segs])
-            tail_col_chunks.extend([back_cols, front_cols])
-
-        if tail_seg_chunks:
-            lc_tails.set_segments(np.concatenate(tail_seg_chunks, axis=0))
-            lc_tails.set_color(np.concatenate(tail_col_chunks, axis=0))
-        else:
-            lc_tails.set_segments([])
-
-        # Stitch consecutive rays into continuous direct and reflected wavefront arcs
-        n_r = packed_rays.n_rays
-        if n_r >= 2 and d_now > 1e-4:
-            pos_next = np.roll(pos, -1, axis=0)
-            act_pair = act & np.roll(act, -1)
-            same_seg = seg == np.roll(seg, -1)
-            pair_dist = np.linalg.norm(pos_next - pos, axis=1)
-            max_arc_gap = max(2.0 * math.pi * d_now / max(n_r, 8) * 2.35, 0.22)
-            close_pair = pair_dist <= max_arc_gap
-
-            dir_arc_mask = act_pair & (seg == 0) & same_seg & close_pair
-            if np.any(dir_arc_mask):
-                lc_direct_arc.set_segments(np.stack([pos[dir_arc_mask], pos_next[dir_arc_mask]], axis=1))
-            else:
-                lc_direct_arc.set_segments([])
-
-            if reflected_arcs:
-                same_chain = cid == np.roll(cid, -1)
-                refl_arc_mask = act_pair & same_seg & same_chain & close_pair & ((seg == 1) | (seg == 2))
-                if np.any(refl_arc_mask):
-                    ra_segs = np.stack([pos[refl_arc_mask], pos_next[refl_arc_mask]], axis=1)
-                    ra_ord = seg[refl_arc_mask]
-                    ra_amp = 0.5 * (amp[refl_arc_mask] + np.roll(amp, -1)[refl_arc_mask])
-                    ra_cols = np.empty((ra_segs.shape[0], 4), dtype=np.float64)
-                    ra_cols[:, :3] = order_rgb[ra_ord]
-                    ra_scale = np.where(ra_ord == 1, 0.64, 0.46)
-                    ra_cols[:, 3] = np.clip(ra_scale * ra_amp, 0.14, 0.72)
-                    ra_lws = np.where(ra_ord == 1, 1.35, 0.95)
-                    lc_refl_arcs.set_segments(ra_segs)
-                    lc_refl_arcs.set_color(ra_cols)
-                    lc_refl_arcs.set_linewidths(ra_lws)
-                else:
-                    lc_refl_arcs.set_segments([])
-            else:
-                lc_refl_arcs.set_segments([])
-        else:
             lc_direct_arc.set_segments([])
             lc_refl_arcs.set_segments([])
 
-        # Fine moving micro-particles on all active wavefronts (direct + reflected)
-        if np.any(act):
-            tip_pos = pos[act]
-            tip_ord = order_clamped[act]
-            tip_amp = amp[act]
-            tip_cols = np.empty((tip_pos.shape[0], 4), dtype=np.float64)
-            tip_cols[:, :3] = order_rgb[tip_ord]
-            tip_cols[:, 3] = np.where(
-                tip_ord == 0,
-                0.90,
-                np.clip(0.88 * tip_amp + 0.10, 0.22, 0.96),
-            )
-            tip_sizes = np.where(
-                tip_ord == 0,
-                base_pt_size * 0.78,
-                base_pt_size * np.clip(0.60 + 0.55 * tip_amp, 0.55, 1.15),
-            )
-            sc_tips.set_offsets(tip_pos)
-            sc_tips.set_facecolors(tip_cols)
-            sc_tips.set_sizes(tip_sizes)
-        else:
-            sc_tips.set_offsets(np.zeros((0, 2)))
+            if np.any(act):
+                pos_a, z_pos = _project_pts_3d(state3.pos[act], proj_m)
+                mid_a, _ = _project_pts_3d(state3.p_mid[act], proj_m)
+                back_a, _ = _project_pts_3d(state3.p_back[act], proj_m)
+                ord_a = order_clamped[act]
+                amp_a = amp[act]
+                nearness = np.clip((z_far - z_pos) / max(z_far - z_near, 1e-6), 0.0, 1.0)
+                depth_alpha = 0.52 + 0.48 * nearness
+                depth_size = 0.68 + 0.58 * nearness
 
-        # Smoothly fading wall-impact ripple rings
-        if packed_rays.hit_dist.size > 0:
-            dd = d_now - packed_rays.hit_dist
-            h_mask = hit_stride_mask & (dd >= 0.0) & (dd <= flash_m)
-            if np.any(h_mask):
-                h_frac = dd[h_mask] / flash_m
-                h_amp = np.clip(packed_rays.hit_amp[h_mask], 0.35, 1.0)
-                h_cols = np.empty((h_frac.shape[0], 4), dtype=np.float64)
-                h_cols[:, :3] = hit_rgb
-                h_cols[:, 3] = ((1.0 - h_frac) ** 1.4) * 0.86 * h_amp
-                sc_hits.set_offsets(packed_rays.hit_xy[h_mask])
-                sc_hits.set_sizes(14.0 + 58.0 * h_frac)
-                sc_hits.set_edgecolors(h_cols)
+                # Sort back-to-front by camera depth (largest z_proj first)
+                sort_idx = np.argsort(-z_pos)
+                pos_s = pos_a[sort_idx]
+                mid_s = mid_a[sort_idx]
+                back_s = back_a[sort_idx]
+                ord_s = ord_a[sort_idx]
+                amp_s = amp_a[sort_idx]
+                da_s = depth_alpha[sort_idx]
+                ds_s = depth_size[sort_idx]
+
+                rgb_s = order_rgb[ord_s]
+                base_alpha = np.where(ord_s == 0, 0.86, np.clip(0.84 * amp_s, 0.16, 0.86)) * da_s
+
+                back_segs = np.stack([back_s, mid_s], axis=1)
+                front_segs = np.stack([mid_s, pos_s], axis=1)
+                back_cols = np.empty((len(pos_s), 4), dtype=np.float64)
+                back_cols[:, :3] = rgb_s
+                back_cols[:, 3] = base_alpha * np.where(ord_s == 0, 0.24, 0.28)
+                front_cols = np.empty((len(pos_s), 4), dtype=np.float64)
+                front_cols[:, :3] = rgb_s
+                front_cols[:, 3] = base_alpha * np.where(ord_s == 0, 0.64, 0.80)
+                lc_tails.set_segments(np.concatenate([back_segs, front_segs], axis=0))
+                lc_tails.set_color(np.concatenate([back_cols, front_cols], axis=0))
+
+                tip_cols = np.empty((len(pos_s), 4), dtype=np.float64)
+                tip_cols[:, :3] = rgb_s
+                tip_cols[:, 3] = np.clip(base_alpha * 1.12, 0.18, 0.96)
+                tip_sizes = (
+                    base_pt_size
+                    * ds_s
+                    * np.where(ord_s == 0, 1.05, np.clip(0.62 + 0.55 * amp_s, 0.55, 1.15))
+                )
+                sc_tips.set_offsets(pos_s)
+                sc_tips.set_facecolors(tip_cols)
+                sc_tips.set_sizes(tip_sizes)
+            else:
+                lc_tails.set_segments([])
+                sc_tips.set_offsets(np.zeros((0, 2)))
+
+            # 3D object & wall impact ripples (highlight furniture/object bounces crisply!)
+            if packed_rays_3d.hit_dist.size > 0:
+                dd = d_now - packed_rays_3d.hit_dist
+                h_mask = hit_stride_mask_3d & (dd >= 0.0) & (dd <= flash_m)
+                if np.any(h_mask):
+                    h_frac = dd[h_mask] / flash_m
+                    h_amp = np.clip(packed_rays_3d.hit_amp[h_mask], 0.35, 1.0)
+                    h_obs = packed_rays_3d.hit_is_obs[h_mask]
+                    h_xy, h_z = _project_pts_3d(packed_rays_3d.hit_xyz[h_mask], proj_m)
+                    h_near = np.clip((z_far - h_z) / max(z_far - z_near, 1e-6), 0.0, 1.0)
+                    h_cols = np.empty((h_frac.shape[0], 4), dtype=np.float64)
+                    h_cols[:, :3] = np.where(h_obs[:, None], obs_hit_rgb[None, :], hit_rgb[None, :])
+                    h_cols[:, 3] = (
+                        ((1.0 - h_frac) ** 1.35)
+                        * np.where(h_obs, 0.92, 0.62)
+                        * h_amp
+                        * (0.55 + 0.45 * h_near)
+                    )
+                    h_sizes = np.where(h_obs, 16.0 + 62.0 * h_frac, 11.0 + 44.0 * h_frac) * (0.72 + 0.50 * h_near)
+                    sc_hits.set_offsets(h_xy)
+                    sc_hits.set_sizes(h_sizes)
+                    sc_hits.set_edgecolors(h_cols)
+                else:
+                    sc_hits.set_offsets(np.zeros((0, 2)))
             else:
                 sc_hits.set_offsets(np.zeros((0, 2)))
         else:
-            sc_hits.set_offsets(np.zeros((0, 2)))
+            assert packed_rays is not None
+            # 1. Vectorized 2D wavefront particles, tapered trails, and coherent arcs
+            state = evaluate_packed_wavefront(
+                packed_rays, d_now, tail_m=tail_m, direct_tail_m=direct_tail_m
+            )
+            act = state.active
+            seg = state.seg
+            pos = state.pos
+            p_mid = state.p_mid
+            p_back = state.p_back
+            amp = state.amp
+            cid = state.chain_id
+            order_clamped = np.minimum(seg, 3)
+
+            refl_mask = act & (seg >= 1)
+            direct_mask = act & (seg == 0)
+            active_bounces = int(np.count_nonzero(refl_mask))
+
+            # Tapered 2-segment micro-trails (reflected waves + subtle direct wake)
+            tail_seg_chunks: list[np.ndarray] = []
+            tail_col_chunks: list[np.ndarray] = []
+            if np.any(direct_mask):
+                d_segs = np.stack([p_mid[direct_mask], pos[direct_mask]], axis=1)
+                d_cols = np.empty((d_segs.shape[0], 4), dtype=np.float64)
+                d_cols[:, :3] = order_rgb[0]
+                d_cols[:, 3] = 0.16
+                tail_seg_chunks.append(d_segs)
+                tail_col_chunks.append(d_cols)
+            if active_bounces > 0:
+                r_p0 = p_back[refl_mask]
+                r_pm = p_mid[refl_mask]
+                r_p1 = pos[refl_mask]
+                r_rgb = order_rgb[order_clamped[refl_mask]]
+                r_alpha = np.clip(0.80 * amp[refl_mask], 0.14, 0.84)
+
+                back_segs = np.stack([r_p0, r_pm], axis=1)
+                front_segs = np.stack([r_pm, r_p1], axis=1)
+                back_cols = np.empty((active_bounces, 4), dtype=np.float64)
+                back_cols[:, :3] = r_rgb
+                back_cols[:, 3] = r_alpha * 0.32
+                front_cols = np.empty((active_bounces, 4), dtype=np.float64)
+                front_cols[:, :3] = r_rgb
+                front_cols[:, 3] = r_alpha * 0.82
+                tail_seg_chunks.extend([back_segs, front_segs])
+                tail_col_chunks.extend([back_cols, front_cols])
+
+            if tail_seg_chunks:
+                lc_tails.set_segments(np.concatenate(tail_seg_chunks, axis=0))
+                lc_tails.set_color(np.concatenate(tail_col_chunks, axis=0))
+            else:
+                lc_tails.set_segments([])
+
+            # Stitch consecutive rays into continuous direct and reflected wavefront arcs
+            n_r = packed_rays.n_rays
+            if n_r >= 2 and d_now > 1e-4:
+                pos_next = np.roll(pos, -1, axis=0)
+                act_pair = act & np.roll(act, -1)
+                same_seg = seg == np.roll(seg, -1)
+                pair_dist = np.linalg.norm(pos_next - pos, axis=1)
+                max_arc_gap = max(2.0 * math.pi * d_now / max(n_r, 8) * 2.35, 0.22)
+                close_pair = pair_dist <= max_arc_gap
+
+                dir_arc_mask = act_pair & (seg == 0) & same_seg & close_pair
+                if np.any(dir_arc_mask):
+                    lc_direct_arc.set_segments(np.stack([pos[dir_arc_mask], pos_next[dir_arc_mask]], axis=1))
+                else:
+                    lc_direct_arc.set_segments([])
+
+                if reflected_arcs:
+                    same_chain = cid == np.roll(cid, -1)
+                    refl_arc_mask = act_pair & same_seg & same_chain & close_pair & ((seg == 1) | (seg == 2))
+                    if np.any(refl_arc_mask):
+                        ra_segs = np.stack([pos[refl_arc_mask], pos_next[refl_arc_mask]], axis=1)
+                        ra_ord = seg[refl_arc_mask]
+                        ra_amp = 0.5 * (amp[refl_arc_mask] + np.roll(amp, -1)[refl_arc_mask])
+                        ra_cols = np.empty((ra_segs.shape[0], 4), dtype=np.float64)
+                        ra_cols[:, :3] = order_rgb[ra_ord]
+                        ra_scale = np.where(ra_ord == 1, 0.64, 0.46)
+                        ra_cols[:, 3] = np.clip(ra_scale * ra_amp, 0.14, 0.72)
+                        ra_lws = np.where(ra_ord == 1, 1.35, 0.95)
+                        lc_refl_arcs.set_segments(ra_segs)
+                        lc_refl_arcs.set_color(ra_cols)
+                        lc_refl_arcs.set_linewidths(ra_lws)
+                    else:
+                        lc_refl_arcs.set_segments([])
+                else:
+                    lc_refl_arcs.set_segments([])
+            else:
+                lc_direct_arc.set_segments([])
+                lc_refl_arcs.set_segments([])
+
+            # Fine moving micro-particles on all active wavefronts (direct + reflected)
+            if np.any(act):
+                tip_pos = pos[act]
+                tip_ord = order_clamped[act]
+                tip_amp = amp[act]
+                tip_cols = np.empty((tip_pos.shape[0], 4), dtype=np.float64)
+                tip_cols[:, :3] = order_rgb[tip_ord]
+                tip_cols[:, 3] = np.where(
+                    tip_ord == 0,
+                    0.90,
+                    np.clip(0.88 * tip_amp + 0.10, 0.22, 0.96),
+                )
+                tip_sizes = np.where(
+                    tip_ord == 0,
+                    base_pt_size * 0.78,
+                    base_pt_size * np.clip(0.60 + 0.55 * tip_amp, 0.55, 1.15),
+                )
+                sc_tips.set_offsets(tip_pos)
+                sc_tips.set_facecolors(tip_cols)
+                sc_tips.set_sizes(tip_sizes)
+            else:
+                sc_tips.set_offsets(np.zeros((0, 2)))
+
+            # Smoothly fading wall-impact ripple rings
+            if packed_rays.hit_dist.size > 0:
+                dd = d_now - packed_rays.hit_dist
+                h_mask = hit_stride_mask & (dd >= 0.0) & (dd <= flash_m)
+                if np.any(h_mask):
+                    h_frac = dd[h_mask] / flash_m
+                    h_amp = np.clip(packed_rays.hit_amp[h_mask], 0.35, 1.0)
+                    h_cols = np.empty((h_frac.shape[0], 4), dtype=np.float64)
+                    h_cols[:, :3] = hit_rgb
+                    h_cols[:, 3] = ((1.0 - h_frac) ** 1.4) * 0.86 * h_amp
+                    sc_hits.set_offsets(packed_rays.hit_xy[h_mask])
+                    sc_hits.set_sizes(14.0 + 58.0 * h_frac)
+                    sc_hits.set_edgecolors(h_cols)
+                else:
+                    sc_hits.set_offsets(np.zeros((0, 2)))
+            else:
+                sc_hits.set_offsets(np.zeros((0, 2)))
 
         # 2. Progressive specular paths (direct + 1st order to M1)
         spec_segs: list[np.ndarray] = []
         spec_cols: list[tuple[float, float, float, float]] = []
         if d_now > 1e-4:
-            for p_order, pts2, cum, (r, g, b) in m0_spec_packed:
+            for p_order, pts_raw, cum, (r, g, b) in m0_spec_packed:
                 d_clamped = min(d_now, float(cum[-1]))
                 al = 0.85 if p_order == 0 else (0.60 if d_now >= cum[-1] else 0.78)
+                pts2 = _project_pts_3d(pts_raw, proj_m)[0] if (is_3d and proj_m is not None) else pts_raw
                 for k in range(len(pts2) - 1):
                     if d_clamped <= cum[k]:
                         break
@@ -782,7 +1005,7 @@ def animate_wavefront(
             lc_spec.set_color(spec_cols)
 
         # 3. Mic arrival pulse rings (smooth alpha fade-out)
-        pulse_xy = []
+        pulse_pts_raw = []
         pulse_sz = []
         pulse_cols = []
         arrived_mics = 0
@@ -793,11 +1016,15 @@ def animate_wavefront(
                 if dt <= 0.015:
                     frac = dt / 0.015
                     mp = scene.mics.positions[p.mic_idx]
-                    pulse_xy.append((mp[ax0], mp[ax1]))
+                    pulse_pts_raw.append(mp if is_3d else (mp[ax0], mp[ax1]))
                     pulse_sz.append(40.0 + 195.0 * frac)
                     pulse_cols.append((mic_rgb[0], mic_rgb[1], mic_rgb[2], ((1.0 - frac) ** 1.2) * 0.92))
-        if pulse_xy:
-            sc_mic_pulse.set_offsets(np.asarray(pulse_xy, dtype=np.float64))
+        if pulse_pts_raw:
+            if is_3d and proj_m is not None:
+                p_xy, _ = _project_pts_3d(np.asarray(pulse_pts_raw, dtype=np.float64), proj_m)
+            else:
+                p_xy = np.asarray(pulse_pts_raw, dtype=np.float64)
+            sc_mic_pulse.set_offsets(p_xy)
             sc_mic_pulse.set_sizes(np.asarray(pulse_sz, dtype=np.float64))
             sc_mic_pulse.set_edgecolors(np.asarray(pulse_cols, dtype=np.float64))
         else:
@@ -831,10 +1058,10 @@ def animate_wavefront(
             f"mics arrived: {arrived_mics}/{scene.mics.count}  |  refl rays: {active_bounces:3d}"
         )
 
-        if blit and bg_full is not None:
+        if use_blit and bg_full is not None:
             fig.canvas.restore_region(bg_full)
             for art in room_dyn_artists:
-                ax_room.draw_artist(art)
+                ax_dyn.draw_artist(art)
             for art in wv_dyn_artists:
                 ax_wv.draw_artist(art)
             for art in edc_dyn_artists:

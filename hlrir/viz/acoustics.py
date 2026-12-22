@@ -779,6 +779,49 @@ def _point_inside_any_obstacle(pt: np.ndarray, scene: VizScene, margin: float = 
     return False
 
 
+def _select_obstacle_rich_slice_z(
+    scene: VizScene, s_pos: np.ndarray, default_z: float
+) -> float:
+    """Pick a clear horizontal z height that intersects the most non-overhead objects."""
+    z_lo = float(scene.bbox[0, 2]) + 0.12
+    z_hi = float(scene.bbox[1, 2]) - 0.12
+    if z_hi <= z_lo:
+        return float(s_pos[2])
+
+    non_overhead = [
+        o for o in scene.obstacles
+        if o.kind not in ("robot_chassis", "robot_turret", "canopy")
+        and (float(o.bbox[0, 2]) - float(scene.bbox[0, 2])) <= 1.6
+    ]
+    if not non_overhead:
+        return float(np.clip(default_z, z_lo, z_hi))
+
+    # Candidate z slices: obstacle mid-heights, furniture interaction heights, and default_z
+    cands: list[float] = [float(np.clip(default_z, z_lo, z_hi)), float(np.clip(0.73, z_lo, z_hi))]
+    for o in non_overhead:
+        oz0, oz1 = float(o.bbox[0, 2]), float(o.bbox[1, 2])
+        if oz1 > oz0 + 0.01:
+            cands.append(float(np.clip(0.5 * (oz0 + oz1), z_lo, z_hi)))
+            cands.append(float(np.clip(oz1 - 0.03, z_lo, z_hi)))
+
+    best_z = float(np.clip(default_z, z_lo, z_hi))
+    best_score = (-1, -float("inf"))
+    for cz in cands:
+        pt = np.array([s_pos[0], s_pos[1], cz], dtype=float)
+        if _point_inside_any_obstacle(pt, scene, margin=0.05):
+            continue
+        # Count distinct composite objects / standalone obstacles sliced at cz
+        hit_groups: set[str] = set()
+        for o in non_overhead:
+            if float(o.bbox[0, 2]) <= cz <= float(o.bbox[1, 2]):
+                hit_groups.add(o.object_id or o.name)
+        score = (len(hit_groups), -abs(cz - default_z))
+        if score > best_score:
+            best_score = score
+            best_z = cz
+    return best_z
+
+
 def trace_wavefront_rays(
     scene: VizScene,
     source_idx: int = 0,
@@ -788,6 +831,7 @@ def trace_wavefront_rays(
     mode_3d: bool = False,
     plane: str = "xy",
     max_dist_m: float | None = None,
+    slice_z: float | None = None,
 ) -> list[WavefrontRay]:
     """Trace an isotropic deterministic ray fan bouncing through the 3D scene.
 
@@ -825,22 +869,20 @@ def trace_wavefront_rays(
         for a in angles:
             dirs.append(np.array([0.0, math.cos(a), math.sin(a)], dtype=float))
     else:
-        # Horizontal XY slice: if mics sit lower than source (e.g. robot array
-        # beneath 1.5 m cubicles or 0.9 m counters), slice at obstacle-interaction
-        # height when clear of obstacles at (src_x, src_y) so obstacles visibly
-        # interact with the animated wavefront.
-        if scene.mics.count > 0:
-            mic_z = float(scene.mics.centroid[2])
-            cand_z = float(
-                np.clip(
-                    0.25 * s_pos[2] + 0.75 * mic_z,
-                    float(scene.bbox[0, 2]) + 0.12,
-                    float(scene.bbox[1, 2]) - 0.12,
-                )
-            )
-            cand_pt = np.array([s_pos[0], s_pos[1], cand_z], dtype=float)
-            if not _point_inside_any_obstacle(cand_pt, scene, margin=0.05):
-                s_pos = cand_pt
+        # Horizontal XY slice: choose an obstacle-rich horizontal elevation (or explicit slice_z)
+        # when clear at (src_x, src_y) so furniture, tables, chairs, cars, and walls all interact
+        # visibly with the 2D wavefront.
+        z_lo = float(scene.bbox[0, 2]) + 0.12
+        z_hi = float(scene.bbox[1, 2]) - 0.12
+        if slice_z is not None:
+            cand_z = float(np.clip(float(slice_z), z_lo, z_hi))
+        else:
+            mic_z = float(scene.mics.centroid[2]) if scene.mics.count > 0 else float(s_pos[2])
+            default_z = float(np.clip(0.25 * s_pos[2] + 0.75 * mic_z, z_lo, z_hi))
+            cand_z = _select_obstacle_rich_slice_z(scene, s_pos, default_z)
+        cand_pt = np.array([s_pos[0], s_pos[1], cand_z], dtype=float)
+        if not _point_inside_any_obstacle(cand_pt, scene, margin=0.05):
+            s_pos = cand_pt
         angles = np.linspace(0.0, 2.0 * math.pi, n_rays, endpoint=False)
         for a in angles:
             dirs.append(np.array([math.cos(a), math.sin(a), 0.0], dtype=float))
@@ -1119,6 +1161,187 @@ def evaluate_packed_wavefront(
         p_back=p_back,
         amp=amp,
         chain_id=cid,
+    )
+
+
+@dataclass
+class PackedWavefrontRays3D:
+    """Contiguous 3D ray pack for vectorized 3D spherical wavefront animation."""
+
+    n_rays: int
+    pts_3d: np.ndarray        # (R, M, 3)
+    cum_dist: np.ndarray      # (R, M), inf-padded past last valid vertex
+    seg_len: np.ndarray       # (R, M - 1), clamped >= 1e-9
+    seg_amp: np.ndarray       # (R, M - 1)
+    max_dist: np.ndarray      # (R,)
+    n_segs: np.ndarray        # (R,) int32
+    hit_xyz: np.ndarray       # (H, 3) bounce impact coordinates in 3D
+    hit_dist: np.ndarray      # (H,) bounce cumulative distance
+    hit_ray_idx: np.ndarray   # (H,) int32 originating ray index
+    hit_order: np.ndarray     # (H,) int32 bounce order (1, 2, ...)
+    hit_amp: np.ndarray       # (H,) amplitude entering bounce
+    hit_is_obs: np.ndarray    # (H,) bool: True if bounce hit an internal object/furniture
+
+
+@dataclass
+class WavefrontFrameState3D:
+    """Vectorized 3D wavefront particle positions and tapered trails at one frame."""
+
+    active: np.ndarray        # (R,) bool
+    seg: np.ndarray           # (R,) int32 bounce order (0 = direct, 1+ = reflected)
+    pos: np.ndarray           # (R, 3) current particle tip
+    p_mid: np.ndarray         # (R, 3) midpoint of tapered trail
+    p_back: np.ndarray        # (R, 3) back end of tapered trail
+    amp: np.ndarray           # (R,) pressure amplitude
+
+
+def pack_wavefront_rays_3d(
+    rays: Sequence[WavefrontRay],
+    walls: Sequence[WallMesh] | None = None,
+) -> PackedWavefrontRays3D:
+    """Pack a 3D `WavefrontRay` bundle into dense `(R, M, 3)` arrays for 3D animation."""
+    n_rays = len(rays)
+    if n_rays == 0:
+        return PackedWavefrontRays3D(
+            n_rays=0,
+            pts_3d=np.zeros((0, 2, 3), dtype=np.float64),
+            cum_dist=np.zeros((0, 2), dtype=np.float64),
+            seg_len=np.ones((0, 1), dtype=np.float64),
+            seg_amp=np.zeros((0, 1), dtype=np.float64),
+            max_dist=np.zeros((0,), dtype=np.float64),
+            n_segs=np.zeros((0,), dtype=np.int32),
+            hit_xyz=np.zeros((0, 3), dtype=np.float64),
+            hit_dist=np.zeros((0,), dtype=np.float64),
+            hit_ray_idx=np.zeros((0,), dtype=np.int32),
+            hit_order=np.zeros((0,), dtype=np.int32),
+            hit_amp=np.zeros((0,), dtype=np.float64),
+            hit_is_obs=np.zeros((0,), dtype=bool),
+        )
+
+    max_verts = max(len(r.points) for r in rays)
+    max_segs = max_verts - 1
+    pts_3d = np.zeros((n_rays, max_verts, 3), dtype=np.float64)
+    cum_dist = np.full((n_rays, max_verts), np.inf, dtype=np.float64)
+    seg_len = np.ones((n_rays, max_segs), dtype=np.float64)
+    seg_amp = np.zeros((n_rays, max_segs), dtype=np.float64)
+    max_dist = np.zeros(n_rays, dtype=np.float64)
+    n_segs = np.zeros(n_rays, dtype=np.int32)
+
+    hit_xyz_list: list[tuple[float, float, float]] = []
+    hit_dist_list: list[float] = []
+    hit_ray_list: list[int] = []
+    hit_order_list: list[int] = []
+    hit_amp_list: list[float] = []
+    hit_obs_list: list[bool] = []
+
+    n_walls = len(walls) if walls is not None else 0
+    for i, r in enumerate(rays):
+        k = len(r.points)
+        ns = k - 1
+        pts_3d[i, :k, :] = r.points[:, :3]
+        cum_dist[i, :k] = r.cum_dist_m
+        seg_len[i, :ns] = np.maximum(np.diff(r.cum_dist_m), 1e-9)
+        n_a = min(len(r.amplitudes), ns)
+        seg_amp[i, :n_a] = r.amplitudes[:n_a]
+        if n_a < ns and n_a > 0:
+            seg_amp[i, n_a:ns] = r.amplitudes[n_a - 1]
+        max_dist[i] = float(r.cum_dist_m[-1])
+        n_segs[i] = ns
+
+        for b_i in range(1, k - 1):
+            p = r.points[b_i]
+            hit_xyz_list.append((float(p[0]), float(p[1]), float(p[2])))
+            hit_dist_list.append(float(r.cum_dist_m[b_i]))
+            hit_ray_list.append(i)
+            hit_order_list.append(b_i)
+            hit_amp_list.append(float(r.amplitudes[min(b_i - 1, len(r.amplitudes) - 1)]))
+            is_obs = False
+            if walls is not None and (b_i - 1) < len(r.wall_indices):
+                wi = int(r.wall_indices[b_i - 1])
+                if 0 <= wi < n_walls:
+                    is_obs = bool(walls[wi].is_obstacle)
+            hit_obs_list.append(is_obs)
+
+    if hit_xyz_list:
+        hit_xyz = np.asarray(hit_xyz_list, dtype=np.float64)
+        hit_dist = np.asarray(hit_dist_list, dtype=np.float64)
+        hit_ray_idx = np.asarray(hit_ray_list, dtype=np.int32)
+        hit_order = np.asarray(hit_order_list, dtype=np.int32)
+        hit_amp = np.asarray(hit_amp_list, dtype=np.float64)
+        hit_is_obs = np.asarray(hit_obs_list, dtype=bool)
+    else:
+        hit_xyz = np.zeros((0, 3), dtype=np.float64)
+        hit_dist = np.zeros((0,), dtype=np.float64)
+        hit_ray_idx = np.zeros((0,), dtype=np.int32)
+        hit_order = np.zeros((0,), dtype=np.int32)
+        hit_amp = np.zeros((0,), dtype=np.float64)
+        hit_is_obs = np.zeros((0,), dtype=bool)
+
+    return PackedWavefrontRays3D(
+        n_rays=n_rays,
+        pts_3d=pts_3d,
+        cum_dist=cum_dist,
+        seg_len=seg_len,
+        seg_amp=seg_amp,
+        max_dist=max_dist,
+        n_segs=n_segs,
+        hit_xyz=hit_xyz,
+        hit_dist=hit_dist,
+        hit_ray_idx=hit_ray_idx,
+        hit_order=hit_order,
+        hit_amp=hit_amp,
+        hit_is_obs=hit_is_obs,
+    )
+
+
+def evaluate_packed_wavefront_3d(
+    packed: PackedWavefrontRays3D,
+    dist_m: float,
+    *,
+    tail_m: float = 0.35,
+    direct_tail_m: float = 0.16,
+) -> WavefrontFrameState3D:
+    """Evaluate all packed 3D wavefront rays simultaneously at travel distance `dist_m`."""
+    r = packed.n_rays
+    if r == 0:
+        return WavefrontFrameState3D(
+            active=np.zeros((0,), dtype=bool),
+            seg=np.zeros((0,), dtype=np.int32),
+            pos=np.zeros((0, 3), dtype=np.float64),
+            p_mid=np.zeros((0, 3), dtype=np.float64),
+            p_back=np.zeros((0, 3), dtype=np.float64),
+            amp=np.zeros((0,), dtype=np.float64),
+        )
+
+    active = (dist_m > 1e-4) & (dist_m <= packed.max_dist)
+    seg = np.sum(packed.cum_dist[:, 1:] < dist_m, axis=1, dtype=np.int32)
+    seg = np.minimum(seg, packed.n_segs - 1)
+    rows = np.arange(r)
+
+    p0 = packed.pts_3d[rows, seg]
+    p1 = packed.pts_3d[rows, seg + 1]
+    d0 = packed.cum_dist[rows, seg]
+    slen = packed.seg_len[rows, seg]
+    amp = packed.seg_amp[rows, seg]
+
+    frac = np.clip((dist_m - d0) / slen, 0.0, 1.0)
+    eff_tail = np.where(seg == 0, direct_tail_m, tail_m)
+    d_back = np.maximum(dist_m - eff_tail, d0)
+    frac_back = np.clip((d_back - d0) / slen, 0.0, 1.0)
+    frac_mid = 0.5 * (frac_back + frac)
+
+    delta = p1 - p0
+    pos = p0 + frac[:, None] * delta
+    p_mid = p0 + frac_mid[:, None] * delta
+    p_back = p0 + frac_back[:, None] * delta
+
+    return WavefrontFrameState3D(
+        active=active,
+        seg=seg,
+        pos=pos,
+        p_mid=p_mid,
+        p_back=p_back,
+        amp=amp,
     )
 
 
