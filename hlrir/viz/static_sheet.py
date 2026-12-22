@@ -136,7 +136,7 @@ def draw_3d_room(
         is_front = cutaway and (float(np.dot(w.normal, eye)) > 0.10)
         if not is_front and len(w.vertices) >= 3:
             pts = np.vstack([w.vertices, w.vertices[0]])
-            ax.plot(pts[:, 0], pts[:, 1], pts[:, 2], color="#334155", lw=0.9, alpha=0.58, zorder=3)
+            ax.plot(pts[:, 0], pts[:, 1], pts[:, 2], color=THEME.get("wall_outline_3d", "#334155"), lw=0.9, alpha=0.58, zorder=3)
 
     # Layer 3 (zorder=5): Internal obstacles / partitions / robot chassis (crisp & unveiled!)
     if obs_polys:
@@ -148,13 +148,13 @@ def draw_3d_room(
     for poly in open_outlines:
         if len(poly) >= 3:
             pts = np.vstack([poly, poly[0]])
-            ax.plot(pts[:, 0], pts[:, 1], pts[:, 2], color="#0284C7", lw=1.05, ls="--", alpha=0.55, zorder=7)
+            ax.plot(pts[:, 0], pts[:, 1], pts[:, 2], color=THEME.get("open_sky", "#0284C7"), lw=1.05, ls="--", alpha=0.55, zorder=7)
 
     # Layer 5 (zorder=8): Ghosted front cutaway wireframe edges only (zero interior veiling!)
     for poly in front_outlines:
         if len(poly) >= 3:
             pts = np.vstack([poly, poly[0]])
-            ax.plot(pts[:, 0], pts[:, 1], pts[:, 2], color="#64748B", lw=0.72, ls="-", alpha=0.28, zorder=8)
+            ax.plot(pts[:, 0], pts[:, 1], pts[:, 2], color=THEME.get("front_outline_3d", "#64748B"), lw=0.72, ls="-", alpha=0.28, zorder=8)
 
     # Specular reflection paths (primary mic only to stay crisp)
     if paths:
@@ -174,7 +174,7 @@ def draw_3d_room(
         m0_refls = [p for p in p_refl if p.mic_idx == 0][:max_paths_drawn]
         for p in m0_refls:
             pts = p.points
-            col = ORDER_COLORS.get(p.order, "#0284C7")
+            col = ORDER_COLORS.get(p.order, ORDER_COLORS[2])
             lw = 1.15 if p.order == 1 else 0.75
             al = 0.62 if p.order == 1 else 0.32
             ax.plot(pts[:, 0], pts[:, 1], pts[:, 2], color=col, lw=lw, alpha=al, zorder=14)
@@ -194,7 +194,7 @@ def draw_3d_room(
         ax.scatter(
             [p[0]], [p[1]], [p[2]],
             s=ms, c=[s.color], marker=source_marker(s.role),
-            edgecolors="white", linewidths=0.7, depthshade=False, zorder=25,
+            edgecolors=THEME.get("marker_edge", "white"), linewidths=0.7, depthshade=False, zorder=25,
         )
 
     # Draw microphones
@@ -207,7 +207,7 @@ def draw_3d_room(
         ax.scatter(
             mp[:, 0], mp[:, 1], mp[:, 2],
             s=36, c=ROLE_COLORS["mic"], marker="o",
-            edgecolors="white", linewidths=0.7, depthshade=False, zorder=26,
+            edgecolors=THEME.get("marker_edge", "white"), linewidths=0.7, depthshade=False, zorder=26,
         )
 
     # Set clean limits & readable aspect ratio
@@ -231,10 +231,18 @@ def draw_3d_room(
     ax.view_init(elev=elev, azim=azim)
 
     # Clean architectural axes styling
+    pane_edge = THEME.get("pane_edge")
+    if pane_edge is not None:
+        pe_rgb = matplotlib.colors.to_rgb(pane_edge)
+        pane_rgba = (*pe_rgb, 0.72)
+        grid_rgba = (*pe_rgb, 0.85)
+    else:
+        pane_rgba = (0.82, 0.86, 0.90, 0.45)
+        grid_rgba = (0.85, 0.89, 0.93, 0.55)
     for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
         axis.pane.fill = False
-        axis.pane.set_edgecolor((0.82, 0.86, 0.90, 0.45))
-        axis._axinfo["grid"]["color"] = (0.85, 0.89, 0.93, 0.55)
+        axis.pane.set_edgecolor(pane_rgba)
+        axis._axinfo["grid"]["color"] = grid_rgba
         axis._axinfo["grid"]["linewidth"] = 0.5
         axis.set_major_locator(MaxNLocator(nbins=4, prune="both"))
     ax.tick_params(labelsize=7.5, colors=THEME["ink_subtle"], pad=1)
@@ -290,9 +298,9 @@ def draw_floor_plan(
         i, j = np.unravel_index(int(np.argmax(dmat)), dmat.shape)
         p0, p1 = xy[i], xy[j]
         if w.role == "open_boundary":
-            ax.plot([p0[0], p1[0]], [p0[1], p1[1]], color="#0284C7", lw=2.4, ls="--", zorder=3)
+            ax.plot([p0[0], p1[0]], [p0[1], p1[1]], color=THEME.get("open_sky", "#0284C7"), lw=2.4, ls="--", zorder=3)
         elif "glass" in (w.material_tag or "").lower():
-            ax.plot([p0[0], p1[0]], [p0[1], p1[1]], color="#38BDF8", lw=2.8, zorder=3)
+            ax.plot([p0[0], p1[0]], [p0[1], p1[1]], color=THEME.get("glass_edge", "#38BDF8"), lw=2.8, zorder=3)
 
     # Internal obstacles / partitions / racks / pillars
     z_floor = float(scene.bbox[0, 2])
@@ -360,7 +368,7 @@ def draw_floor_plan(
                     tc,
                     closed=True,
                     facecolor=ROLE_COLORS["robot_turret"],
-                    edgecolor="white",
+                    edgecolor=THEME.get("marker_edge", "white"),
                     linewidth=0.5,
                     zorder=8,
                 )
@@ -419,7 +427,7 @@ def draw_floor_plan(
         ax.plot(
             [s.position[0]], [s.position[1]],
             marker=source_marker(s.role), ms=ms, color=s.color,
-            mec="white", mew=0.6, zorder=10,
+            mec=THEME.get("marker_edge", "white"), mew=0.6, zorder=10,
         )
         if show_labels:
             d_m = float(np.linalg.norm(s.position - mic_ref))
@@ -437,7 +445,7 @@ def draw_floor_plan(
         mp = scene.mics.positions
         ax.scatter(
             mp[:, 0], mp[:, 1],
-            s=30, c=ROLE_COLORS["mic"], edgecolors="white", linewidths=0.65, zorder=11,
+            s=30, c=ROLE_COLORS["mic"], edgecolors=THEME.get("marker_edge", "white"), linewidths=0.65, zorder=11,
         )
         if show_labels:
             if scene.mics.count <= 4 and scene.robot is None and scene.mics.aperture_m > 0.18 * max(dx, dy):
@@ -482,7 +490,7 @@ def draw_floor_plan(
                 color=col,
                 ha=ha,
                 va="center",
-                bbox=dict(boxstyle="round,pad=0.18", fc="white", ec=col if use_leader else "none", lw=0.45, alpha=0.90),
+                bbox=dict(boxstyle="round,pad=0.18", fc=THEME.get("label_bg", "white"), ec=col if use_leader else "none", lw=0.45, alpha=0.90),
                 arrowprops=dict(arrowstyle="-", color=col, lw=0.65, alpha=0.60, shrinkA=1, shrinkB=3) if use_leader else None,
                 zorder=15,
             )
@@ -513,7 +521,7 @@ def draw_floor_plan(
         fontsize=7.5,
         fontweight="bold",
         color=THEME["ink"],
-        bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.85),
+        bbox=dict(boxstyle="round,pad=0.12", fc=THEME.get("label_bg", "white"), ec="none", alpha=0.85),
         zorder=20,
     )
 
@@ -564,7 +572,7 @@ def draw_elevation(
     # Ceiling (dashed sky-blue if semi-outdoor open sky)
     ax.plot(
         [h_lo, h_hi], [z_hi, z_hi],
-        color="#0284C7" if has_open_sky else THEME["room_edge"],
+        color=THEME.get("open_sky", "#0284C7") if has_open_sky else THEME["room_edge"],
         lw=1.6, ls="--" if has_open_sky else "-", zorder=3,
     )
 
@@ -599,7 +607,7 @@ def draw_elevation(
         ms = 11.0 if s.role == "event" else 7.0
         ax.plot(
             [s.position[h_idx]], [s.position[2]],
-            marker=source_marker(s.role), ms=ms, color=s.color, mec="white", mew=0.6, zorder=10,
+            marker=source_marker(s.role), ms=ms, color=s.color, mec=THEME.get("marker_edge", "white"), mew=0.6, zorder=10,
         )
         if show_labels:
             d_m = float(np.linalg.norm(s.position - mic_ref))
@@ -610,7 +618,7 @@ def draw_elevation(
         mp = scene.mics.positions
         ax.scatter(
             mp[:, h_idx], mp[:, 2],
-            s=30, c=ROLE_COLORS["mic"], edgecolors="white", linewidths=0.65, zorder=11,
+            s=30, c=ROLE_COLORS["mic"], edgecolors=THEME.get("marker_edge", "white"), linewidths=0.65, zorder=11,
         )
         if show_labels:
             anchor_pts.append((float(mic_ref[h_idx]), float(mic_ref[2])))
@@ -661,7 +669,7 @@ def draw_elevation(
                 color=col,
                 ha=ha,
                 va="center",
-                bbox=dict(boxstyle="round,pad=0.18", fc="white", ec=col if use_leader else "none", lw=0.45, alpha=0.90),
+                bbox=dict(boxstyle="round,pad=0.18", fc=THEME.get("label_bg", "white"), ec=col if use_leader else "none", lw=0.45, alpha=0.90),
                 arrowprops=dict(arrowstyle="-", color=col, lw=0.65, alpha=0.60, shrinkA=1, shrinkB=3) if use_leader else None,
                 zorder=15,
             )
@@ -681,7 +689,7 @@ def draw_elevation(
             fontsize=7.5,
             fontweight="bold",
             color=THEME["ink"],
-            bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.85),
+            bbox=dict(boxstyle="round,pad=0.12", fc=THEME.get("label_bg", "white"), ec="none", alpha=0.85),
             zorder=20,
         )
 
@@ -1120,7 +1128,7 @@ def draw_geometry_echogram(ax: Any, scene: VizScene, paths: Sequence[SpecularPat
         for p in m0_paths:
             t_ms = p.arrival_time_s * 1000.0
             a_norm = p.amplitude / max_amp
-            col = ORDER_COLORS.get(p.order, "#0284C7")
+            col = ORDER_COLORS.get(p.order, ORDER_COLORS[2])
             ax.vlines(t_ms, 0.0, a_norm, color=col, lw=2.0 if p.order == 0 else 1.3, ls="--" if p.occluded else "-")
             ax.plot([t_ms], [a_norm], marker="o", ms=4.5, color=col)
         ax.set_ylim(0.0, 1.15)

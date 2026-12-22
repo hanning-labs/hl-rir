@@ -434,7 +434,7 @@ def animate_wavefront(
         0.98, 0.968, "",
         fontsize=8.6, fontweight="bold", family="monospace", color=THEME["accent_dark"],
         va="top", ha="right",
-        bbox=dict(boxstyle="round,pad=0.30", fc="white", ec=THEME["badge_border"], lw=0.8),
+        bbox=dict(boxstyle="round,pad=0.30", fc=THEME["badge_bg"], ec=THEME["badge_border"], lw=0.8),
     )
 
     gs = GridSpec(
@@ -472,7 +472,8 @@ def animate_wavefront(
     ]
     ax_room.legend(
         handles=leg_h, loc="upper right", fontsize=7.2,
-        frameon=True, facecolor="white", edgecolor=THEME["grid"], framealpha=0.92,
+        frameon=True, facecolor=THEME["badge_bg"], edgecolor=THEME["panel_border"],
+        framealpha=0.92, labelcolor=THEME["ink"],
     )
 
     # Dynamic artists in room panel
@@ -484,15 +485,15 @@ def animate_wavefront(
     ax_room.add_collection(lc_spec)
 
     sc_tips = ax_room.scatter([], [], s=18, zorder=14)
-    sc_hits = ax_room.scatter([], [], s=45, facecolors="none", edgecolors="#F59E0B", linewidths=1.6, zorder=15)
+    sc_hits = ax_room.scatter([], [], s=45, facecolors="none", edgecolors=THEME.get("hit_ring", "#F59E0B"), linewidths=1.6, zorder=15)
     sc_mic_pulse = ax_room.scatter([], [], s=130, facecolors="none", edgecolors=ROLE_COLORS["mic"], linewidths=2.2, zorder=16)
 
     # --- Static RIR waveform panel ---
     ax_wv.set_facecolor(THEME["panel_bg"])
     t_disp_ms = t_rir_ms - rir_time_offset_s * 1000.0
     for m in range(1, n_mics_rir):
-        ax_wv.plot(t_disp_ms, rir_ds[m], color="#CBD5E1", lw=0.5, alpha=0.45, zorder=1)
-    ax_wv.plot(t_disp_ms, rir_ds[0], color="#CBD5E1", lw=0.85, zorder=2)
+        ax_wv.plot(t_disp_ms, rir_ds[m], color=THEME.get("wave_bg", "#CBD5E1"), lw=0.5, alpha=0.45, zorder=1)
+    ax_wv.plot(t_disp_ms, rir_ds[0], color=THEME.get("wave_bg", "#CBD5E1"), lw=0.85, zorder=2)
     (line_wv_active,) = ax_wv.plot([], [], color=ROLE_COLORS["mic"], lw=1.1, zorder=4)
     cursor_wv = ax_wv.axvline(0.0, color=ORDER_COLORS[0], lw=1.6, zorder=6)
     ax_wv.axhline(0.0, color=THEME["grid"], lw=0.6)
@@ -513,9 +514,9 @@ def animate_wavefront(
     ax_edc.plot(edc_t_disp_ms, metrics.edc_db[0], color=ROLE_COLORS["mic"], lw=1.4, zorder=3)
     if metrics.rt60_fit_line is not None and metrics.rt60_s is not None:
         tl, yl = metrics.rt60_fit_line
-        ax_edc.plot((tl - rir_time_offset_s) * 1000.0, yl, color="#94A3B8", lw=1.1, ls="--", zorder=2)
+        ax_edc.plot((tl - rir_time_offset_s) * 1000.0, yl, color=THEME.get("fit_line", "#94A3B8"), lw=1.1, ls="--", zorder=2)
     cursor_edc = ax_edc.axvline(0.0, color=ORDER_COLORS[0], lw=1.4, zorder=5)
-    (dot_edc,) = ax_edc.plot([], [], marker="o", ms=7, color=ORDER_COLORS[0], mec="white", mew=0.9, zorder=7)
+    (dot_edc,) = ax_edc.plot([], [], marker="o", ms=7, color=ORDER_COLORS[0], mec=THEME.get("marker_edge", "white"), mew=0.9, zorder=7)
     ax_edc.set_xlim(0.0, t_max * 1000.0)
     in_win = (edc_t_disp_ms >= 0.0) & (edc_t_disp_ms <= t_max * 1000.0)
     min_edc_win = float(np.min(metrics.edc_db[0, in_win])) if np.any(in_win) else -30.0
@@ -775,18 +776,19 @@ def animate_orbit(
         pills.append(f"RT60 {rt_val:.2f} s")
 
     fig = plt.figure(figsize=figsize, dpi=dpi, facecolor=THEME["fig_bg"])
+    base_title = scene.title if len(scene.title) <= 38 else scene.title[:35] + "..."
     fig.text(
-        0.025, 0.965, f"{scene.title} — 3D Architectural Orbit",
-        fontsize=13.5, fontweight="bold", color=THEME["ink"], va="top", ha="left",
+        0.025, 0.965, f"{base_title} — 3D Orbit",
+        fontsize=13.0, fontweight="bold", color=THEME["ink"], va="top", ha="left",
     )
     fig.text(
         0.025, 0.928, scene.subtitle,
-        fontsize=8.8, color=THEME["ink_muted"], va="top", ha="left",
+        fontsize=8.6, color=THEME["ink_muted"], va="top", ha="left",
     )
     fig.text(
         0.975, 0.960, "  ·  ".join(pills),
-        fontsize=8.6, fontweight="bold", color=THEME["accent_dark"], va="top", ha="right",
-        bbox=dict(boxstyle="round,pad=0.34", fc="white", ec=THEME["badge_border"], lw=0.8),
+        fontsize=8.0, fontweight="bold", color=THEME["accent_dark"], va="top", ha="right",
+        bbox=dict(boxstyle="round,pad=0.32", fc=THEME["badge_bg"], ec=THEME["badge_border"], lw=0.8),
     )
     angle_text = fig.text(
         0.975, 0.032, "",
@@ -799,6 +801,7 @@ def animate_orbit(
     cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
     cb.set_ticks([0.0, 0.5, 1.0])
     cb.set_ticklabels(["0.0 reflective", "0.5 medium", "1.0 open"], fontsize=7.2, color=THEME["ink_muted"])
+    cb.ax.tick_params(colors=THEME["ink_muted"], labelsize=7.2)
     cb.ax.set_title("Wall absorption α (auto-cutaway active)", fontsize=7.5, color=THEME["ink_muted"], pad=2.5)
     cb.outline.set_edgecolor(THEME["panel_border"])
 

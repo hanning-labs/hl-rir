@@ -32,6 +32,7 @@ from .acoustics import (
 )
 from .animate import animate_orbit, animate_wavefront
 from .interactive import export_interactive_html
+from .palette import HANNING_DARK_THEME, get_theme, set_theme, use_theme
 from .scene import (
     MicSpec,
     ObstacleSpec,
@@ -50,6 +51,10 @@ __all__ = [
     "animate_wavefront",
     "animate_orbit",
     "export_interactive_html",
+    "HANNING_DARK_THEME",
+    "get_theme",
+    "set_theme",
+    "use_theme",
     "normalize_scene",
     "load_manifest_scene",
     "compute_acoustic_metrics",
