@@ -1,6 +1,6 @@
 # hl-rir — Realistic Architectural RIR Synthesis, Robot Mic Arrays & Acoustic Visualization
 
-https://github.com/user-attachments/assets/e1c81503-3689-47dd-858e-0e8c3266d277
+https://github.com/user-attachments/assets/38d3dd18-8f7f-4ab1-8e97-41af5b79b644
 
 Standalone Hanning Labs Room Impulse Response (`hlrir`) library for generating
 physically coherent mono and spatially coherent N-channel robot microphone-array
