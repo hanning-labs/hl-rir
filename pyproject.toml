@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hl-rir"
-version = "0.2.0"
+version = "0.3.0"
 description = "Realistic architectural RIR environments, robot mic-array synthesis, and acoustic visualization/animation"
 readme = "README.md"
 license = "MIT"
