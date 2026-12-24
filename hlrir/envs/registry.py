@@ -128,6 +128,7 @@ def build_scene(
     form_factor: str = "wheeled_amr",
     directivity: str | None = None,
     housing_filter: str | None = None,
+    n_events: int = 1,
     compute_rir: bool = True,
     add_default_sources: bool = True,
     rng: np.random.Generator | None = None,
@@ -171,6 +172,7 @@ def build_scene(
             form_factor=form_factor,
             directivity=directivity,
             housing_filter=housing_filter,
+            n_events=n_events,
         )
     elif add_default_sources:
         if hints.support_surfaces:
@@ -277,6 +279,7 @@ def build_robot_scene(
     form_factor: str = "wheeled_amr",
     directivity: str | None = None,
     housing_filter: str | None = None,
+    n_events: int = 1,
     compute_rir: bool = True,
     **kwargs,
 ) -> EnvironmentScene:
@@ -291,6 +294,7 @@ def build_robot_scene(
         form_factor=form_factor,
         directivity=directivity,
         housing_filter=housing_filter,
+        n_events=n_events,
         compute_rir=compute_rir,
         **kwargs,
     )

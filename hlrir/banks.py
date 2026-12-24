@@ -37,6 +37,7 @@ from hlrir.envs import (
     ROBOT_PROFILES,
     SURFACE_PRESETS,
     build_scene,
+    compute_source_doa,
     list_envs,
     make_material,
     pick,
@@ -112,6 +113,8 @@ def generate_synth_task(task):
     no_npz = bool(os.environ.get("HLSED_NO_NPZ"))
     npz_rel = os.path.join("npz", env_type, f"{env_type}_{idx:05d}.npz")
     npz_path = os.path.join(out_dir, npz_rel)
+    ev_doa = compute_source_doa(event_src, np.asarray([mic_pos], dtype=float), yaw_rad=0.0)
+    nz_doa = compute_source_doa(noise_src, np.asarray([mic_pos], dtype=float), yaw_rad=0.0)
     if not no_npz:
         np.savez_compressed(
             npz_path,
@@ -121,10 +124,28 @@ def generate_synth_task(task):
             mic_pos=np.array(mic_pos, dtype=np.float32),
             event_src=np.array(event_src, dtype=np.float32),
             noise_src=np.array(noise_src, dtype=np.float32),
+            event_doa_xyz=np.array(ev_doa["xyz"], dtype=np.float32),
+            event_az_el_rad=np.array(
+                [ev_doa["azimuth_rad"], ev_doa["elevation_rad"]], dtype=np.float32
+            ),
+            noise_doa_xyz=np.array(nz_doa["xyz"], dtype=np.float32),
+            noise_az_el_rad=np.array(
+                [nz_doa["azimuth_rad"], nz_doa["elevation_rad"]], dtype=np.float32
+            ),
         )
         npz_rel_out = os.path.relpath(npz_path, out_dir)
     else:
         npz_rel_out = None
+
+    def _mono_doa_dict(d: dict) -> dict:
+        return {
+            "azimuth_deg": round(float(d["azimuth_deg"]), 2),
+            "elevation_deg": round(float(d["elevation_deg"]), 2),
+            "azimuth_rad": round(float(d["azimuth_rad"]), 6),
+            "elevation_rad": round(float(d["elevation_rad"]), 6),
+            "xyz": [round(float(v), 6) for v in d["xyz"]],
+            "distance_m": round(float(d["distance_m"]), 4),
+        }
 
     event_dist = float(np.linalg.norm(np.array(mic_pos) - np.array(event_src)))
     return {
@@ -144,6 +165,8 @@ def generate_synth_task(task):
         "mic_pos": [round(float(v), 3) for v in mic_pos],
         "event_src": [round(float(v), 3) for v in event_src],
         "noise_src": [round(float(v), 3) for v in noise_src],
+        "event_doa": _mono_doa_dict(ev_doa),
+        "noise_doa": _mono_doa_dict(nz_doa),
         "event_dist_m": round(event_dist, 2),
         "rt60_s": round(rt60, 3),
         "event_drr_db": round(event_drr_db, 2),
@@ -486,16 +509,30 @@ def parse_n_mics_spec(spec: str | int | Sequence[int] | None) -> tuple[int, ...]
 
 
 def generate_robot_task(task):
-    """One robot-room task: (rid, idx, fs, out_dir, base_seed, envs[, form_factors[, n_mics_choices]]) -> manifest row."""
-    if len(task) == 8:
+    """One robot-room task -> manifest row (supports 6..10-element task tuples)."""
+    if len(task) == 10:
+        rid, idx, fs, out_dir, base_seed, envs, form_factors, n_mics_choices, n_events, layout = task
+    elif len(task) == 9:
+        rid, idx, fs, out_dir, base_seed, envs, form_factors, n_mics_choices, n_events = task
+        layout = None
+    elif len(task) == 8:
         rid, idx, fs, out_dir, base_seed, envs, form_factors, n_mics_choices = task
+        n_events = 1
+        layout = None
     elif len(task) == 7:
         rid, idx, fs, out_dir, base_seed, envs, form_factors = task
         n_mics_choices = None
+        n_events = 1
+        layout = None
     else:
         rid, idx, fs, out_dir, base_seed, envs = task
         form_factors = ("wheeled_amr",)
         n_mics_choices = None
+        n_events = 1
+        layout = None
+    n_events = int(n_events)
+    if n_events < 1:
+        raise ValueError(f"n_events must be >= 1, got {n_events}")
     seed_used = int(base_seed) + int(idx)
     rng = np.random.default_rng(seed=seed_used)
 
@@ -516,7 +553,9 @@ def generate_robot_task(task):
         fs=fs,
         robot=True,
         n_mics=n_mics,
+        layout=layout,
         form_factor=form_factor,
+        n_events=n_events,
         compute_rir=True,
         rng=rng,
     )
@@ -526,27 +565,50 @@ def generate_robot_task(task):
     assert mic_arr is not None
 
     mic_coords = np.asarray(mic_arr.positions, dtype=float)
-    event_src = list(spec.sources[0].position)
-    noise_src = list(spec.sources[1].position)
+    yaw_rad = float(mic_arr.yaw_rad or 0.0)
+    mic_centroid = (
+        list(mic_arr.centroid)
+        if mic_arr.centroid is not None
+        else np.mean(mic_coords, axis=0).tolist()
+    )
+    z_aperture_m = (
+        float(mic_arr.z_aperture_m)
+        if mic_arr.z_aperture_m is not None
+        else float(np.max(mic_coords[:, 2]) - np.min(mic_coords[:, 2]))
+    )
+
+    event_specs = [s for s in spec.sources if s.role == "event"]
+    noise_specs = [s for s in spec.sources if s.role == "noise"]
     ego_specs = [s for s in spec.sources if s.role == "ego"]
+
+    event_srcs = [list(s.position) for s in event_specs]
+    event_src = event_srcs[0]
+    noise_spec = noise_specs[0]
+    noise_src = list(noise_spec.position)
     ego_indices = [s.index for s in ego_specs]
     ego_labels = [s.label for s in ego_specs]
     ego_src = list(ego_specs[0].position) if ego_specs else [0.0, 0.0, 0.0]
-
-    event_raw = [room.rir[m][0] for m in range(n_mics)]
-    noise_raw = [room.rir[m][1] for m in range(n_mics)]
 
     filter_spec = sample_housing_filter(n_mics, fs, rng, preset=mic_arr.housing_filter)
     c_speed = float(room.c)
     ap_m = mic_arr.aperture_m
 
-    t_ev = scene.min_propagation_time_s(0)
-    t_nz = scene.min_propagation_time_s(1)
+    # Process every event source through the shared per-robot housing filter
+    event_processed: list[np.ndarray] = []
+    for ev_s in event_specs:
+        ev_raw = [room.rir[m][ev_s.index] for m in range(n_mics)]
+        t_ev = scene.min_propagation_time_s(ev_s.index)
+        event_processed.append(
+            process_n_ch_rir(
+                ev_raw, fs, apply_cavity=True, cavity_spec=filter_spec,
+                aperture_m=ap_m, c=c_speed, t_min_s=t_ev,
+            ).astype(np.float32)
+        )
+    event_rir = event_processed[0]
+    event_rir_lengths = [int(r.shape[1]) for r in event_processed]
 
-    event_rir = process_n_ch_rir(
-        event_raw, fs, apply_cavity=True, cavity_spec=filter_spec,
-        aperture_m=ap_m, c=c_speed, t_min_s=t_ev,
-    ).astype(np.float32)
+    noise_raw = [room.rir[m][noise_spec.index] for m in range(n_mics)]
+    t_nz = scene.min_propagation_time_s(noise_spec.index)
     noise_rir = process_n_ch_rir(
         noise_raw, fs, apply_cavity=True, cavity_spec=filter_spec,
         aperture_m=ap_m, c=c_speed, t_min_s=t_nz,
@@ -576,6 +638,27 @@ def generate_robot_task(task):
         ego_stack = np.zeros((0, n_mics, 1), dtype=np.float32)
         ego_rir = np.zeros((n_mics, 1), dtype=np.float32)
 
+    # Robot-local DOA ground truth (azimuth, elevation, 3D unit vector)
+    def _doa_dict(src_pos) -> dict:
+        d = compute_source_doa(src_pos, mic_coords, yaw_rad=yaw_rad)
+        return {
+            "azimuth_deg": round(float(d["azimuth_deg"]), 2),
+            "elevation_deg": round(float(d["elevation_deg"]), 2),
+            "azimuth_rad": round(float(d["azimuth_rad"]), 6),
+            "elevation_rad": round(float(d["elevation_rad"]), 6),
+            "xyz": [round(float(v), 6) for v in d["xyz"]],
+            "distance_m": round(float(d["distance_m"]), 4),
+        }
+
+    event_doas_raw = [compute_source_doa(pos, mic_coords, yaw_rad=yaw_rad) for pos in event_srcs]
+    noise_doa_raw = compute_source_doa(noise_src, mic_coords, yaw_rad=yaw_rad)
+    ego_doa_raw = compute_source_doa(ego_src, mic_coords, yaw_rad=yaw_rad)
+
+    event_doas_xyz = np.asarray([d["xyz"] for d in event_doas_raw], dtype=np.float32)
+    event_az_el_rads = np.asarray(
+        [[d["azimuth_rad"], d["elevation_rad"]] for d in event_doas_raw], dtype=np.float32
+    )
+
     rt60 = float(spec.acoustics.rt60_s or 0.0)
     room_dim = spec.room_dim
     robot_center = list(mic_arr.robot_center_xy or (0.0, 0.0))
@@ -588,14 +671,37 @@ def generate_robot_task(task):
         "room_dim": np.array(room_dim, dtype=np.float32),
         "footprint_xy": np.array(spec.footprint_xy, dtype=np.float32),
         "mic_coords": np.array(mic_coords, dtype=np.float32),
+        "mic_centroid": np.array(mic_centroid, dtype=np.float32),
+        "z_aperture_m": np.float32(z_aperture_m),
+        "yaw_rad": np.float32(yaw_rad),
         "event_src": np.array(event_src, dtype=np.float32),
+        "event_srcs": np.array(event_srcs, dtype=np.float32),
         "noise_src": np.array(noise_src, dtype=np.float32),
         "ego_src": np.array(ego_src, dtype=np.float32),
+        "event_doa_xyz": event_doas_xyz[0],
+        "event_az_el_rad": event_az_el_rads[0],
+        "event_doas_xyz": event_doas_xyz,
+        "event_az_el_rads": event_az_el_rads,
+        "noise_doa_xyz": np.array(noise_doa_raw["xyz"], dtype=np.float32),
+        "noise_az_el_rad": np.array(
+            [noise_doa_raw["azimuth_rad"], noise_doa_raw["elevation_rad"]], dtype=np.float32
+        ),
+        "ego_doa_xyz": np.array(ego_doa_raw["xyz"], dtype=np.float32),
+        "ego_az_el_rad": np.array(
+            [ego_doa_raw["azimuth_rad"], ego_doa_raw["elevation_rad"]], dtype=np.float32
+        ),
         "robot_center": np.array(robot_center, dtype=np.float32),
         "array_layout": np.array(mic_arr.layout),
         "form_factor": np.array(form_factor),
         "ego_labels": np.array(ego_labels),
     }
+    if len(event_processed) > 1:
+        max_ev_len = max(event_rir_lengths)
+        ev_stack = np.zeros((len(event_processed), n_mics, max_ev_len), dtype=np.float32)
+        for k, r in enumerate(event_processed):
+            ev_stack[k, :, : r.shape[1]] = r
+        npz_payload["event_rirs"] = ev_stack
+        npz_payload["event_rir_lengths"] = np.array(event_rir_lengths, dtype=np.int32)
     if len(ego_processed) > 1:
         npz_payload["ego_rirs"] = ego_stack
     np.savez_compressed(os.path.join(out_dir, npz_rel), **npz_payload)
@@ -617,7 +723,10 @@ def generate_robot_task(task):
         "npz": npz_rel,
         "fs": fs,
         "n_mics": n_mics,
+        "n_events": len(event_specs),
         "array_layout": mic_arr.layout,
+        "z_aperture_m": round(z_aperture_m, 4),
+        "mic_centroid": [round(float(v), 4) for v in mic_centroid],
         "chassis_lwh": [round(float(v), 3) for v in (mic_arr.chassis_lwh or (0.0, 0.0, 0.0))],
         "chassis_z_clearance": (
             round(float(mic_arr.chassis_z_clearance), 3)
@@ -629,7 +738,7 @@ def generate_robot_task(task):
         "ring_radius": (
             round(float(mic_arr.ring_radius), 3) if mic_arr.ring_radius is not None else None
         ),
-        "yaw_deg": round(float(np.degrees(mic_arr.yaw_rad or 0.0)), 1),
+        "yaw_deg": round(float(np.degrees(yaw_rad)), 1),
         "materials": spec.materials_used,
         "room_dim": [round(float(v), 2) for v in room_dim],
         "is_convex": bool(spec.is_convex),
@@ -637,12 +746,17 @@ def generate_robot_task(task):
         "mic_coords": [[round(float(v), 3) for v in m] for m in mic_coords],
         "robot_center": [round(float(v), 3) for v in robot_center],
         "event_src": [round(float(v), 3) for v in event_src],
+        "event_srcs": [[round(float(v), 3) for v in pos] for pos in event_srcs],
         "noise_src": [round(float(v), 3) for v in noise_src],
         "ego_src": [round(float(v), 3) for v in ego_src],
+        "event_doa": _doa_dict(event_src),
+        "event_doas": [_doa_dict(pos) for pos in event_srcs],
+        "noise_doa": _doa_dict(noise_src),
         "event_dist_m": {"min": ev_dmin, "median": ev_dmed},
         "rt60_s": round(rt60, 3),
         "rir_lengths": {
             "event": int(event_rir.shape[1]),
+            "events": event_rir_lengths,
             "noise": int(noise_rir.shape[1]),
             "ego": int(ego_rir.shape[1]),
         },
@@ -681,6 +795,7 @@ def write_robot_readme(rows, out_dir, seed, fs):
     """Write provenance README.md from the full manifest (all rows, incl. resumed)."""
     layouts = Counter(r["array_layout"] for r in rows)
     nmics = Counter(r["n_mics"] for r in rows)
+    nevents = Counter(r.get("n_events", 1) for r in rows)
     envs = Counter(r["env"] for r in rows)
     ev_len = [r["rir_lengths"]["event"] for r in rows]
     a = np.asarray(ev_len, dtype=float)
@@ -689,13 +804,35 @@ def write_robot_readme(rows, out_dir, seed, fs):
         if len(a)
         else "n/a"
     )
+    z_aps = [float(r["z_aperture_m"]) for r in rows if r.get("z_aperture_m") is not None]
+    n_3d = sum(1 for z in z_aps if z >= 0.02)
+    az_degs = [
+        float(d["azimuth_deg"])
+        for r in rows
+        for d in (r.get("event_doas") or ([r["event_doa"]] if r.get("event_doa") else []))
+    ]
+    el_degs = [
+        float(d["elevation_deg"])
+        for r in rows
+        for d in (r.get("event_doas") or ([r["event_doa"]] if r.get("event_doa") else []))
+    ]
+    az_str = (
+        f"min {min(az_degs):.1f}°, median {float(np.median(az_degs)):.1f}°, max {max(az_degs):.1f}°"
+        if az_degs
+        else "n/a"
+    )
+    el_str = (
+        f"min {min(el_degs):.1f}°, median {float(np.median(el_degs)):.1f}°, max {max(el_degs):.1f}°"
+        if el_degs
+        else "n/a"
+    )
     lines = [
         f"# Robot mic-array RIR bank (`{GENERATOR_TAG}`)",
         "",
         f"- **Generated**: {time.strftime('%Y-%m-%d %H:%M', time.localtime())} "
         "(rewritten from full manifest on every run)",
         "- **Generator**: `hl-rir gen-robot` (`hlrir.banks`) via `hlrir.envs` "
-        "(10 realistic architectural environments; rotated oriented-box chassis/turret "
+        "(realistic architectural environments; rotated oriented-box chassis/turret "
         "with inward air-outward normals, raised underbody clearance for open-air ego "
         "radiation, shared per-robot cavity/mesh filter bank, geometric onset alignment "
         "preserving full `fdl2` pre-ringing).",
@@ -714,8 +851,16 @@ def write_robot_readme(rows, out_dir, seed, fs):
         "mesh low-pass with ±4% per-channel tolerance; deterministic geometric onset "
         "alignment preserving ITDs and `fdl2` pre-ringing; array-wide 9 ms direct RMS "
         "normalization preserving ILDs; -60 dB trailing trim).",
+        "- Multi-event SELD (when `n_events > 1`): `event_rirs` (K, N, L_max) and "
+        "`event_rir_lengths` (K,) alongside `event_srcs` (K, 3), `event_doas_xyz` (K, 3), "
+        "and `event_az_el_rads` (K, 2).",
+        "- Localization ground truth (robot-local frame: origin = `mic_centroid`, "
+        "+X forward along `yaw_rad`, +Y left, +Z up; azimuth in `[-pi, pi]`, "
+        "elevation in `[-pi/2, pi/2]`): `yaw_rad`, `mic_centroid` (3,), `z_aperture_m`, "
+        "`event_doa_xyz` (3,), `event_az_el_rad` (2,), `noise_doa_xyz` (3,), "
+        "`noise_az_el_rad` (2,), `ego_doa_xyz` (3,), `ego_az_el_rad` (2,).",
         "- Geometry: `room_dim`, `footprint_xy`, `mic_coords` (N, 3), `event_src`, "
-        "`noise_src`, `ego_src`, `robot_center`, `array_layout`.",
+        "`noise_src`, `ego_src`, `robot_center`, `array_layout`, `form_factor`, `ego_labels`.",
         "",
         "Consume with `hlsed.spatial.augment_mono_with_n_ch_rir`.",
         "",
@@ -723,6 +868,10 @@ def write_robot_readme(rows, out_dir, seed, fs):
         "",
         "- **Layouts**: " + ", ".join(f"{k}: {v}" for k, v in sorted(layouts.items())),
         "- **n_mics**: " + ", ".join(f"{k}: {v}" for k, v in sorted(nmics.items())),
+        "- **n_events**: " + ", ".join(f"{k}: {v}" for k, v in sorted(nevents.items())),
+        f"- **3D aperture (`z_aperture_m >= 0.02 m`)**: {n_3d}/{len(rows)} rooms",
+        f"- **Event azimuth**: {az_str}",
+        f"- **Event elevation**: {el_str}",
         "- **Envs**: " + ", ".join(f"{k}: {v}" for k, v in sorted(envs.items())),
         f"- **Event RIR length** (samples): {length_str}",
         "",
@@ -752,9 +901,9 @@ def add_robot_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--envs",
         type=str,
-        default=None,
+        default="all",
         help=(
-            "Comma-separated env subset, 'all' (default: all 10 realistic envs), "
+            "Comma-separated env subset, 'all' (default: all 17 realistic envs), "
             f"or a category ({', '.join(ENV_CATEGORIES)})"
         ),
     )
@@ -763,10 +912,10 @@ def add_robot_args(parser: argparse.ArgumentParser) -> None:
         "--form_factors",
         dest="form_factors",
         type=str,
-        default="wheeled_amr",
+        default="all",
         help=(
             "Comma-separated robot form factors or 'all' "
-            f"(available: {', '.join(ROBOT_FORM_FACTORS)}; default: wheeled_amr)"
+            f"(available: {', '.join(ROBOT_FORM_FACTORS)}; default: all)"
         ),
     )
     parser.add_argument(
@@ -779,6 +928,28 @@ def add_robot_args(parser: argparse.ArgumentParser) -> None:
             "Override mic count for all form factors: single integer (e.g. '6'), "
             "inclusive range (e.g. '1-8'), or comma-separated list (e.g. '2,4,6,8'). "
             "When omitted, samples from each form factor's default range."
+        ),
+    )
+    parser.add_argument(
+        "--n-events",
+        "--n_events",
+        dest="n_events",
+        type=int,
+        default=1,
+        help=(
+            "Number of distinct event source positions simulated per room for "
+            "polyphonic SELD/localization (default: 1)."
+        ),
+    )
+    parser.add_argument(
+        "--layout",
+        type=str,
+        default="3d",
+        help=(
+            "Mic-array layout override (default: '3d', which automatically uses each "
+            "form factor's 3D vertical-aperture layout for azimuth + elevation). "
+            "Pass 'random' to sample from all layouts (including planar), or a "
+            "specific layout name (e.g. 'turret_and_perimeter', '3d_tetra')."
         ),
     )
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
@@ -803,7 +974,7 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
     unknown = [e for e in envs if e not in ENV_INFOS]
     if unknown:
         _err(f"unknown envs: {unknown}")
-    ff_raw = getattr(args, "form_factors", None) or "wheeled_amr"
+    ff_raw = getattr(args, "form_factors", None) or "all"
     if ff_raw == "all":
         form_factors = ROBOT_FORM_FACTORS
     else:
@@ -813,6 +984,11 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
             _err(f"unknown form_factors: {bad_ff} (available: {list(ROBOT_FORM_FACTORS)})")
     if args.rooms <= 0:
         _err("--rooms must be > 0")
+    n_events = int(getattr(args, "n_events", 1))
+    if n_events < 1:
+        _err("--n-events must be >= 1")
+    layout_raw = getattr(args, "layout", "3d")
+    layout = None if layout_raw in (None, "", "random") else str(layout_raw)
     try:
         n_mics_choices = parse_n_mics_spec(getattr(args, "n_mics", None))
     except ValueError as e:
@@ -828,7 +1004,10 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
         if os.path.exists(os.path.join(args.out_dir, "npz", f"{rid}.npz")):
             skipped += 1
             continue
-        tasks.append((rid, idx, args.fs, args.out_dir, args.seed, envs, form_factors, n_mics_choices))
+        tasks.append((
+            rid, idx, args.fs, args.out_dir, args.seed,
+            envs, form_factors, n_mics_choices, n_events, layout,
+        ))
 
     n_mics_desc = (
         f"choices={list(n_mics_choices)}"
@@ -838,7 +1017,8 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
     print(
         f"[start] pra {pra.__version__} generator {GENERATOR_TAG} | rooms={args.rooms} "
         f"to_generate={len(tasks)} already_present={skipped} workers={args.workers} "
-        f"fs={args.fs} seed={args.seed} envs={len(envs)} n_mics={n_mics_desc}"
+        f"fs={args.fs} seed={args.seed} envs={len(envs)} n_mics={n_mics_desc} "
+        f"n_events={n_events}" + (f" layout={layout}" if layout else "")
     )
 
     manifest_path = os.path.join(args.out_dir, "manifest.jsonl")

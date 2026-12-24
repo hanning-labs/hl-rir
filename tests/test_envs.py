@@ -1092,6 +1092,201 @@ class TestRirEnvs(unittest.TestCase):
                 self.assertEqual(d["event_rir"].shape[0], 10)
                 self.assertEqual(d["mic_coords"].shape, (10, 3))
 
+    def test_compute_source_doa_math(self):
+        from hlrir import compute_source_doa
+
+        mics = np.array([[1.0, 2.0, 1.0], [1.0, 2.0, 1.0]], dtype=float)
+
+        # World +X with yaw=0 -> forward (az=0, el=0)
+        d = compute_source_doa((3.0, 2.0, 1.0), mics, yaw_rad=0.0)
+        self.assertAlmostEqual(d["azimuth_rad"], 0.0, places=6)
+        self.assertAlmostEqual(d["elevation_rad"], 0.0, places=6)
+        self.assertAlmostEqual(d["distance_m"], 2.0, places=6)
+        np.testing.assert_allclose(d["xyz"], [1.0, 0.0, 0.0], atol=1e-6)
+
+        # World +Y with yaw=0 -> left (+90 deg); with yaw=+90 deg -> forward (0 deg)
+        d_left = compute_source_doa((1.0, 4.0, 1.0), mics, yaw_rad=0.0)
+        self.assertAlmostEqual(d_left["azimuth_deg"], 90.0, places=5)
+        np.testing.assert_allclose(d_left["xyz"], [0.0, 1.0, 0.0], atol=1e-6)
+
+        d_rot = compute_source_doa((1.0, 4.0, 1.0), mics, yaw_rad=float(np.pi / 2.0))
+        self.assertAlmostEqual(d_rot["azimuth_deg"], 0.0, places=5)
+        np.testing.assert_allclose(d_rot["xyz"], [1.0, 0.0, 0.0], atol=1e-6)
+
+        # 45 deg elevation ahead and -45 deg below
+        d_up = compute_source_doa((2.0, 2.0, 2.0), mics, yaw_rad=0.0)
+        self.assertAlmostEqual(d_up["azimuth_deg"], 0.0, places=5)
+        self.assertAlmostEqual(d_up["elevation_deg"], 45.0, places=5)
+        self.assertAlmostEqual(float(np.linalg.norm(d_up["xyz"])), 1.0, places=6)
+
+        d_down = compute_source_doa((2.0, 2.0, 0.0), mics, yaw_rad=0.0)
+        self.assertAlmostEqual(d_down["elevation_deg"], -45.0, places=5)
+        self.assertAlmostEqual(float(np.linalg.norm(d_down["xyz"])), 1.0, places=6)
+
+    def test_localization_multi_event_scene_and_bank(self):
+        import os
+
+        from hlrir import build_robot_scene, compute_source_doa
+        from hlrir.banks import generate_robot_task
+        from hlrir.cli import build_parser
+
+        # CLI defaults for gen-robot: all envs, all form factors, 3d layout
+        default_args = build_parser().parse_args(["gen-robot", "--rooms", "1800"])
+        self.assertEqual(default_args.envs, "all")
+        self.assertEqual(default_args.form_factors, "all")
+        self.assertEqual(default_args.layout, "3d")
+        self.assertEqual(default_args.n_events, 1)
+
+        # CLI flags for SELD / localization bank generation
+        args = build_parser().parse_args(
+            ["gen-robot", "--n-events", "4", "--layout", "3d_tetra", "--rooms", "1"]
+        )
+        self.assertEqual(args.n_events, 4)
+        self.assertEqual(args.layout, "3d_tetra")
+
+        # 3D-aperture multi-event scene
+        sc = build_robot_scene(
+            "l_shaped_apartment",
+            seed=101,
+            fs=16000,
+            form_factor="quadrotor_uav",
+            layout="3d_tetra",
+            n_mics=4,
+            n_events=3,
+            compute_rir=True,
+        )
+        assert_scene_geometry_valid(self, sc)
+        self.assertGreater(sc.mic_array.z_aperture_m, 0.02)
+        self.assertIsNotNone(sc.mic_array.centroid)
+
+        ev_sources = [s for s in sc.sources if s.role == "event"]
+        self.assertEqual(len(ev_sources), 3)
+        for s in sc.sources:
+            self.assertIsNotNone(s.azimuth_rad)
+            self.assertIsNotNone(s.elevation_rad)
+            self.assertIsNotNone(s.doa_xyz)
+            self.assertAlmostEqual(float(np.linalg.norm(s.doa_xyz)), 1.0, places=5)
+            self.assertGreater(s.distance_m, 0.0)
+
+        # Bank deliverable: NPZ + manifest contain complete DOA & multi-event RIRs
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "npz"), exist_ok=True)
+            row = generate_robot_task(
+                (
+                    "robot_00000",
+                    0,
+                    16000,
+                    tmp,
+                    101,
+                    ("l_shaped_apartment",),
+                    ("quadrotor_uav",),
+                    (4,),
+                    3,
+                    "3d_tetra",
+                )
+            )
+            self.assertEqual(row["n_events"], 3)
+            self.assertEqual(row["array_layout"], "3d_tetra")
+            self.assertGreater(row["z_aperture_m"], 0.02)
+            self.assertEqual(len(row["event_doas"]), 3)
+            self.assertEqual(len(row["event_srcs"]), 3)
+            self.assertEqual(len(row["rir_lengths"]["events"]), 3)
+            self.assertIn("azimuth_deg", row["event_doa"])
+            self.assertIn("elevation_deg", row["event_doa"])
+
+            with np.load(os.path.join(tmp, row["npz"])) as d:
+                self.assertEqual(d["event_rir"].shape[0], 4)
+                self.assertEqual(d["event_rirs"].shape[:2], (3, 4))
+                self.assertEqual(d["event_rir_lengths"].shape, (3,))
+                self.assertEqual(d["event_srcs"].shape, (3, 3))
+                self.assertEqual(d["event_doas_xyz"].shape, (3, 3))
+                self.assertEqual(d["event_az_el_rads"].shape, (3, 2))
+                self.assertEqual(d["event_doa_xyz"].shape, (3,))
+                self.assertEqual(d["event_az_el_rad"].shape, (2,))
+                self.assertEqual(d["noise_doa_xyz"].shape, (3,))
+                self.assertEqual(d["ego_doa_xyz"].shape, (3,))
+                self.assertGreater(float(d["z_aperture_m"]), 0.02)
+
+                # Legacy event_rir matches event_rirs[0] exactly
+                L0 = int(d["event_rir_lengths"][0])
+                np.testing.assert_array_equal(d["event_rir"], d["event_rirs"][0, :, :L0])
+
+                # Stored DOA matches recomputation from saved geometry + yaw_rad
+                for k in range(3):
+                    ref = compute_source_doa(
+                        d["event_srcs"][k], d["mic_coords"], yaw_rad=float(d["yaw_rad"])
+                    )
+                    np.testing.assert_allclose(d["event_doas_xyz"][k], ref["xyz"], atol=1e-5)
+                    np.testing.assert_allclose(
+                        d["event_az_el_rads"][k],
+                        [ref["azimuth_rad"], ref["elevation_rad"]],
+                        atol=1e-5,
+                    )
+
+    def test_azimuth_elevation_all_envs_and_form_factors_matrix(self):
+        import os
+
+        from hlrir import ALL_ENVS, build_robot_scene
+        from hlrir.banks import generate_synth_task
+        from hlrir.envs import ROBOT_FORM_FACTORS, ROBOT_PROFILES
+
+        # 1. Every combination of all 17 envs x all 9 form factors with layout='3d'
+        #    produces valid 3D vertical aperture (z_aperture_m > 0.02 m) and valid
+        #    azimuth/elevation DOA ground truth for every source.
+        self.assertEqual(len(ALL_ENVS), 17)
+        self.assertEqual(len(ROBOT_FORM_FACTORS), 9)
+
+        for e_idx, env_name in enumerate(ALL_ENVS):
+            for f_idx, ff in enumerate(ROBOT_FORM_FACTORS):
+                sc = build_robot_scene(
+                    env_name,
+                    seed=5000 + e_idx * 31 + f_idx,
+                    fs=16000,
+                    form_factor=ff,
+                    layout="3d",
+                    n_mics=4,
+                    n_events=2,
+                    compute_rir=False,
+                )
+                self.assertEqual(
+                    sc.mic_array.layout,
+                    ROBOT_PROFILES[ff].default_3d_layout,
+                    f"{env_name} x {ff}: layout='3d' did not resolve to default_3d_layout",
+                )
+                self.assertGreater(
+                    sc.mic_array.z_aperture_m,
+                    0.02,
+                    f"{env_name} x {ff}: expected 3D z_aperture_m > 0.02 m, got {sc.mic_array.z_aperture_m}",
+                )
+                ev_sources = [s for s in sc.sources if s.role == "event"]
+                self.assertEqual(len(ev_sources), 2, f"{env_name} x {ff}: expected 2 events")
+                for src in sc.sources:
+                    self.assertIsNotNone(src.azimuth_rad)
+                    self.assertIsNotNone(src.elevation_rad)
+                    self.assertIsNotNone(src.doa_xyz)
+                    self.assertTrue(-np.pi - 1e-6 <= src.azimuth_rad <= np.pi + 1e-6)
+                    self.assertTrue(-np.pi / 2 - 1e-6 <= src.elevation_rad <= np.pi / 2 + 1e-6)
+                    self.assertAlmostEqual(float(np.linalg.norm(src.doa_xyz)), 1.0, places=5)
+                    self.assertGreater(src.distance_m, 0.0)
+
+        # 2. Mono bank generator (`gen-mono`) also emits azimuth/elevation DOA in NPZ + manifest
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "wav", "domestic_kitchen"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "npz", "domestic_kitchen"), exist_ok=True)
+            row = generate_synth_task(
+                ("domestic_kitchen_00000", "domestic_kitchen", 0, 16000, tmp, 42)
+            )
+            self.assertIn("event_doa", row)
+            self.assertIn("noise_doa", row)
+            self.assertIn("azimuth_deg", row["event_doa"])
+            self.assertIn("elevation_deg", row["event_doa"])
+            with np.load(os.path.join(tmp, row["npz"])) as d:
+                self.assertEqual(d["event_doa_xyz"].shape, (3,))
+                self.assertEqual(d["event_az_el_rad"].shape, (2,))
+                self.assertEqual(d["noise_doa_xyz"].shape, (3,))
+                self.assertEqual(d["noise_az_el_rad"].shape, (2,))
+                self.assertAlmostEqual(float(np.linalg.norm(d["event_doa_xyz"])), 1.0, places=5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

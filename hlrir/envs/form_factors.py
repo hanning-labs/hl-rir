@@ -70,9 +70,22 @@ def _build_floor_vacuum_puck(
     body_parts = ["robot_chassis"]
 
     ring_r = float(rng.uniform(0.06, max(0.075, radius * 0.68)))
-    local_xy = _ring_xy(n_mics, ring_r)
-    world_xy = _to_world(local_xy, yaw, center_xy)
-    mic_coords = np.column_stack([world_xy, np.full(n_mics, z_top + offset)])
+    if layout == "top_ring_and_bumper" and n_mics >= 2:
+        n_top = max(1, n_mics // 2)
+        n_bump = n_mics - n_top
+        top_xy = _ring_xy(n_top, ring_r)
+        bump_xy = _ring_xy(n_bump, radius + offset, offset_angle=np.pi / max(n_bump, 1))
+        local_xy = np.vstack([top_xy, bump_xy])
+        world_xy = _to_world(local_xy, yaw, center_xy)
+        zs = np.concatenate([
+            np.full(n_top, z_top + offset),
+            np.full(n_bump, z_clear + 0.35 * body_h),
+        ])
+        mic_coords = np.column_stack([world_xy, zs])
+    else:
+        local_xy = _ring_xy(n_mics, ring_r)
+        world_xy = _to_world(local_xy, yaw, center_xy)
+        mic_coords = np.column_stack([world_xy, np.full(n_mics, z_top + offset)])
 
     # Dual underbody ego sources: center suction motor + front brush roller
     ego_z = max(0.008, 0.5 * z_clear)
@@ -229,6 +242,18 @@ def _build_quadruped(
         ys = np.array([0.0]) if n_mics == 1 else np.linspace(-0.5 * span, 0.5 * span, n_mics)
         lxy = np.column_stack([np.full(n_mics, 0.5 * L + offset), ys])
         zs = np.full(n_mics, z_clear + 0.65 * body_h)
+    elif layout == "dorsal_and_belly" and n_mics >= 2:
+        n_top = max(1, n_mics // 2)
+        n_low = n_mics - n_top
+        ang_top = np.linspace(0.0, 2.0 * np.pi, n_top, endpoint=False)
+        ang_low = np.linspace(0.0, 2.0 * np.pi, n_low, endpoint=False) + np.pi / max(n_low, 1)
+        top_xy = np.stack([(0.44 * L) * np.cos(ang_top), (0.44 * W) * np.sin(ang_top)], axis=1)
+        low_xy = np.stack([(0.5 * L + offset) * np.cos(ang_low), (0.5 * W + offset) * np.sin(ang_low)], axis=1)
+        lxy = np.vstack([top_xy, low_xy])
+        zs = np.concatenate([
+            np.full(n_top, z_top + offset),
+            np.full(n_low, z_clear + 0.20 * body_h),
+        ])
     else:  # dorsal_perimeter
         angles = np.linspace(0.0, 2.0 * np.pi, n_mics, endpoint=False)
         lxy = np.stack([(0.44 * L) * np.cos(angles), (0.44 * W) * np.sin(angles)], axis=1)
@@ -348,9 +373,13 @@ def _build_quadrotor_uav(
     fus_l = float(rng.uniform(0.18, 0.34))
     fus_w = fus_l
     fus_h = float(rng.uniform(0.08, 0.14))
-    z_lo = 1.4
-    z_hi = max(z_lo + 0.25, min(9.0, scene.spec.height - 0.90))
-    z_c = float(rng.uniform(z_lo, z_hi))
+    z_max_safe = max(0.35, scene.spec.height - 0.5 * fus_h - 0.25)
+    z_lo = min(1.4, max(0.30, 0.45 * scene.spec.height))
+    z_hi = max(z_lo + 0.05, min(9.0, z_max_safe))
+    if z_hi > z_max_safe:
+        z_c = z_max_safe
+    else:
+        z_c = float(rng.uniform(z_lo, z_hi))
     center_xy = np.array([cx, cy], dtype=float)
 
     fuselage = OrientedBox(
@@ -363,7 +392,7 @@ def _build_quadrotor_uav(
         role="robot_chassis", material_name="robot_chassis_metal", inward=True,
     )
 
-    if layout == "3d_tetra" and n_mics >= 4:
+    if layout == "3d_tetra" and n_mics >= 2:
         r_b = 0.5 * fus_l + offset + 0.04
         ring = _ring_xy(n_mics - 1, r_b)
         lxy = np.vstack([ring, np.array([[0.0, 0.0]])])
@@ -417,8 +446,15 @@ def _build_heavy_forklift_amr(
     W = float(rng.uniform(0.90, 1.20))
     body_h = float(rng.uniform(0.95, 1.25))
     z_clear = float(rng.uniform(0.08, 0.12))
+    room_x, room_y, room_z = scene.spec.room_dim
+    scale = min(1.0, (0.55 * min(room_x, room_y)) / max(L, W), max(0.35, (room_z - 0.35) / (z_clear + body_h + 0.55)))
+    if scale < 1.0:
+        L *= scale
+        W *= scale
+        body_h *= scale
+        z_clear = max(0.04, z_clear * scale)
     z_top = z_clear + body_h
-    mast_h = min(1.0, max(0.55, scene.spec.height - z_top - 0.45))
+    mast_h = min(1.0 * scale, max(0.20, scene.spec.height - z_top - 0.25))
     center_xy = np.array([cx, cy], dtype=float)
 
     body = OrientedBox(
@@ -516,7 +552,18 @@ def _build_tabletop_cobot(
         role="robot_turret", material_name="robot_chassis_metal", inward=True,
     )
 
-    if layout == "overhead_gantry":
+    if layout == "gantry_and_table" and n_mics >= 2:
+        n_top = max(1, n_mics // 2)
+        n_tbl = n_mics - n_top
+        lxy = np.vstack([
+            _ring_xy(n_top, 0.28),
+            _ring_xy(n_tbl, 0.32, offset_angle=np.pi / max(n_tbl, 1)),
+        ])
+        zs = np.concatenate([
+            np.full(n_top, min(scene.spec.height - 0.25, z_table + arm_h + 0.35)),
+            np.full(n_tbl, z_table + offset),
+        ])
+    elif layout == "overhead_gantry":
         lxy = _ring_xy(n_mics, 0.28)
         zs = np.full(n_mics, min(scene.spec.height - 0.25, z_table + arm_h + 0.35))
     elif layout == "pedestal_collar":

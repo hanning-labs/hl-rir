@@ -126,14 +126,79 @@ class SourceSpec:
     role: str  # "event", "noise", "ego", or custom
     position: tuple[float, float, float]
     label: str = ""
+    azimuth_rad: float | None = None
+    elevation_rad: float | None = None
+    doa_xyz: tuple[float, float, float] | None = None
+    distance_m: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "index": int(self.index),
             "role": self.role,
             "position": [round(float(v), 4) for v in self.position],
             "label": self.label or self.role,
         }
+        if self.azimuth_rad is not None and self.elevation_rad is not None:
+            out["azimuth_rad"] = round(float(self.azimuth_rad), 6)
+            out["azimuth_deg"] = round(float(np.degrees(self.azimuth_rad)), 2)
+            out["elevation_rad"] = round(float(self.elevation_rad), 6)
+            out["elevation_deg"] = round(float(np.degrees(self.elevation_rad)), 2)
+        if self.doa_xyz is not None:
+            out["doa_xyz"] = [round(float(v), 6) for v in self.doa_xyz]
+        if self.distance_m is not None:
+            out["distance_m"] = round(float(self.distance_m), 4)
+        return out
+
+
+def compute_source_doa(
+    src_pos: tuple[float, float, float] | np.ndarray,
+    mic_positions: np.ndarray,
+    yaw_rad: float = 0.0,
+) -> dict[str, Any]:
+    """Compute source Direction of Arrival (DOA) in the robot/array local frame.
+
+    Coordinate convention (right-handed, robot-centric):
+      - Origin: mic array centroid ``mean(mic_positions, axis=0)``
+      - Local +X: robot forward (world X rotated by ``yaw_rad``)
+      - Local +Y: robot left    (world Y rotated by ``yaw_rad``)
+      - Local +Z: up            (world +Z)
+      - ``azimuth_rad``   in ``[-pi, pi]``: ``atan2(y_local, x_local)``
+        (0 = forward, +pi/2 = left, -pi/2 = right, +/-pi = behind)
+      - ``elevation_rad`` in ``[-pi/2, pi/2]``: ``atan2(z_local, hypot(x_local, y_local))``
+        (+pi/2 = straight up, -pi/2 = straight down)
+      - ``xyz``: unit direction vector ``(cos(el)*cos(az), cos(el)*sin(az), sin(el))``
+    """
+    mics = np.asarray(mic_positions, dtype=float)
+    if mics.ndim == 1:
+        mics = mics[None, :]
+    centroid = np.mean(mics, axis=0)
+    delta_w = np.asarray(src_pos, dtype=float) - centroid
+    dist = float(np.linalg.norm(delta_w))
+
+    c = float(np.cos(yaw_rad))
+    s = float(np.sin(yaw_rad))
+    # Rotate world vector by -yaw_rad around +Z into robot body frame
+    x_loc = c * float(delta_w[0]) + s * float(delta_w[1])
+    y_loc = -s * float(delta_w[0]) + c * float(delta_w[1])
+    z_loc = float(delta_w[2])
+
+    horiz = float(np.hypot(x_loc, y_loc))
+    az = float(np.arctan2(y_loc, x_loc))
+    el = float(np.arctan2(z_loc, horiz))
+    if dist > 1e-12:
+        ux, uy, uz = x_loc / dist, y_loc / dist, z_loc / dist
+    else:
+        ux, uy, uz = 1.0, 0.0, 0.0
+
+    return {
+        "azimuth_rad": az,
+        "elevation_rad": el,
+        "azimuth_deg": float(np.degrees(az)),
+        "elevation_deg": float(np.degrees(el)),
+        "xyz": [ux, uy, uz],
+        "distance_m": dist,
+        "mic_centroid": [float(centroid[0]), float(centroid[1]), float(centroid[2])],
+    }
 
 
 @dataclass
@@ -153,6 +218,8 @@ class MicArraySpec:
     form_factor: str = "wheeled_amr"
     housing_filter: str = "metal_cavity"
     aperture_m: float | None = None
+    z_aperture_m: float | None = None
+    centroid: tuple[float, float, float] | None = None
     directivities: list[dict[str, Any]] | None = None
     body_parts: list[str] | None = None
 
@@ -164,6 +231,16 @@ class MicArraySpec:
             "form_factor": self.form_factor,
             "housing_filter": self.housing_filter,
             "aperture_m": round(float(self.aperture_m), 4) if self.aperture_m is not None else None,
+            "z_aperture_m": (
+                round(float(self.z_aperture_m), 4)
+                if self.z_aperture_m is not None
+                else None
+            ),
+            "centroid": (
+                [round(float(v), 4) for v in self.centroid]
+                if self.centroid is not None
+                else None
+            ),
             "directivities": list(self.directivities) if self.directivities is not None else None,
             "body_parts": list(self.body_parts) if self.body_parts is not None else None,
             "robot_center_xy": (
@@ -692,6 +769,31 @@ class EnvironmentScene:
             except Exception:
                 setattr(self.spec.acoustics, attr, None)
 
+        if self.spec.mic_array is not None:
+            mic_pts = np.asarray(self.spec.mic_array.positions, dtype=float)
+            if mic_pts.ndim == 2 and mic_pts.shape[0] > 0:
+                centroid = np.mean(mic_pts, axis=0)
+                self.spec.mic_array.centroid = (
+                    float(centroid[0]),
+                    float(centroid[1]),
+                    float(centroid[2]),
+                )
+                self.spec.mic_array.z_aperture_m = float(
+                    np.max(mic_pts[:, 2]) - np.min(mic_pts[:, 2])
+                )
+
+            yaw = float(self.spec.mic_array.yaw_rad or 0.0)
+            for src in self.spec.sources:
+                doa = compute_source_doa(src.position, mic_pts, yaw_rad=yaw)
+                src.azimuth_rad = doa["azimuth_rad"]
+                src.elevation_rad = doa["elevation_rad"]
+                src.doa_xyz = (
+                    float(doa["xyz"][0]),
+                    float(doa["xyz"][1]),
+                    float(doa["xyz"][2]),
+                )
+                src.distance_m = doa["distance_m"]
+
         if self.spec.mic_array is not None and self.spec.sources:
             ev_sources = [s for s in self.spec.sources if s.role == "event"]
             ev = ev_sources[0] if ev_sources else self.spec.sources[0]
@@ -711,13 +813,15 @@ class EnvironmentScene:
         self.populate_geometry_acoustics()
 
         if self.room.rir and len(self.room.rir) > 0 and len(self.room.rir[0]) > 0:
-            ev_idx = 0
-            noise_idx = None
+            ev_idx: int | None = None
+            noise_idx: int | None = None
             for s in self.spec.sources:
-                if s.role == "event":
+                if s.role == "event" and ev_idx is None:
                     ev_idx = s.index
-                elif s.role == "noise":
+                elif s.role == "noise" and noise_idx is None:
                     noise_idx = s.index
+            if ev_idx is None:
+                ev_idx = 0
 
             # M3 fix: measure T30 on event path only (fast & decoupled from ego_rir)
             rt60_vals = []

@@ -96,6 +96,7 @@ from hlrir.envs.schema import (
     SourceSpec,
     WallTag,
     compute_drr_db,
+    compute_source_doa,
     measure_rir_rt60,
     measure_robust_rt60,
 )
@@ -113,6 +114,7 @@ __all__ = [
     "SourceSpec",
     "WallTag",
     "compute_drr_db",
+    "compute_source_doa",
     "measure_rir_rt60",
     "measure_robust_rt60",
     # Composite room objects

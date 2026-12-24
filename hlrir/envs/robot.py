@@ -46,6 +46,7 @@ ROBOT_LAYOUTS: tuple[str, ...] = (
     "top_ring_turret",
     "perimeter_faces",
     "front_linear_bar",
+    "turret_and_perimeter",
 )
 
 DIRECTIVITY_PATTERNS: tuple[str, ...] = (
@@ -96,6 +97,7 @@ class RobotProfile:
     title: str
     n_mics_range: tuple[int, int]
     layouts: tuple[str, ...]
+    default_3d_layout: str = ""
     default_directivity: str = "omni"
     housing_filter: str = "metal_cavity"
     description: str = ""
@@ -106,7 +108,8 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         name="wheeled_amr",
         title="Wheeled AMR / Service Box",
         n_mics_range=(2, 8),
-        layouts=("top_ring_turret", "perimeter_faces", "front_linear_bar"),
+        layouts=("top_ring_turret", "perimeter_faces", "front_linear_bar", "turret_and_perimeter"),
+        default_3d_layout="turret_and_perimeter",
         default_directivity="omni",
         housing_filter="metal_cavity",
         description="Mid-height wheeled ground robot chassis (0.30-0.75 m) with optional central LiDAR turret.",
@@ -115,7 +118,8 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         name="floor_vacuum_puck",
         title="Floor Vacuum Puck",
         n_mics_range=(2, 6),
-        layouts=("top_ring",),
+        layouts=("top_ring", "top_ring_and_bumper"),
+        default_3d_layout="top_ring_and_bumper",
         default_directivity="omni",
         housing_filter="flush_boundary",
         description="Low-profile 0.09-0.13 m octagonal floor puck with suction + front brush underbody ego.",
@@ -125,6 +129,7 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         title="Humanoid Robot",
         n_mics_range=(2, 8),
         layouts=("head_binaural_ring", "head_and_chest", "forehead_linear"),
+        default_3d_layout="head_and_chest",
         default_directivity="subcardioid",
         housing_filter="metal_cavity",
         description="Bipedal legs+torso+head composite (ear-height 1.15-1.75 m) with rear torso fan + pelvis ego.",
@@ -133,7 +138,8 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         name="quadruped",
         title="Quadruped Robot Dog",
         n_mics_range=(2, 8),
-        layouts=("dorsal_perimeter", "spine_linear", "nose_cluster"),
+        layouts=("dorsal_perimeter", "spine_linear", "nose_cluster", "dorsal_and_belly"),
+        default_3d_layout="dorsal_and_belly",
         default_directivity="omni",
         housing_filter="ip67_membrane",
         description="High-clearance floating narrow body (0.32-0.55 m underbody) with 4 corner hip-actuator ego sources.",
@@ -143,6 +149,7 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         title="Tall Service / Hospital Column Bot",
         n_mics_range=(2, 8),
         layouts=("top_crown_ring", "screen_front_bar", "dual_tier_column"),
+        default_3d_layout="dual_tier_column",
         default_directivity="cardioid",
         housing_filter="metal_cavity",
         description="Tall octagonal column scatterer (0.95-1.38 m) with base drive + upper rear compute-fan ego.",
@@ -152,6 +159,7 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         title="Quadrotor / UAV Drone",
         n_mics_range=(4, 8),
         layouts=("belly_ring", "3d_tetra", "top_mast"),
+        default_3d_layout="3d_tetra",
         default_directivity="omni",
         housing_filter="foam_windscreen",
         description="3D airborne fuselage (1.4-9.0 m) with 4 arm-tip rotor ego sources.",
@@ -161,6 +169,7 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         title="Heavy Warehouse Forklift / AMR",
         n_mics_range=(4, 8),
         layouts=("overhead_guard_quad", "mast_plus_rear", "perimeter_heavy"),
+        default_3d_layout="mast_plus_rear",
         default_directivity="omni",
         housing_filter="ip67_membrane",
         description="Large counterbalance steel body + vertical mast (up to 2.2 m aperture) with traction + hydraulic ego.",
@@ -169,7 +178,8 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         name="tabletop_cobot",
         title="Tabletop Cobot / Workcell Arm",
         n_mics_range=(2, 8),
-        layouts=("workcell_table_ring", "pedestal_collar", "overhead_gantry"),
+        layouts=("workcell_table_ring", "pedestal_collar", "overhead_gantry", "gantry_and_table"),
+        default_3d_layout="gantry_and_table",
         default_directivity="omni",
         housing_filter="flush_boundary",
         description="Workcell bench + articulated base/arm with shoulder servo + wrist gripper ego.",
@@ -179,6 +189,7 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         title="Outdoor Sidewalk Delivery Rover",
         n_mics_range=(2, 8),
         layouts=("mast_crown", "mast_plus_bumper"),
+        default_3d_layout="mast_plus_bumper",
         default_directivity="cardioid",
         housing_filter="ip67_membrane",
         description="Rugged box + tall 0.75 m sensor mast decoupling outward cardioids from wheel-hub motors.",
@@ -505,6 +516,7 @@ def attach_robot_array(
     form_factor: str = "wheeled_amr",
     directivity: str | None = None,
     housing_filter: str | None = None,
+    n_events: int = 1,
 ) -> dict:
     """Attach a rotated robot chassis + N-mic array (+ sources) to an `EnvironmentScene`.
 
@@ -512,11 +524,15 @@ def attach_robot_array(
     rebuilding the C++ libroom engine so ray tracing and polygonal ISM both see
     the rotated chassis and turret.
     """
+    if n_events < 1:
+        raise ValueError(f"n_events must be >= 1, got {n_events}")
     if form_factor not in ROBOT_PROFILES:
         raise ValueError(
             f"Unknown form_factor {form_factor!r}; expected one of {ROBOT_FORM_FACTORS}"
         )
     profile = ROBOT_PROFILES[form_factor]
+    if layout == "3d":
+        layout = profile.default_3d_layout
     eff_directivity = directivity if directivity is not None else profile.default_directivity
     eff_filter = housing_filter if housing_filter is not None else profile.housing_filter
     has_dir_mics = eff_directivity not in (None, "omni")
@@ -544,6 +560,13 @@ def attach_robot_array(
         }
         fp_lwh = fp_map.get(form_factor, (0.90, 0.70, 0.80))
         z_bot = 0.015 if form_factor == "floor_vacuum_puck" else (1.35 if form_factor == "quadrotor_uav" else 0.05)
+        if form_factor == "quadrotor_uav" and z_bot + fp_lwh[2] + 0.25 > scene.spec.height:
+            z_bot = max(0.20, 0.5 * (scene.spec.height - fp_lwh[2]))
+        if form_factor == "heavy_forklift_amr":
+            room_x, room_y, room_z = scene.spec.room_dim
+            scale = min(1.0, (0.55 * min(room_x, room_y)) / max(fp_lwh[0], fp_lwh[1]), max(0.35, (room_z - 0.30) / fp_lwh[2]))
+            if scale < 1.0:
+                fp_lwh = (fp_lwh[0] * scale, fp_lwh[1] * scale, fp_lwh[2] * scale)
         if robot_center_xy is None:
             (cx, cy), yaw = sample_free_box_pose(
                 rng,
@@ -651,10 +674,23 @@ def attach_robot_array(
 
             event_src = _pick_ff_src(mic_pts)
             noise_src = _pick_ff_src(mic_pts + [event_src])
+            event_srcs: list[list[float]] = [event_src]
+            for _k in range(1, n_events):
+                try:
+                    ev_k = _pick_ff_src(mic_pts + event_srcs + [noise_src])
+                except RuntimeError:
+                    ev_k = _pick_ff_src(mic_pts)
+                event_srcs.append(ev_k)
+
             scene.room.add_source(event_src)
             scene.spec.sources.append(SourceSpec(index=len(scene.room.sources) - 1, role="event", position=tuple(event_src), label="Target event"))
             scene.room.add_source(noise_src)
             scene.spec.sources.append(SourceSpec(index=len(scene.room.sources) - 1, role="noise", position=tuple(noise_src), label="Background noise"))
+            for k, ev_k in enumerate(event_srcs[1:], start=1):
+                scene.room.add_source(ev_k)
+                scene.spec.sources.append(SourceSpec(index=len(scene.room.sources) - 1, role="event", position=tuple(ev_k), label=f"Target event {k}"))
+        else:
+            event_srcs = []
 
         for lbl, ep in ego_sources:
             scene.room.add_source(ep)
@@ -663,6 +699,7 @@ def attach_robot_array(
         scene.populate_geometry_acoustics()
         return {
             "n_mics": n_mics,
+            "n_events": len(event_srcs),
             "form_factor": form_factor,
             "array_layout": ff_meta["layout"],
             "chassis_lwh": list(ff_meta.get("chassis_lwh") or (0.0, 0.0, 0.0)),
@@ -671,6 +708,7 @@ def attach_robot_array(
             "robot_center": [round(cx, 3), round(cy, 3)],
             "mic_coords": mic_coords,
             "event_src": event_src,
+            "event_srcs": event_srcs,
             "noise_src": noise_src,
             "ego_src": ego_sources[0][1] if ego_sources else None,
             "ego_sources": ego_sources,
@@ -687,7 +725,7 @@ def attach_robot_array(
         else:
             layout = str(
                 rng.choice(
-                    list(ROBOT_LAYOUTS),
+                    ["top_ring_turret", "perimeter_faces", "front_linear_bar"],
                     p=[0.55, 0.30, 0.15],
                 )
             )
@@ -709,7 +747,7 @@ def attach_robot_array(
     turret_h: float | None = None
     ring_radius: float | None = None
     total_h = z_top + offset
-    if layout == "top_ring_turret":
+    if layout in ("top_ring_turret", "turret_and_perimeter"):
         turret_w = float(rng.uniform(0.10, min(0.16, 0.36 * min(L, W))))
         turret_h = float(rng.uniform(0.08, 0.16))
         total_h = z_top + turret_h
@@ -764,7 +802,7 @@ def attach_robot_array(
     center_xy = np.array([cx, cy], dtype=float)
 
     # 2. Optional rotated central LiDAR/camera turret + mic positions
-    if layout == "top_ring_turret":
+    if layout in ("top_ring_turret", "turret_and_perimeter"):
         assert turret_w is not None and turret_h is not None
         turret_z0 = z_top + 0.001
         turret_box = OrientedBox(
@@ -790,10 +828,24 @@ def attach_robot_array(
         min_r = max(turret_w * 0.85, turret_w * (np.sqrt(2.0) * 0.5) + 0.025)
         max_r = max(min_r + 0.01, min(L, W) * 0.44)
         ring_radius = float(rng.uniform(min_r, max_r))
-        angles = np.linspace(0.0, 2.0 * np.pi, n_mics, endpoint=False)
-        local_xy = np.stack([ring_radius * np.cos(angles), ring_radius * np.sin(angles)], axis=1)
-        world_xy = local_xy @ R.T + center_xy
-        mic_coords = np.column_stack([world_xy, np.full(n_mics, z_top + offset)])
+        if layout == "turret_and_perimeter" and n_mics >= 2:
+            n_top = max(1, n_mics // 2)
+            n_perim = n_mics - n_top
+            angles_top = np.linspace(0.0, 2.0 * np.pi, n_top, endpoint=False)
+            top_xy = np.stack([ring_radius * np.cos(angles_top), ring_radius * np.sin(angles_top)], axis=1)
+            perim_xy = sample_perimeter_points(n_perim, L, W, offset)
+            local_xy = np.vstack([top_xy, perim_xy])
+            world_xy = local_xy @ R.T + center_xy
+            zs = np.concatenate([
+                np.full(n_top, z_top + turret_h + offset),
+                np.full(n_perim, z_clear + 0.45 * body_h),
+            ])
+            mic_coords = np.column_stack([world_xy, zs])
+        else:
+            angles = np.linspace(0.0, 2.0 * np.pi, n_mics, endpoint=False)
+            local_xy = np.stack([ring_radius * np.cos(angles), ring_radius * np.sin(angles)], axis=1)
+            world_xy = local_xy @ R.T + center_xy
+            mic_coords = np.column_stack([world_xy, np.full(n_mics, z_top + offset)])
 
     elif layout == "front_linear_bar":
         mic_z = float(rng.uniform(z_clear + 0.50 * body_h, z_clear + 0.85 * body_h))
@@ -869,7 +921,7 @@ def attach_robot_array(
         housing_filter=eff_filter,
         aperture_m=round(aperture_m, 4),
         directivities=dir_meta,
-        body_parts=["robot_chassis"] + (["robot_turret"] if layout == "top_ring_turret" else []),
+        body_parts=["robot_chassis"] + (["robot_turret"] if layout in ("top_ring_turret", "turret_and_perimeter") else []),
         robot_center_xy=(cx, cy),
         yaw_rad=yaw,
         chassis_lwh=(round(L, 4), round(W, 4), round(z_top, 4)),
@@ -920,6 +972,14 @@ def attach_robot_array(
     if add_event_noise_sources:
         event_src = _pick_source(mic_pts)
         noise_src = _pick_source(mic_pts + [event_src])
+        event_srcs = [event_src]
+        for _k in range(1, n_events):
+            try:
+                ev_k = _pick_source(mic_pts + event_srcs + [noise_src])
+            except RuntimeError:
+                ev_k = _pick_source(mic_pts)
+            event_srcs.append(ev_k)
+
         scene.room.add_source(event_src)
         scene.spec.sources.append(
             SourceSpec(
@@ -938,6 +998,18 @@ def attach_robot_array(
                 label="Background noise",
             )
         )
+        for k, ev_k in enumerate(event_srcs[1:], start=1):
+            scene.room.add_source(ev_k)
+            scene.spec.sources.append(
+                SourceSpec(
+                    index=len(scene.room.sources) - 1,
+                    role="event",
+                    position=(ev_k[0], ev_k[1], ev_k[2]),
+                    label=f"Target event {k}",
+                )
+            )
+    else:
+        event_srcs = []
 
     if ego_src is not None:
         scene.room.add_source(ego_src)
@@ -954,6 +1026,7 @@ def attach_robot_array(
 
     return {
         "n_mics": n_mics,
+        "n_events": len(event_srcs),
         "array_layout": layout,
         "chassis_lwh": [round(L, 3), round(W, 3), round(z_top, 3)],
         "chassis_z_clearance": round(z_clear, 3),
@@ -964,6 +1037,7 @@ def attach_robot_array(
         "robot_center": [round(cx, 3), round(cy, 3)],
         "mic_coords": mic_coords,
         "event_src": event_src,
+        "event_srcs": event_srcs,
         "noise_src": noise_src,
         "ego_src": ego_src,
     }
