@@ -28,7 +28,9 @@ from scipy.signal import butter, iirpeak, sosfilt, tf2sos
 
 from hlrir.envs.geometry import (
     OrientedBox,
+    OrientedPrism,
     append_obstacle_to_room,
+    append_prism_to_room,
     configure_room_ray_tracing,
     rebuild_room_engine,
     rot2d,
@@ -742,25 +744,71 @@ def attach_robot_array(
     body_h = max(0.18, H - z_clear)
     z_top = z_clear + body_h
     offset = 0.015  # 1.5 cm mic proud offset outside chassis
+    gap = 0.004     # 4 mm inter-part clearance (prevents coplanar faces in libroom)
+    floor_gap = 0.003
+
+    # Realistic two-tier AMR dimensions strictly inside the (L, W, z_top) envelope
+    bumper_d = float(np.clip(0.06 * L, 0.028, 0.042))
+    wheel_w = float(min(np.clip(0.11 * W, 0.040, 0.064), max(0.025, 0.20 * W)))
+    lower_h = max(0.09, min(0.42 * body_h, 0.22))
+    z_lower_top = z_clear + lower_h
+    upper_z0 = z_lower_top + gap
+    upper_h = max(0.08, z_top - upper_z0)
+
+    base_l = max(0.18, L - bumper_d - gap)
+    base_cx = -0.5 * (bumper_d + gap)
+    base_w = max(0.12, W - 2.0 * (wheel_w + gap))
+
+    wheel_h = max(0.04, min(max(0.10, 0.22 * L), z_lower_top - floor_gap - 0.012))
+    wheel_l = min(0.17, max(0.08, 1.08 * wheel_h), max(0.06, 0.36 * base_l))
+    wheel_x = min(0.28 * base_l, max(0.02, 0.5 * base_l - 0.5 * wheel_l - 0.015))
+    wheel_y = 0.5 * base_w + gap + 0.5 * wheel_w
+    wheel_cz = floor_gap + 0.5 * wheel_h
+
+    bumper_w = min(W * 0.88, base_w + 1.1 * wheel_w)
+    bumper_h = max(0.055, min(0.68 * lower_h, 0.12))
+    bumper_cx = 0.5 * L - 0.5 * bumper_d
+    bumper_cz = z_clear + 0.5 * bumper_h
+
+    upper_l = 0.88 * L
+    upper_w = 0.94 * W
+    upper_cx = -0.025 * L
+    upper_cz = upper_z0 + 0.5 * upper_h
+
+    bar_span = min(upper_w * 0.82, max(0.04 * (n_mics - 1), 0.12))
+    visor_d = 0.018
+    visor_w = (
+        min(upper_w * 0.88, max(0.56 * upper_w, bar_span + 0.03))
+        if layout == "front_linear_bar"
+        else 0.56 * upper_w
+    )
+    visor_h = min(0.085, 0.40 * upper_h)
+    visor_cx = upper_cx + 0.5 * upper_l + gap + 0.5 * visor_d
+    visor_cz = upper_z0 + 0.62 * upper_h
+    visor_x_front = visor_cx + 0.5 * visor_d
 
     turret_w: float | None = None
     turret_h: float | None = None
     ring_radius: float | None = None
     total_h = z_top + offset
     if layout in ("top_ring_turret", "turret_and_perimeter"):
-        turret_w = float(rng.uniform(0.10, min(0.16, 0.36 * min(L, W))))
-        turret_h = float(rng.uniform(0.08, 0.16))
-        total_h = z_top + turret_h
+        tw_hi = min(0.15, 0.34 * min(upper_l, upper_w))
+        tw_lo = min(0.10, max(0.06, tw_hi - 0.01))
+        turret_w = float(rng.uniform(tw_lo, max(tw_lo + 1e-4, tw_hi)))
+        th_hi = min(0.16, max(0.10, 0.26 * body_h))
+        th_lo = min(0.09, max(0.06, th_hi - 0.01))
+        turret_h = float(rng.uniform(th_lo, max(th_lo + 1e-4, th_hi)))
+        total_h = z_top + gap + turret_h + offset
 
     # Exact yaw-aware polygon & obstacle containment (H4 fix)
-    fp_lwh = (L + 2.0 * offset, W + 2.0 * offset, total_h - z_clear)
+    fp_lwh = (L + 2.0 * offset, W + 2.0 * offset, total_h - floor_gap)
     if robot_center_xy is None:
         (cx, cy), yaw = sample_free_box_pose(
             rng,
             scene.spec.footprint_xy,
             scene.spec.height,
             fp_lwh,
-            z_bottom=z_clear,
+            z_bottom=floor_gap,
             obstacles=scene.spec.obstacles,
             wall_margin=max(0.20, min(wall_margin, 0.35)),
             obstacle_margin=0.20,
@@ -776,98 +824,184 @@ def attach_robot_array(
         scattering=(0.15, 0.35),
         jitter=0.10,
     )
-
-    # 1. Rotated main robot chassis box (closed 6 faces, inward air-outward normals: C1, C2, C3)
-    chassis_box = OrientedBox(
-        name="robot_chassis",
-        kind="robot_chassis",
-        center=(cx, cy, z_clear + 0.5 * body_h),
-        size=(L, W, body_h),
-        yaw_rad=yaw,
-        material_name="robot_chassis_metal",
+    rubber_mat = make_material(
+        "robot_rubber_tire",
+        rng,
+        scattering=(0.25, 0.45),
+        jitter=0.10,
     )
-    append_obstacle_to_room(
-        scene.room,
-        chassis_box,
-        chassis_mat,
-        scene.spec.wall_tags,
-        scene.spec.obstacles,
-        role="robot_chassis",
-        material_name="robot_chassis_metal",
-        inward=True,
-        skip_bottom=False,
+    visor_mat = make_material(
+        "laminate_countertop",
+        rng,
+        scattering=(0.10, 0.22),
+        jitter=0.08,
     )
 
     R = rot2d(yaw)
     center_xy = np.array([cx, cy], dtype=float)
 
-    # 2. Optional rotated central LiDAR/camera turret + mic positions
-    if layout in ("top_ring_turret", "turret_and_perimeter"):
-        assert turret_w is not None and turret_h is not None
-        turret_z0 = z_top + 0.001
-        turret_box = OrientedBox(
-            name="robot_turret",
-            kind="robot_turret",
-            center=(cx, cy, turret_z0 + 0.5 * turret_h),
-            size=(turret_w, turret_w, turret_h),
+    def _world_pt(lx: float, ly: float) -> tuple[float, float]:
+        wxy = np.array([lx, ly], dtype=float) @ R.T + center_xy
+        return float(wxy[0]), float(wxy[1])
+
+    body_parts: list[str] = []
+
+    def _add_box_part(
+        name: str,
+        lx: float,
+        ly: float,
+        lz: float,
+        size: tuple[float, float, float],
+        *,
+        kind: str,
+        role: str,
+        mat: pra.Material,
+        mat_name: str,
+    ) -> None:
+        wx, wy = _world_pt(lx, ly)
+        box = OrientedBox(
+            name=name,
+            kind=kind,
+            center=(wx, wy, lz),
+            size=size,
             yaw_rad=yaw,
-            material_name="robot_chassis_metal",
+            material_name=mat_name,
         )
         append_obstacle_to_room(
             scene.room,
-            turret_box,
-            chassis_mat,
+            box,
+            mat,
             scene.spec.wall_tags,
             scene.spec.obstacles,
-            role="robot_turret",
-            material_name="robot_chassis_metal",
+            role=role,
+            material_name=mat_name,
             inward=True,
             skip_bottom=False,
         )
-        # L3 fix: generous turret corner clearance (>= 0.85 * turret_w and >= half_diag + 2.5 cm)
-        min_r = max(turret_w * 0.85, turret_w * (np.sqrt(2.0) * 0.5) + 0.025)
-        max_r = max(min_r + 0.01, min(L, W) * 0.44)
+        body_parts.append(name)
+
+    # 1. Stepped two-tier AMR body, 4 outboard rubber wheels, front bumper, and sensor visor
+    _add_box_part(
+        "robot_chassis", base_cx, 0.0, z_clear + 0.5 * lower_h, (base_l, base_w, lower_h),
+        kind="robot_chassis", role="robot_chassis", mat=chassis_mat, mat_name="robot_chassis_metal",
+    )
+    _add_box_part(
+        "robot_upper_body", upper_cx, 0.0, upper_cz, (upper_l, upper_w, upper_h),
+        kind="robot_chassis", role="robot_chassis", mat=chassis_mat, mat_name="robot_chassis_metal",
+    )
+    _add_box_part(
+        "robot_bumper_front", bumper_cx, 0.0, bumper_cz, (bumper_d, bumper_w, bumper_h),
+        kind="robot_chassis", role="robot_chassis", mat=rubber_mat, mat_name="robot_rubber_tire",
+    )
+    for w_name, wx_loc, wy_loc in (
+        ("robot_wheel_fl", base_cx + wheel_x, wheel_y),
+        ("robot_wheel_fr", base_cx + wheel_x, -wheel_y),
+        ("robot_wheel_rl", base_cx - wheel_x, wheel_y),
+        ("robot_wheel_rr", base_cx - wheel_x, -wheel_y),
+    ):
+        _add_box_part(
+            w_name, wx_loc, wy_loc, wheel_cz, (wheel_l, wheel_w, wheel_h),
+            kind="robot_chassis", role="robot_chassis", mat=rubber_mat, mat_name="robot_rubber_tire",
+        )
+    _add_box_part(
+        "robot_sensor_visor", visor_cx, 0.0, visor_cz, (visor_d, visor_w, visor_h),
+        kind="robot_turret", role="robot_turret", mat=visor_mat, mat_name="laminate_countertop",
+    )
+
+    lower_belt_z = upper_z0 + 0.30 * upper_h
+
+    # 2. Optional cylindrical (8-sided) LiDAR turret on riser neck + mic positions
+    if layout in ("top_ring_turret", "turret_and_perimeter"):
+        assert turret_w is not None and turret_h is not None
+        turret_r = 0.5 * turret_w
+        neck_z0 = z_top + gap
+        neck_h = max(0.028, 0.36 * turret_h)
+        neck_r = 0.58 * turret_r
+        head_z0 = neck_z0 + neck_h + gap
+        head_h = max(0.040, turret_h - neck_h - gap)
+        head_z1 = head_z0 + head_h
+
+        t_wx, t_wy = _world_pt(upper_cx, 0.0)
+        for p_name, p_r, p_h, p_cz in (
+            ("robot_turret_neck", neck_r, neck_h, neck_z0 + 0.5 * neck_h),
+            ("robot_turret", turret_r, head_h, head_z0 + 0.5 * head_h),
+        ):
+            prism = OrientedPrism(
+                name=p_name,
+                kind="robot_turret",
+                center=(t_wx, t_wy, p_cz),
+                radius=p_r,
+                height=p_h,
+                n_sides=8,
+                yaw_rad=yaw,
+                material_name="robot_chassis_metal",
+            )
+            append_prism_to_room(
+                scene.room,
+                prism,
+                chassis_mat,
+                scene.spec.wall_tags,
+                scene.spec.obstacles,
+                role="robot_turret",
+                material_name="robot_chassis_metal",
+                inward=True,
+                skip_bottom=False,
+            )
+            body_parts.append(p_name)
+
+        # L3 fix: generous turret clearance (>= 0.85 * turret_w and >= turret_r + 4.5 cm)
+        min_r = max(turret_w * 0.85, turret_r + 0.045)
+        max_r = max(min_r + 0.008, min(upper_l, upper_w) * 0.43)
         ring_radius = float(rng.uniform(min_r, max_r))
         if layout == "turret_and_perimeter" and n_mics >= 2:
             n_top = max(1, n_mics // 2)
             n_perim = n_mics - n_top
             angles_top = np.linspace(0.0, 2.0 * np.pi, n_top, endpoint=False)
-            top_xy = np.stack([ring_radius * np.cos(angles_top), ring_radius * np.sin(angles_top)], axis=1)
-            perim_xy = sample_perimeter_points(n_perim, L, W, offset)
+            crown_r = 0.78 * turret_r
+            top_xy = np.stack(
+                [upper_cx + crown_r * np.cos(angles_top), crown_r * np.sin(angles_top)],
+                axis=1,
+            )
+            perim_xy = sample_perimeter_points(n_perim, upper_l, upper_w, offset)
+            perim_xy[:, 0] += upper_cx
             local_xy = np.vstack([top_xy, perim_xy])
             world_xy = local_xy @ R.T + center_xy
             zs = np.concatenate([
-                np.full(n_top, z_top + turret_h + offset),
-                np.full(n_perim, z_clear + 0.45 * body_h),
+                np.full(n_top, head_z1 + offset),
+                np.full(n_perim, lower_belt_z),
             ])
             mic_coords = np.column_stack([world_xy, zs])
         else:
             angles = np.linspace(0.0, 2.0 * np.pi, n_mics, endpoint=False)
-            local_xy = np.stack([ring_radius * np.cos(angles), ring_radius * np.sin(angles)], axis=1)
+            local_xy = np.stack(
+                [upper_cx + ring_radius * np.cos(angles), ring_radius * np.sin(angles)],
+                axis=1,
+            )
             world_xy = local_xy @ R.T + center_xy
             mic_coords = np.column_stack([world_xy, np.full(n_mics, z_top + offset)])
 
     elif layout == "front_linear_bar":
-        mic_z = float(rng.uniform(z_clear + 0.50 * body_h, z_clear + 0.85 * body_h))
-        span = min(W * 0.85, max(0.04 * (n_mics - 1), 0.12))
-        y_offsets = np.array([0.0]) if n_mics == 1 else np.linspace(-span / 2.0, span / 2.0, n_mics)
-        local_xy = np.column_stack([np.full(n_mics, L / 2.0 + offset), y_offsets])
+        y_offsets = np.array([0.0]) if n_mics == 1 else np.linspace(-0.5 * bar_span, 0.5 * bar_span, n_mics)
+        local_xy = np.column_stack([np.full(n_mics, visor_x_front + offset), y_offsets])
         world_xy = local_xy @ R.T + center_xy
-        mic_coords = np.column_stack([world_xy, np.full(n_mics, mic_z)])
+        mic_coords = np.column_stack([world_xy, np.full(n_mics, visor_cz)])
 
     else:  # perimeter_faces
-        mic_z = float(rng.uniform(z_clear + 0.50 * body_h, z_clear + 0.85 * body_h))
-        local_xy = sample_perimeter_points(n_mics, L, W, offset)
+        local_xy = sample_perimeter_points(n_mics, upper_l, upper_w, offset)
+        local_xy[:, 0] += upper_cx
         world_xy = local_xy @ R.T + center_xy
-        mic_coords = np.column_stack([world_xy, np.full(n_mics, mic_z)])
+        mic_coords = np.column_stack([world_xy, np.full(n_mics, lower_belt_z)])
 
     # Pre-sample ego source so configure_room_ray_tracing can enforce r_recv <= 0.70 * d_ego
     ego_src: list[float] | None = None
     min_mic_ego_dist: float | None = None
     if add_ego_source:
-        # C3 fix: motor/drive ego-noise radiates from open underbody gap!
+        # C3 fix: motor/drive ego-noise radiates from open underbody channel between wheels
         ego_local_xy = np.array(
-            [rng.uniform(-0.25 * L, 0.25 * L), rng.uniform(-0.25 * W, 0.25 * W)],
+            [
+                base_cx + rng.uniform(-0.22 * base_l, 0.22 * base_l),
+                rng.uniform(-0.28 * base_w, 0.28 * base_w),
+            ],
             dtype=float,
         )
         ego_world_xy = ego_local_xy @ R.T + center_xy
@@ -921,7 +1055,7 @@ def attach_robot_array(
         housing_filter=eff_filter,
         aperture_m=round(aperture_m, 4),
         directivities=dir_meta,
-        body_parts=["robot_chassis"] + (["robot_turret"] if layout in ("top_ring_turret", "turret_and_perimeter") else []),
+        body_parts=body_parts,
         robot_center_xy=(cx, cy),
         yaw_rad=yaw,
         chassis_lwh=(round(L, 4), round(W, 4), round(z_top, 4)),
