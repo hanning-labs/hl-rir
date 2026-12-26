@@ -152,6 +152,14 @@ def assert_scene_geometry_valid(
                     )
 
     # 4. All microphones strictly inside room polygon, room.is_inside, and outside all obstacles
+    def _obs_contains(obs, box: OrientedBox, pt: np.ndarray) -> bool:
+        if len(obs.wall_indices) == 10:
+            loc = box.world_to_local(pt)
+            r = 0.5 * box.size[0] - 1e-4
+            hz = 0.5 * box.size[2] - 1e-4
+            return abs(loc[2]) <= hz and float(np.hypot(loc[0], loc[1])) <= r
+        return box.contains_point(pt, pad=-1e-4)
+
     tc.assertIsNotNone(spec.mic_array)
     mic_pts = spec.mic_array.positions
     for m_i, mp in enumerate(mic_pts):
@@ -162,9 +170,9 @@ def assert_scene_geometry_valid(
         )
         tc.assertTrue(0.0 < mp[2] < spec.height)
         tc.assertTrue(room.is_inside(mp), f"{spec.env_name}: mic {m_i} failed room.is_inside")
-        for b in boxes:
+        for obs, b in zip(spec.obstacles, boxes):
             tc.assertFalse(
-                b.contains_point(mp, pad=-1e-4),
+                _obs_contains(obs, b, mp),
                 f"{spec.env_name}: mic {m_i} inside obstacle {b.name}",
             )
 
@@ -179,9 +187,9 @@ def assert_scene_geometry_valid(
         )
         tc.assertTrue(0.0 < sp[2] < spec.height)
         tc.assertTrue(room.is_inside(sp), f"{spec.env_name}: source {src.role} failed room.is_inside")
-        for b in boxes:
+        for obs, b in zip(spec.obstacles, boxes):
             tc.assertFalse(
-                b.contains_point(sp, pad=-1e-4),
+                _obs_contains(obs, b, sp),
                 f"{spec.env_name}: source {src.role} inside obstacle {b.name}",
             )
         if src.role in ("event", "noise"):

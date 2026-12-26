@@ -20,6 +20,7 @@ from hlrir.envs.geometry import (
     append_prism_to_room,
     rot2d,
 )
+from hlrir.envs.materials import make_material
 from hlrir.envs.schema import EnvironmentScene
 
 # Return type: (mic_coords (N,3), ego_sources [(label, [x,y,z]), ...], meta dict)
@@ -52,24 +53,118 @@ def _build_floor_vacuum_puck(
     z_clear = float(rng.uniform(0.015, 0.025))
     z_top = z_clear + body_h
     center_xy = np.array([cx, cy], dtype=float)
+    gap = 0.004
+    floor_gap = 0.003
 
-    prism = OrientedPrism(
+    # Rotate octagonal prisms by pi/8 so a flat face aligns cleanly with +X forward
+    prism_yaw = yaw + float(np.pi / 8.0)
+    cos_oct = float(np.cos(np.pi / 8.0))
+
+    # Two-tier chamfered octagonal drum (rubber bumper base + slightly inset top deck)
+    lower_h = 0.68 * body_h
+    z_lower_top = z_clear + lower_h
+    deck_z0 = z_lower_top + gap
+    deck_h = max(0.016, z_top - deck_z0)
+    deck_r = 0.90 * radius
+
+    rubber_mat = make_material(
+        "robot_rubber_tire", rng, scattering=(0.25, 0.45), jitter=0.10
+    )
+    visor_mat = make_material(
+        "laminate_countertop", rng, scattering=(0.10, 0.22), jitter=0.08
+    )
+
+    lower_drum = OrientedPrism(
         name="robot_chassis",
         kind="robot_chassis",
-        center=(cx, cy, z_clear + 0.5 * body_h),
+        center=(cx, cy, z_clear + 0.5 * lower_h),
         radius=radius,
-        height=body_h,
+        height=lower_h,
         n_sides=8,
-        yaw_rad=yaw,
+        yaw_rad=prism_yaw,
+        material_name="robot_rubber_tire",
+    )
+    append_prism_to_room(
+        scene.room, lower_drum, rubber_mat, scene.spec.wall_tags, scene.spec.obstacles,
+        role="robot_chassis", material_name="robot_rubber_tire", inward=True,
+    )
+
+    top_deck = OrientedPrism(
+        name="robot_top_deck",
+        kind="robot_chassis",
+        center=(cx, cy, deck_z0 + 0.5 * deck_h),
+        radius=deck_r,
+        height=deck_h,
+        n_sides=8,
+        yaw_rad=prism_yaw,
         material_name="robot_chassis_metal",
     )
     append_prism_to_room(
-        scene.room, prism, chassis_mat, scene.spec.wall_tags, scene.spec.obstacles,
+        scene.room, top_deck, chassis_mat, scene.spec.wall_tags, scene.spec.obstacles,
         role="robot_chassis", material_name="robot_chassis_metal", inward=True,
     )
-    body_parts = ["robot_chassis"]
 
-    ring_r = float(rng.uniform(0.06, max(0.075, radius * 0.68)))
+    # Front obstacle-avoidance camera housing seated on the +X step ledge
+    x_deck_front = deck_r * cos_oct
+    x_lower_front = radius * cos_oct
+    cam_d = min(0.016, max(0.010, (x_lower_front - x_deck_front) - gap))
+    cam_w = 0.42 * radius
+    cam_h = deck_h
+    cam_cx_loc = x_deck_front + gap + 0.5 * cam_d
+    cam_xy = _to_world(np.array([[cam_cx_loc, 0.0]], dtype=float), yaw, center_xy)[0]
+    front_cam = OrientedBox(
+        name="robot_front_camera",
+        kind="robot_turret",
+        center=(float(cam_xy[0]), float(cam_xy[1]), deck_z0 + 0.5 * cam_h),
+        size=(cam_d, cam_w, cam_h),
+        yaw_rad=yaw,
+        material_name="laminate_countertop",
+    )
+    append_obstacle_to_room(
+        scene.room, front_cam, visor_mat, scene.spec.wall_tags, scene.spec.obstacles,
+        role="robot_turret", material_name="laminate_countertop", inward=True,
+    )
+
+    # Underbody L/R drive wheels + front swivel caster (strictly clear of ego sources)
+    wheel_h = max(0.008, z_clear - floor_gap - 0.003)
+    wheel_cz = floor_gap + 0.5 * wheel_h
+    wheel_l = 0.34 * radius
+    wheel_w = 0.14 * radius
+    wheel_x = -0.06 * radius
+    wheel_y = 0.66 * radius
+    caster_s = 0.14 * radius
+    caster_x = 0.80 * radius
+
+    wheel_defs = (
+        ("robot_wheel_l", (wheel_x, wheel_y), (wheel_l, wheel_w, wheel_h)),
+        ("robot_wheel_r", (wheel_x, -wheel_y), (wheel_l, wheel_w, wheel_h)),
+        ("robot_caster", (caster_x, 0.0), (caster_s, caster_s, wheel_h)),
+    )
+    for w_name, (wx_loc, wy_loc), w_size in wheel_defs:
+        w_xy = _to_world(np.array([[wx_loc, wy_loc]], dtype=float), yaw, center_xy)[0]
+        w_box = OrientedBox(
+            name=w_name,
+            kind="robot_chassis",
+            center=(float(w_xy[0]), float(w_xy[1]), wheel_cz),
+            size=w_size,
+            yaw_rad=yaw,
+            material_name="robot_rubber_tire",
+        )
+        append_obstacle_to_room(
+            scene.room, w_box, rubber_mat, scene.spec.wall_tags, scene.spec.obstacles,
+            role="robot_chassis", material_name="robot_rubber_tire", inward=True,
+        )
+
+    body_parts = [
+        "robot_chassis",
+        "robot_top_deck",
+        "robot_front_camera",
+        "robot_wheel_l",
+        "robot_wheel_r",
+        "robot_caster",
+    ]
+
+    ring_r = float(rng.uniform(0.06, max(0.075, deck_r * 0.76)))
     if layout == "top_ring_and_bumper" and n_mics >= 2:
         n_top = max(1, n_mics // 2)
         n_bump = n_mics - n_top
@@ -79,7 +174,7 @@ def _build_floor_vacuum_puck(
         world_xy = _to_world(local_xy, yaw, center_xy)
         zs = np.concatenate([
             np.full(n_top, z_top + offset),
-            np.full(n_bump, z_clear + 0.35 * body_h),
+            np.full(n_bump, z_clear + 0.35 * lower_h),
         ])
         mic_coords = np.column_stack([world_xy, zs])
     else:
@@ -101,8 +196,8 @@ def _build_floor_vacuum_puck(
         "chassis_lwh": (round(diam, 4), round(diam, 4), round(z_top, 4)),
         "chassis_z_clearance": round(z_clear, 4),
         "min_chassis_dim": diam,
-        "fp_lwh": (diam + 2.0 * offset, diam + 2.0 * offset, z_top + offset - z_clear),
-        "z_bottom": z_clear,
+        "fp_lwh": (diam + 2.0 * offset, diam + 2.0 * offset, z_top + offset - floor_gap),
+        "z_bottom": floor_gap,
         "ring_radius": round(ring_r, 4),
         "body_parts": body_parts,
     }
