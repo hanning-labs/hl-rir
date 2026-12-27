@@ -314,10 +314,10 @@ def add_synth_args(parser: argparse.ArgumentParser) -> None:
         "--form_factors",
         dest="form_factors",
         type=str,
-        default="wheeled_amr",
+        default="unitree_g1",
         help=(
-            "Comma-separated robot form factors or 'all' "
-            f"(available: {', '.join(ROBOT_FORM_FACTORS)}; default: wheeled_amr)"
+            "Comma-separated built-in robot models, STL/MJCF paths, or 'all' "
+            f"(built-in: {', '.join(ROBOT_FORM_FACTORS)}; default: unitree_g1)"
         ),
     )
     parser.add_argument(
@@ -526,7 +526,7 @@ def generate_robot_task(task):
         layout = None
     else:
         rid, idx, fs, out_dir, base_seed, envs = task
-        form_factors = ("wheeled_amr",)
+        form_factors = ("unitree_g1",)
         n_mics_choices = None
         n_events = 1
         layout = None
@@ -538,13 +538,13 @@ def generate_robot_task(task):
 
     env = str(rng.choice(list(envs)))
     form_factor = str(rng.choice(list(form_factors)))
-    profile = ROBOT_PROFILES[form_factor]
+    profile = ROBOT_PROFILES.get(form_factor)
     if n_mics_choices is not None:
         choices = parse_n_mics_spec(n_mics_choices)
         assert choices is not None
         n_mics = int(choices[0]) if len(choices) == 1 else int(rng.choice(choices))
     else:
-        lo_m, hi_m = profile.n_mics_range
+        lo_m, hi_m = profile.n_mics_range if profile is not None else (2, 8)
         n_mics = int(rng.integers(lo_m, hi_m + 1))
 
     scene = build_scene(
@@ -949,7 +949,7 @@ def add_robot_args(parser: argparse.ArgumentParser) -> None:
             "Mic-array layout override (default: '3d', which automatically uses each "
             "form factor's 3D vertical-aperture layout for azimuth + elevation). "
             "Pass 'random' to sample from all layouts (including planar), or a "
-            "specific layout name (e.g. 'turret_and_perimeter', '3d_tetra')."
+            "specific layout name (e.g. 'head_and_chest', 'head_ring', 'perimeter')."
         ),
     )
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
@@ -979,9 +979,12 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
         form_factors = ROBOT_FORM_FACTORS
     else:
         form_factors = tuple(x.strip() for x in ff_raw.split(",") if x.strip())
-        bad_ff = [x for x in form_factors if x not in ROBOT_PROFILES]
+        bad_ff = [
+            x for x in form_factors
+            if x not in ROBOT_PROFILES and not os.path.exists(os.path.expanduser(x))
+        ]
         if bad_ff:
-            _err(f"unknown form_factors: {bad_ff} (available: {list(ROBOT_FORM_FACTORS)})")
+            _err(f"unknown robot models or missing STL/MJCF paths: {bad_ff} (built-in: {list(ROBOT_FORM_FACTORS)})")
     if args.rooms <= 0:
         _err("--rooms must be > 0")
     n_events = int(getattr(args, "n_events", 1))

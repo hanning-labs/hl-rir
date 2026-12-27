@@ -380,9 +380,9 @@ def run_tests() -> None:
         from hlrir.envs import build_scene
 
         for env_name, robot, layout, n_mics in (
-            ("l_shaped_apartment", True, "top_ring_turret", 4),
-            ("warehouse_aisles", True, "perimeter_faces", 4),
-            ("urban_street_canyon", True, "front_linear_bar", 4),
+            ("l_shaped_apartment", True, "head_ring", 4),
+            ("warehouse_aisles", True, "perimeter", 4),
+            ("urban_street_canyon", True, "front_linear", 4),
             ("stairwell_atrium", False, None, None),
         ):
             sc_env = build_scene(env_name, seed=42, fs=16000, robot=robot, n_mics=n_mics, layout=layout, compute_rir=True)

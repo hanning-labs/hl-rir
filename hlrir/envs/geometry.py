@@ -831,6 +831,109 @@ def append_prism_to_room(
     return spec
 
 
+def append_mesh_to_room(
+    room: pra.Room,
+    name: str,
+    triangles: np.ndarray,
+    material: pra.Material,
+    wall_tags: list[WallTag],
+    obstacles: list[ObstacleSpec],
+    *,
+    kind: str = "robot_chassis",
+    role: str = "robot_chassis",
+    material_name: str = "robot_chassis_metal",
+    yaw_rad: float = 0.0,
+    center_override: tuple[float, float, float] | None = None,
+    size_override: tuple[float, float, float] | None = None,
+    object_id: str | None = None,
+) -> ObstacleSpec:
+    """Append a closed inward-normal `(T, 3, 3)` triangle mesh directly to `room.walls`.
+
+    Resamples `material` safely, tags every triangle wall with `obstacle_name=name`,
+    and records an `ObstacleSpec` with the yaw-aligned bounding box and exact enclosed
+    volume (`volume_m3`).
+    """
+    tris = np.asarray(triangles, dtype=np.float64)
+    if tris.ndim != 3 or tris.shape[1:] != (3, 3) or len(tris) == 0:
+        raise ValueError(f"Expected non-empty (T, 3, 3) triangles for {name!r}, got {tris.shape}")
+
+    if room.is_multi_band:
+        safe_resample_material(material, room.octave_bands, is_open=False)
+
+    abs_c = material.energy_absorption["coeffs"]
+    scat_c = material.scattering["coeffs"]
+    start_idx = len(room.walls)
+    for t_i, tri in enumerate(tris):
+        room.walls.append(
+            pra.wall_factory(tri.T, abs_c, scat_c, name=f"{name}_tri_{t_i}")
+        )
+    wall_indices = list(range(start_idx, len(room.walls)))
+
+    mean_abs = material_mean_absorption(material)
+    mean_scat = material_mean_scattering(material)
+    for wi in wall_indices:
+        wall_tags.append(
+            WallTag(
+                wall_index=wi,
+                wall_name=str(room.walls[wi].name),
+                role=role,
+                material_name=str(material_name),
+                mean_absorption=mean_abs,
+                mean_scattering=mean_scat,
+                obstacle_name=name,
+                is_open=False,
+            )
+        )
+
+    verts = tris.reshape(-1, 3)
+    if center_override is not None and size_override is not None:
+        ctr = tuple(float(v) for v in center_override)
+        sz = tuple(float(v) for v in size_override)
+    else:
+        # Compute tight yaw-aligned OBB in the obstacle's yaw frame
+        R_inv = rot2d(-yaw_rad)
+        xy_rot = verts[:, :2] @ R_inv.T
+        lo_xy, hi_xy = np.min(xy_rot, axis=0), np.max(xy_rot, axis=0)
+        z_lo, z_hi = float(np.min(verts[:, 2])), float(np.max(verts[:, 2]))
+        ctr_xy_rot = 0.5 * (lo_xy + hi_xy)
+        ctr_xy_w = ctr_xy_rot @ rot2d(yaw_rad).T
+        ctr = (float(ctr_xy_w[0]), float(ctr_xy_w[1]), 0.5 * (z_lo + z_hi))
+        sz = (
+            max(1e-4, float(hi_xy[0] - lo_xy[0])),
+            max(1e-4, float(hi_xy[1] - lo_xy[1])),
+            max(1e-4, float(z_hi - z_lo)),
+        )
+
+    obb = OrientedBox(
+        name=name,
+        kind=kind,
+        center=ctr,
+        size=sz,
+        yaw_rad=float(yaw_rad),
+        material_name=str(material_name),
+    )
+    v0, v1, v2 = tris[:, 0], tris[:, 1], tris[:, 2]
+    vol_m3 = abs(float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))))) / 6.0
+
+    spec = ObstacleSpec(
+        name=name,
+        kind=kind,
+        center=ctr,
+        size=sz,
+        yaw_rad=float(yaw_rad),
+        material_name=str(material_name),
+        mean_absorption=mean_abs,
+        mean_scattering=mean_scat,
+        wall_indices=wall_indices,
+        footprint_xy=obb.footprint_xy.copy(),
+        z_range=(float(np.min(verts[:, 2])), float(np.max(verts[:, 2]))),
+        object_id=object_id,
+        volume_m3=vol_m3,
+    )
+    obstacles.append(spec)
+    return spec
+
+
 # ---------------------------------------------------------------------------
 # Obstacle- & polygon-aware free-space placement
 # ---------------------------------------------------------------------------

@@ -10,6 +10,7 @@ physically accurate robot N-mic array overlay.
 from hlrir.envs.geometry import (
     OrientedBox,
     OrientedPrism,
+    append_mesh_to_room,
     append_obstacle_to_room,
     append_prism_to_room,
     build_extruded_room,
@@ -68,6 +69,7 @@ from hlrir.envs.registry import (
     list_envs,
 )
 from hlrir.envs.robot import (
+    DEFAULT_ROBOT_MODEL,
     DIRECTIVITY_PATTERNS,
     HOUSING_FILTER_PRESETS,
     ROBOT_FORM_FACTORS,
@@ -84,6 +86,18 @@ from hlrir.envs.robot import (
     sample_housing_filter,
     sample_perimeter_points,
 )
+from hlrir.envs.stl_robot import (
+    ACOUSTIC_MESH_MODES,
+    BUILTIN_ROBOT_ASSETS,
+    MeshPart,
+    RobotMeshAsset,
+    list_builtin_robots,
+    load_mesh_file,
+    load_mjcf_robot,
+    load_obj,
+    load_robot_mesh,
+    load_stl,
+)
 from hlrir.envs.schema import (
     AcousticStats,
     EnvInfo,
@@ -92,6 +106,7 @@ from hlrir.envs.schema import (
     ObjectSpec,
     ObstacleSpec,
     PlacementHints,
+    RobotMeshSpec,
     SceneSpec,
     SourceSpec,
     WallTag,
@@ -171,10 +186,27 @@ __all__ = [
     "sample_free_box_pose",
     "sample_free_point",
     "signed_distance_to_polygon_2d",
-    # Robot & DSP
+    # Robot & STL / DSP
+    "ACOUSTIC_MESH_MODES",
+    "BUILTIN_ROBOT_ASSETS",
+    "DEFAULT_ROBOT_MODEL",
+    "ROBOT_FORM_FACTORS",
     "ROBOT_LAYOUTS",
+    "ROBOT_PROFILES",
     "CavityFilterSpec",
+    "HousingFilterSpec",
+    "MeshPart",
+    "RobotMeshAsset",
+    "RobotMeshSpec",
+    "RobotProfile",
+    "append_mesh_to_room",
     "attach_robot_array",
+    "list_builtin_robots",
+    "load_mesh_file",
+    "load_mjcf_robot",
+    "load_obj",
+    "load_robot_mesh",
+    "load_stl",
     "process_mono_rir",
     "process_n_ch_rir",
     "sample_cavity_filter",

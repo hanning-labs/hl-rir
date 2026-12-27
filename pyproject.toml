@@ -60,3 +60,6 @@ Issues = "https://github.com/hanning-labs/hl-rir/issues"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["hlrir*"]
+
+[tool.setuptools.package-data]
+hlrir = ["assets/**/*"]

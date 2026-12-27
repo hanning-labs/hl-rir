@@ -43,42 +43,42 @@ from hlrir.viz import (
 # (env_name, seed, robot, layout, n_mics, wf_duration_s, preview_frac, sheet_desc, wf_desc)
 ALL_ENV_DEMOS: tuple[tuple[str, int, bool, str | None, int | None, float, float, str, str], ...] = (
     (
-        "l_shaped_apartment", 101, True, "top_ring_turret", 6, 0.055, 0.42,
+        "l_shaped_apartment", 101, True, "head_and_chest", 6, 0.055, 0.42,
         "Non-convex coupled rooms + doorway partition + 6-mic top-ring robot",
         "Wavefront shoots through open doorway into study wing synced with 6-mic RIR & EDC.",
     ),
     (
-        "domestic_kitchen", 707, True, "top_ring_turret", 4, 0.036, 0.34,
+        "domestic_kitchen", 707, True, "head_ring", 4, 0.036, 0.34,
         "Hard reflective tiled kitchen with L-counter, fridge block & central island",
         "Dense early wavefront wraps tightly around kitchen island & cabinetry.",
     ),
     (
-        "hospital_corridor", 606, True, "perimeter_faces", 4, 0.095, 0.38,
+        "hospital_corridor", 606, True, "perimeter", 4, 0.095, 0.38,
         "Non-convex T-junction hospital corridor + nurse alcove & medical carts",
         "Wavefront turns the T-junction corner past nurse alcove & carts (around-the-corner NLOS).",
     ),
     (
-        "warehouse_aisles", 202, True, "perimeter_faces", 4, 0.135, 0.60,
+        "warehouse_aisles", 202, True, "perimeter", 4, 0.135, 0.60,
         "High-bay warehouse with 6 stocked pallet racks + 4-mic perimeter robot",
         "Wavefront channels down parallel pallet-rack aisles & casts deep shadows behind racks.",
     ),
     (
-        "open_plan_office", 808, True, "perimeter_faces", 6, 0.090, 0.44,
+        "open_plan_office", 808, True, "perimeter", 6, 0.090, 0.44,
         "Open-plan office with glass conference room & fabric cubicle partitions",
         "Wavefront propagates from conference zone & scatters across mid-height cubicle partitions.",
     ),
     (
-        "retail_supermarket", 909, True, "top_ring_turret", 6, 0.115, 0.40,
+        "retail_supermarket", 909, True, "head_ring", 6, 0.115, 0.40,
         "Supermarket floor with parallel shelving gondolas, checkouts & glass storefront",
         "Wavefront weaves between parallel shelving gondolas & checkout counters.",
     ),
     (
-        "parking_deck_pillars", 407, True, "top_ring_turret", 6, 0.130, 0.48,
+        "parking_deck_pillars", 407, True, "head_and_chest", 6, 0.130, 0.48,
         "Underground concrete parking deck with pillar grid & parked vehicles",
         "Cross-garage wavefront scatters off concrete structural columns & parked vehicles.",
     ),
     (
-        "transit_concourse", 1012, True, "front_linear_bar", 4, 0.125, 0.40,
+        "transit_concourse", 1012, True, "front_linear", 4, 0.125, 0.40,
         "Long hard transit concourse with colonnade pillars, ticket kiosk & open track portal",
         "Concourse wavefront scatters off colonnade & kiosk while escaping through the open track portal.",
     ),
@@ -88,7 +88,7 @@ ALL_ENV_DEMOS: tuple[tuple[str, int, bool, str | None, int | None, float, float,
         "Side-elevation (XZ) wavefront cascades down the 18 m chimney across staggered landings.",
     ),
     (
-        "urban_street_canyon", 303, True, "front_linear_bar", 4, 0.125, 0.40,
+        "urban_street_canyon", 303, True, "front_linear", 4, 0.125, 0.40,
         "Semi-outdoor street canyon + anechoic sky + loading canopy + parked truck",
         "Semi-outdoor wavefront reflects off facades & parked truck while escaping open street portals.",
     ),
@@ -246,7 +246,7 @@ def _render_standalone_bank_sample(out_dir: Path, fs: int) -> tuple[str, str, st
 
     sc = build_scene(
         "domestic_kitchen", seed=777, fs=fs, robot=True,
-        n_mics=4, layout="perimeter_faces", compute_rir=True,
+        n_mics=4, layout="perimeter", compute_rir=True,
     )
     ma = sc.spec.mic_array
     assert ma is not None and ma.robot_center_xy is not None and ma.chassis_lwh is not None
