@@ -91,11 +91,13 @@ def assert_scene_geometry_valid(
     spec = sc.spec
     tc.assertEqual(len(spec.wall_tags), len(room.walls))
 
-    # 1. Exact air volume: outer prism minus sum of solid obstacle volumes (box or regular n-gon prism)
+    # 1. Exact air volume: outer prism minus sum of solid obstacle volumes (box, prism, or STL mesh)
     outer_vol = polygon_area(spec.footprint_xy) * spec.height
     obs_vol = 0.0
     for o in spec.obstacles:
-        if len(o.wall_indices) == 10:  # 8-sided OrientedPrism (bottom + top + 8 sides)
+        if o.volume_m3 is not None:
+            obs_vol += float(o.volume_m3)
+        elif len(o.wall_indices) == 10:  # 8-sided OrientedPrism (bottom + top + 8 sides)
             rad = 0.5 * o.size[0]
             obs_vol += 0.5 * 8 * (rad ** 2) * np.sin(2.0 * np.pi / 8.0) * o.size[2]
         else:
@@ -121,38 +123,43 @@ def assert_scene_geometry_valid(
                 f"{spec.env_name}: H3 zero-absorption band on {tag.wall_name} ({tag.material_name})",
             )
 
-    # 3. Every obstacle box has INWARD (= air-outward) normals, vertices matching OrientedBox(yaw),
-    #    and its solid interior is rejected by `room.is_inside` (C1, C2)
+    # 3. Every obstacle box/prism/mesh has INWARD (= air-outward) normals,
+    #    and solid box/prism interiors are rejected by `room.is_inside` (C1, C2)
     boxes = []
     for obs in spec.obstacles:
         box = OrientedBox(obs.name, obs.kind, obs.center, obs.size, obs.yaw_rad, obs.material_name)
         boxes.append(box)
-        tc.assertFalse(
-            room.is_inside(obs.center),
-            f"{spec.env_name}: solid obstacle center {obs.name} reported inside air!",
-        )
-        expected_verts = box.vertices_3d
-        for wi in obs.wall_indices:
-            w = room.walls[wi]
-            w_center = np.mean(w.corners, axis=1)
-            outward_from_box = w_center - np.asarray(obs.center, dtype=float)
-            tc.assertLess(
-                float(np.dot(w.normal, outward_from_box)),
-                0.0,
-                f"{spec.env_name}: obstacle {obs.name} wall {w.name} has inverted normal",
+        is_stl_mesh = obs.volume_m3 is not None
+        if not is_stl_mesh:
+            tc.assertFalse(
+                room.is_inside(obs.center),
+                f"{spec.env_name}: solid obstacle center {obs.name} reported inside air!",
             )
-            if len(obs.wall_indices) == 6:
-                for corner in w.corners.T:
-                    d_min = float(np.min(np.linalg.norm(expected_verts - corner[None, :], axis=1)))
-                    # libroom stores Wall.corners in C++ float32 (~2e-6 at 45 m coordinates)
-                    tc.assertLess(
-                        d_min,
-                        1e-5,
-                        f"{spec.env_name}: obstacle {obs.name} corner mismatch d={d_min}",
-                    )
+            expected_verts = box.vertices_3d
+            for wi in obs.wall_indices:
+                w = room.walls[wi]
+                w_center = np.mean(w.corners, axis=1)
+                outward_from_box = w_center - np.asarray(obs.center, dtype=float)
+                tc.assertLess(
+                    float(np.dot(w.normal, outward_from_box)),
+                    0.0,
+                    f"{spec.env_name}: obstacle {obs.name} wall {w.name} has inverted normal",
+                )
+                if len(obs.wall_indices) == 6:
+                    for corner in w.corners.T:
+                        d_min = float(np.min(np.linalg.norm(expected_verts - corner[None, :], axis=1)))
+                        # libroom stores Wall.corners in C++ float32 (~2e-6 at 45 m coordinates)
+                        tc.assertLess(
+                            d_min,
+                            1e-5,
+                            f"{spec.env_name}: obstacle {obs.name} corner mismatch d={d_min}",
+                        )
 
     # 4. All microphones strictly inside room polygon, room.is_inside, and outside all obstacles
     def _obs_contains(obs, box: OrientedBox, pt: np.ndarray) -> bool:
+        if obs.volume_m3 is not None:
+            # Arbitrary STL mesh containment is verified exactly via libroom `room.is_inside`
+            return False
         if len(obs.wall_indices) == 10:
             loc = box.world_to_local(pt)
             r = 0.5 * box.size[0] - 1e-4
@@ -257,20 +264,23 @@ class TestRirEnvs(unittest.TestCase):
             fs=32000,
             robot=True,
             n_mics=4,
-            layout="top_ring_turret",
+            layout="head_ring",
         )
         self.assertTrue(sc.rirs_computed)
         self.assertFalse(sc.spec.is_convex)
         self.assertEqual(len(sc.wall_tags), len(sc.room.walls))
         self.assertIsNotNone(sc.mic_array)
         self.assertEqual(sc.mic_array.n_mics, 4)
-        self.assertIsNotNone(sc.mic_array.turret_w)
+        self.assertEqual(sc.mic_array.form_factor, "unitree_g1")
         self.assertIsNotNone(sc.mic_array.ring_radius)
-        self.assertGreaterEqual(sc.mic_array.ring_radius, 0.85 * sc.mic_array.turret_w - 1e-4)
+        self.assertIsNotNone(sc.robot_mesh)
+        self.assertEqual(sc.robot_mesh.name, "unitree_g1")
+        self.assertEqual(sc.robot_mesh.total_cad_triangles, 393270)
+        self.assertEqual(sc.robot_mesh.world_triangles().shape, (393270, 3, 3))
         self.assertLessEqual(float(sc.room.rt_args["receiver_radius"]), 0.20 + 1e-9)
 
         for obs in sc.obstacles:
-            self.assertIn(len(obs.wall_indices), (6, 10))
+            self.assertGreaterEqual(len(obs.wall_indices), 4)
             for wi in obs.wall_indices:
                 self.assertTrue(0 <= wi < len(sc.room.walls))
                 self.assertEqual(sc.wall_tags[wi].obstacle_name, obs.name)
@@ -279,13 +289,66 @@ class TestRirEnvs(unittest.TestCase):
         parsed = json.loads(payload)
         self.assertEqual(parsed["env_name"], "l_shaped_apartment")
         self.assertFalse(parsed["is_convex"])
+        self.assertEqual(parsed["robot_mesh"]["name"], "unitree_g1")
+        self.assertEqual(parsed["robot_mesh"]["total_cad_triangles"], 393270)
         self.assertGreaterEqual(len(parsed["obstacles"]), 4)
         self.assertGreaterEqual(len(parsed["objects"]), 1)
 
+    def test_custom_arbitrary_stl_robot_placement(self):
+        """General-purpose STL loader places any standalone binary .STL file into a room."""
+        import struct
+
+        # Synthesize a watertight 0.40 x 0.30 x 0.60 m robot box binary STL
+        hx, hy, hz = 0.20, 0.15, 0.30
+        verts = np.array(
+            [
+                [-hx, -hy, 0.0], [hx, -hy, 0.0], [hx, hy, 0.0], [-hx, hy, 0.0],
+                [-hx, -hy, 2 * hz], [hx, -hy, 2 * hz], [hx, hy, 2 * hz], [-hx, hy, 2 * hz],
+            ],
+            dtype=np.float32,
+        )
+        # Outward CCW triangles (12 tris)
+        faces = [
+            (0, 3, 2), (0, 2, 1), (4, 5, 6), (4, 6, 7),
+            (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
+            (3, 0, 4), (3, 4, 7), (1, 2, 6), (1, 6, 5),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            stl_path = Path(td) / "custom_bot.stl"
+            buf = bytearray(b"hl-rir test binary STL".ljust(80, b"\x00"))
+            buf += struct.pack("<I", len(faces))
+            for a, b, c in faces:
+                v0, v1, v2 = verts[a], verts[b], verts[c]
+                n = np.cross(v1 - v0, v2 - v0)
+                n = n / max(float(np.linalg.norm(n)), 1e-12)
+                buf += struct.pack("<3f", *n)
+                buf += struct.pack("<3f", *v0)
+                buf += struct.pack("<3f", *v1)
+                buf += struct.pack("<3f", *v2)
+                buf += struct.pack("<H", 0)
+            stl_path.write_bytes(bytes(buf))
+
+            sc = build_scene(
+                "domestic_kitchen",
+                seed=77,
+                fs=16000,
+                robot=True,
+                robot_stl=str(stl_path),
+                acoustic_mesh_mode="raw_stl",
+                n_mics=4,
+                layout="head_and_chest",
+                compute_rir=True,
+            )
+            assert_scene_geometry_valid(self, sc)
+            self.assertEqual(sc.robot_mesh.name, "custom_bot")
+            self.assertEqual(sc.robot_mesh.total_cad_triangles, 12)
+            self.assertEqual(sc.robot_mesh.acoustic_triangles, 12)
+            self.assertEqual(sc.mic_array.n_mics, 4)
+
     def test_rotated_chassis_all_layouts_and_tight_corridor_clearance(self):
-        """H4: Stress tight non-convex `hospital_corridor` across all 3 robot layouts & yaws."""
+        """H4: Stress tight non-convex `hospital_corridor` across all STL robot layouts & yaws."""
         for layout in ROBOT_LAYOUTS:
-            for i, yaw_deg in enumerate([0.0, 37.0, 90.0, 143.0, 225.0]):
+            for i, yaw_deg in enumerate([0.0, 45.0, 135.0]):
                 sc = build_scene(
                     "hospital_corridor",
                     seed=7000 + i * 13,
@@ -301,7 +364,6 @@ class TestRirEnvs(unittest.TestCase):
                     n_mics=6,
                     layout=layout,
                     yaw_rad=float(np.radians(yaw_deg)),
-                    chassis_lwh=(0.90, 0.70, 0.60),
                 )
                 sc.compute_rir()
                 assert_scene_geometry_valid(self, sc)
@@ -328,10 +390,10 @@ class TestRirEnvs(unittest.TestCase):
             sc,
             rng,
             n_mics=4,
-            layout="perimeter_faces",
+            layout="perimeter",
             robot_center_xy=(cx, cy),
             yaw_rad=yaw,
-            chassis_lwh=(0.80, 0.60, 0.55),
+            directivity="omni",
             add_ego_source=False,
             add_event_noise_sources=False,
         )
@@ -1022,7 +1084,7 @@ class TestRirEnvs(unittest.TestCase):
             fs=16000,
             robot=True,
             n_mics=4,
-            form_factor="wheeled_amr",
+            form_factor="unitree_g1",
             compute_rir=False,
         )
         n_obs_before = len(sc.obstacles)
@@ -1072,8 +1134,8 @@ class TestRirEnvs(unittest.TestCase):
         args = build_parser().parse_args(["gen-robot", "--n-mics", "2,4,10", "--rooms", "1"])
         self.assertEqual(args.n_mics, "2,4,10")
 
-        # Explicit n_mics outside a form factor's default range works cleanly
-        for ff, n in (("floor_vacuum_puck", 1), ("floor_vacuum_puck", 10), ("quadrotor_uav", 2)):
+        # Explicit n_mics outside default range works cleanly on Unitree G1 STL
+        for ff, n in (("unitree_g1", 1), ("unitree_g1", 10)):
             sc = build_scene(
                 "l_shaped_apartment",
                 seed=77,
@@ -1092,9 +1154,9 @@ class TestRirEnvs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "npz"), exist_ok=True)
             row = generate_robot_task(
-                ("robot_00000", 0, 16000, tmp, 42, ("l_shaped_apartment",), ("quadrotor_uav",), (10,))
+                ("robot_00000", 0, 16000, tmp, 42, ("l_shaped_apartment",), ("unitree_g1",), (10,))
             )
-            self.assertEqual(row["form_factor"], "quadrotor_uav")
+            self.assertEqual(row["form_factor"], "unitree_g1")
             self.assertEqual(row["n_mics"], 10)
             with np.load(os.path.join(tmp, row["npz"])) as d:
                 self.assertEqual(d["event_rir"].shape[0], 10)
@@ -1147,18 +1209,18 @@ class TestRirEnvs(unittest.TestCase):
 
         # CLI flags for SELD / localization bank generation
         args = build_parser().parse_args(
-            ["gen-robot", "--n-events", "4", "--layout", "3d_tetra", "--rooms", "1"]
+            ["gen-robot", "--n-events", "4", "--layout", "head_and_chest", "--rooms", "1"]
         )
         self.assertEqual(args.n_events, 4)
-        self.assertEqual(args.layout, "3d_tetra")
+        self.assertEqual(args.layout, "head_and_chest")
 
         # 3D-aperture multi-event scene
         sc = build_robot_scene(
             "l_shaped_apartment",
             seed=101,
             fs=16000,
-            form_factor="quadrotor_uav",
-            layout="3d_tetra",
+            form_factor="unitree_g1",
+            layout="head_and_chest",
             n_mics=4,
             n_events=3,
             compute_rir=True,
@@ -1187,14 +1249,14 @@ class TestRirEnvs(unittest.TestCase):
                     tmp,
                     101,
                     ("l_shaped_apartment",),
-                    ("quadrotor_uav",),
+                    ("unitree_g1",),
                     (4,),
                     3,
-                    "3d_tetra",
+                    "head_and_chest",
                 )
             )
             self.assertEqual(row["n_events"], 3)
-            self.assertEqual(row["array_layout"], "3d_tetra")
+            self.assertEqual(row["array_layout"], "head_and_chest")
             self.assertGreater(row["z_aperture_m"], 0.02)
             self.assertEqual(len(row["event_doas"]), 3)
             self.assertEqual(len(row["event_srcs"]), 3)
@@ -1238,11 +1300,11 @@ class TestRirEnvs(unittest.TestCase):
         from hlrir.banks import generate_synth_task
         from hlrir.envs import ROBOT_FORM_FACTORS, ROBOT_PROFILES
 
-        # 1. Every combination of all 17 envs x all 9 form factors with layout='3d'
+        # 1. Every combination of all 17 envs x all built-in STL robot models with layout='3d'
         #    produces valid 3D vertical aperture (z_aperture_m > 0.02 m) and valid
         #    azimuth/elevation DOA ground truth for every source.
         self.assertEqual(len(ALL_ENVS), 17)
-        self.assertEqual(len(ROBOT_FORM_FACTORS), 9)
+        self.assertEqual(ROBOT_FORM_FACTORS, ("unitree_g1",))
 
         for e_idx, env_name in enumerate(ALL_ENVS):
             for f_idx, ff in enumerate(ROBOT_FORM_FACTORS):

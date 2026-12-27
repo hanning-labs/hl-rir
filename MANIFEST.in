@@ -2,6 +2,7 @@ include README.md
 include LICENSE
 include pyproject.toml
 recursive-include hlrir *.py
+recursive-include hlrir/assets *
 recursive-include tests *.py
 recursive-include scripts *.py
 prune docs

@@ -32,9 +32,10 @@ class ObstacleSpec:
     footprint_xy: np.ndarray | None = None  # (4, 2) CCW world XY corners
     z_range: tuple[float, float] = (0.0, 0.0)
     object_id: str | None = None  # Parent composite ObjectSpec.name, if part of a multi-part object
+    volume_m3: float | None = None  # Exact enclosed mesh volume when built from arbitrary STL triangles
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "name": self.name,
             "kind": self.kind,
             "center": [round(float(v), 4) for v in self.center],
@@ -53,6 +54,9 @@ class ObstacleSpec:
             "z_range": [round(float(self.z_range[0]), 4), round(float(self.z_range[1]), 4)],
             "object_id": self.object_id,
         }
+        if self.volume_m3 is not None:
+            out["volume_m3"] = round(float(self.volume_m3), 6)
+        return out
 
 
 @dataclass
@@ -215,7 +219,7 @@ class MicArraySpec:
     turret_w: float | None = None
     turret_h: float | None = None
     ring_radius: float | None = None
-    form_factor: str = "wheeled_amr"
+    form_factor: str = "unitree_g1"
     housing_filter: str = "metal_cavity"
     aperture_m: float | None = None
     z_aperture_m: float | None = None
@@ -334,6 +338,46 @@ class EnvInfo:
 
 
 @dataclass
+class RobotMeshSpec:
+    """Full CAD STL / MJCF robot mesh metadata + live asset reference for GPU/viz backends."""
+
+    name: str
+    source_path: str
+    center_xy: tuple[float, float]
+    yaw_rad: float
+    z_offset: float
+    size_lwh: tuple[float, float, float]
+    total_cad_triangles: int
+    acoustic_triangles: int
+    acoustic_mode: str = "convex_links"
+    keyframe: str = "stand"
+    part_names: list[str] = field(default_factory=list)
+    asset: Any = field(default=None, repr=False)  # Live `RobotMeshAsset` holding full CAD STL triangles
+
+    def world_triangles(self) -> np.ndarray:
+        """Return the full CAD STL triangles `(T_total, 3, 3)` transformed into world coordinates."""
+        if self.asset is None:
+            return np.zeros((0, 3, 3), dtype=np.float64)
+        return self.asset.world_triangles(self.center_xy, self.yaw_rad, self.z_offset)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "source_path": self.source_path,
+            "center_xy": [round(float(v), 4) for v in self.center_xy],
+            "yaw_rad": round(float(self.yaw_rad), 6),
+            "yaw_deg": round(float(np.degrees(self.yaw_rad)), 2),
+            "z_offset": round(float(self.z_offset), 4),
+            "size_lwh": [round(float(v), 4) for v in self.size_lwh],
+            "total_cad_triangles": int(self.total_cad_triangles),
+            "acoustic_triangles": int(self.acoustic_triangles),
+            "acoustic_mode": self.acoustic_mode,
+            "keyframe": self.keyframe,
+            "part_names": list(self.part_names),
+        }
+
+
+@dataclass
 class SceneSpec:
     """Pure semantic & geometric specification of an acoustic environment."""
 
@@ -355,6 +399,7 @@ class SceneSpec:
     objects: list[ObjectSpec] = field(default_factory=list)
     sources: list[SourceSpec] = field(default_factory=list)
     mic_array: MicArraySpec | None = None
+    robot_mesh: RobotMeshSpec | None = None
     acoustics: AcousticStats = field(default_factory=AcousticStats)
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -390,6 +435,7 @@ class SceneSpec:
             "objects": [obj.to_dict() for obj in self.objects],
             "sources": [s.to_dict() for s in self.sources],
             "mic_array": self.mic_array.to_dict() if self.mic_array is not None else None,
+            "robot_mesh": self.robot_mesh.to_dict() if self.robot_mesh is not None else None,
             "acoustics": self.acoustics.to_dict(),
             "extra": dict(self.extra),
         }
@@ -729,6 +775,10 @@ class EnvironmentScene:
     @property
     def mic_array(self) -> MicArraySpec | None:
         return self.spec.mic_array
+
+    @property
+    def robot_mesh(self) -> RobotMeshSpec | None:
+        return self.spec.robot_mesh
 
     @property
     def acoustics(self) -> AcousticStats:

@@ -1,26 +1,18 @@
-"""Robot N-microphone array overlay, obstacle-aware placement, and RIR DSP.
+"""General-purpose STL / MuJoCo Menagerie robot placement, N-mic arrays, and RIR DSP.
 
-Fixes every critical geometry & acoustic issue documented in `docs/rir-env-sanity-check.md`:
-  - C1: Chassis AND turret boxes are rotated by `yaw_rad` via `OrientedBox`.
-  - C2: Chassis & turret use closed 6-face inward-normal (= air-outward) walls.
-  - C3: Chassis has realistic wheel clearance `z_clear ~ U(0.06, 0.10) m` with
-        bottom face included (`skip_bottom=False`); `ego_src` sits in open air
-        underneath and couples naturally into the room acoustics.
-  - C4: `CavityFilterSpec` is sampled ONCE per robot and shared across event,
-        noise, and ego paths (eliminating per-path spectral coloration shortcuts).
-  - C5 & M5: Deterministic geometric onset slicing (`t_min_s`) preserves 100% of
-        `fdl2` fractional-delay sinc pre-ringing and prevents late-reflection
-        lock-on; direct normalization window widened to `9.0 ms`.
-  - H2 & H4 & H5: Caps `receiver_radius <= 0.20 m`, caps `max_order <= 2` when
-        polygonal obstacle walls are present, enforces exact polygon/OBB bounds
-        (zero corridor clipping), and enforces strict min source-mic clearance.
-  - L3: `top_ring_turret` enforces `ring_radius >= max(0.85 * turret_w, ...)` for
-        generous turret-corner clearance.
+Loads any CAD `.stl` / `.obj` mesh or MuJoCo Menagerie `.xml` robot directory
+(defaulting to the bundled Unitree G1 full CAD STLs), places it collision-free
+inside any `EnvironmentScene`, attaches its full CAD STL metadata (`RobotMeshSpec`)
+for visualization and GPU BVH backends, appends watertight inward-normal STL
+triangle walls to `libroom`, and synthesizes physically coherent N-channel RIRs
+with shared housing filters (C4) and deterministic geometric onset slicing (C5).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 import pyroomacoustics as pra
@@ -28,9 +20,7 @@ from scipy.signal import butter, iirpeak, sosfilt, tf2sos
 
 from hlrir.envs.geometry import (
     OrientedBox,
-    OrientedPrism,
-    append_obstacle_to_room,
-    append_prism_to_room,
+    append_mesh_to_room,
     configure_room_ray_tracing,
     rebuild_room_engine,
     rot2d,
@@ -41,14 +31,22 @@ from hlrir.envs.materials import make_material
 from hlrir.envs.schema import (
     EnvironmentScene,
     MicArraySpec,
+    RobotMeshSpec,
     SourceSpec,
+)
+from hlrir.envs.stl_robot import (
+    ACOUSTIC_MESH_MODES,
+    BUILTIN_ROBOT_ASSETS,
+    RobotMeshAsset,
+    load_robot_mesh,
+    transform_triangles,
 )
 
 ROBOT_LAYOUTS: tuple[str, ...] = (
-    "top_ring_turret",
-    "perimeter_faces",
-    "front_linear_bar",
-    "turret_and_perimeter",
+    "head_ring",
+    "head_and_chest",
+    "perimeter",
+    "front_linear",
 )
 
 DIRECTIVITY_PATTERNS: tuple[str, ...] = (
@@ -86,139 +84,72 @@ def make_mic_directivity(
     from pyroomacoustics.directivities import CardioidFamily, DirectionVector
 
     return CardioidFamily(
-        orientation=DirectionVector(azimuth=float(azimuth_rad), colatitude=float(colatitude_rad), degrees=False),
+        orientation=DirectionVector(
+            azimuth=float(azimuth_rad), colatitude=float(colatitude_rad), degrees=False
+        ),
         p=_CARDIOID_GAIN[pattern],
     )
 
 
 @dataclass(frozen=True)
 class RobotProfile:
-    """Metadata descriptor for a robotics form factor."""
+    """Metadata descriptor for a built-in STL / MuJoCo Menagerie robot model."""
 
     name: str
     title: str
     n_mics_range: tuple[int, int]
     layouts: tuple[str, ...]
-    default_3d_layout: str = ""
+    default_3d_layout: str = "head_and_chest"
     default_directivity: str = "omni"
     housing_filter: str = "metal_cavity"
+    keyframe: str = "stand"
     description: str = ""
 
 
 ROBOT_PROFILES: dict[str, RobotProfile] = {
-    "wheeled_amr": RobotProfile(
-        name="wheeled_amr",
-        title="Wheeled AMR / Service Box",
+    "unitree_g1": RobotProfile(
+        name="unitree_g1",
+        title="Unitree G1 Humanoid (CAD STL)",
         n_mics_range=(2, 8),
-        layouts=("top_ring_turret", "perimeter_faces", "front_linear_bar", "turret_and_perimeter"),
-        default_3d_layout="turret_and_perimeter",
-        default_directivity="omni",
-        housing_filter="metal_cavity",
-        description="Mid-height wheeled ground robot chassis (0.30-0.75 m) with optional central LiDAR turret.",
-    ),
-    "floor_vacuum_puck": RobotProfile(
-        name="floor_vacuum_puck",
-        title="Floor Vacuum Puck",
-        n_mics_range=(2, 6),
-        layouts=("top_ring", "top_ring_and_bumper"),
-        default_3d_layout="top_ring_and_bumper",
-        default_directivity="omni",
-        housing_filter="flush_boundary",
-        description="Low-profile 0.09-0.13 m octagonal floor puck with suction + front brush underbody ego.",
-    ),
-    "humanoid": RobotProfile(
-        name="humanoid",
-        title="Humanoid Robot",
-        n_mics_range=(2, 8),
-        layouts=("head_binaural_ring", "head_and_chest", "forehead_linear"),
+        layouts=ROBOT_LAYOUTS,
         default_3d_layout="head_and_chest",
         default_directivity="subcardioid",
         housing_filter="metal_cavity",
-        description="Bipedal legs+torso+head composite (ear-height 1.15-1.75 m) with rear torso fan + pelvis ego.",
-    ),
-    "quadruped": RobotProfile(
-        name="quadruped",
-        title="Quadruped Robot Dog",
-        n_mics_range=(2, 8),
-        layouts=("dorsal_perimeter", "spine_linear", "nose_cluster", "dorsal_and_belly"),
-        default_3d_layout="dorsal_and_belly",
-        default_directivity="omni",
-        housing_filter="ip67_membrane",
-        description="High-clearance floating narrow body (0.32-0.55 m underbody) with 4 corner hip-actuator ego sources.",
-    ),
-    "tall_service_column": RobotProfile(
-        name="tall_service_column",
-        title="Tall Service / Hospital Column Bot",
-        n_mics_range=(2, 8),
-        layouts=("top_crown_ring", "screen_front_bar", "dual_tier_column"),
-        default_3d_layout="dual_tier_column",
-        default_directivity="cardioid",
-        housing_filter="metal_cavity",
-        description="Tall octagonal column scatterer (0.95-1.38 m) with base drive + upper rear compute-fan ego.",
-    ),
-    "quadrotor_uav": RobotProfile(
-        name="quadrotor_uav",
-        title="Quadrotor / UAV Drone",
-        n_mics_range=(4, 8),
-        layouts=("belly_ring", "3d_tetra", "top_mast"),
-        default_3d_layout="3d_tetra",
-        default_directivity="omni",
-        housing_filter="foam_windscreen",
-        description="3D airborne fuselage (1.4-9.0 m) with 4 arm-tip rotor ego sources.",
-    ),
-    "heavy_forklift_amr": RobotProfile(
-        name="heavy_forklift_amr",
-        title="Heavy Warehouse Forklift / AMR",
-        n_mics_range=(4, 8),
-        layouts=("overhead_guard_quad", "mast_plus_rear", "perimeter_heavy"),
-        default_3d_layout="mast_plus_rear",
-        default_directivity="omni",
-        housing_filter="ip67_membrane",
-        description="Large counterbalance steel body + vertical mast (up to 2.2 m aperture) with traction + hydraulic ego.",
-    ),
-    "tabletop_cobot": RobotProfile(
-        name="tabletop_cobot",
-        title="Tabletop Cobot / Workcell Arm",
-        n_mics_range=(2, 8),
-        layouts=("workcell_table_ring", "pedestal_collar", "overhead_gantry", "gantry_and_table"),
-        default_3d_layout="gantry_and_table",
-        default_directivity="omni",
-        housing_filter="flush_boundary",
-        description="Workcell bench + articulated base/arm with shoulder servo + wrist gripper ego.",
-    ),
-    "outdoor_delivery_rover": RobotProfile(
-        name="outdoor_delivery_rover",
-        title="Outdoor Sidewalk Delivery Rover",
-        n_mics_range=(2, 8),
-        layouts=("mast_crown", "mast_plus_bumper"),
-        default_3d_layout="mast_plus_bumper",
-        default_directivity="cardioid",
-        housing_filter="ip67_membrane",
-        description="Rugged box + tall 0.75 m sensor mast decoupling outward cardioids from wheel-hub motors.",
+        keyframe="stand",
+        description=(
+            "Full CAD STL Unitree G1 29-DOF humanoid from google-deepmind/mujoco_menagerie "
+            "(35 link STLs, 1.32 m stand pose) with rear torso fan and pelvis actuator ego sources."
+        ),
     ),
 }
 
 ROBOT_FORM_FACTORS: tuple[str, ...] = tuple(ROBOT_PROFILES.keys())
+DEFAULT_ROBOT_MODEL: str = "unitree_g1"
 
 
 def sample_perimeter_points(n_mics: int, L: float, W: float, offset: float) -> np.ndarray:
-    """Place `n_mics` evenly around the rectangular chassis perimeter in local XY."""
+    """Place `n_mics` evenly around a rectangular `(L, W)` perimeter in local XY."""
     lx, ly = L + 2.0 * offset, W + 2.0 * offset
     perim = 2.0 * (lx + ly)
     dists = np.linspace(0.0, perim, n_mics, endpoint=False)
     local_xy = []
     for d in dists:
-        if d < ly / 2.0:  # Front-right half (+X face)
+        if d < ly / 2.0:
             local_xy.append([lx / 2.0, d])
-        elif d < ly / 2.0 + lx:  # Left face (+Y face)
+        elif d < ly / 2.0 + lx:
             local_xy.append([lx / 2.0 - (d - ly / 2.0), ly / 2.0])
-        elif d < ly / 2.0 + lx + ly:  # Rear face (-X face)
+        elif d < ly / 2.0 + lx + ly:
             local_xy.append([-lx / 2.0, ly / 2.0 - (d - ly / 2.0 - lx)])
-        elif d < ly / 2.0 + 2.0 * lx + ly:  # Right face (-Y face)
+        elif d < ly / 2.0 + 2.0 * lx + ly:
             local_xy.append([-lx / 2.0 + (d - 1.5 * ly - lx), -ly / 2.0])
-        else:  # Front-left half (+X face)
+        else:
             local_xy.append([lx / 2.0, -ly / 2.0 + (d - 1.5 * ly - 2.0 * lx)])
     return np.asarray(local_xy, dtype=float)
+
+
+def _ring_xy(n_mics: int, radius: float, offset_angle: float = 0.0) -> np.ndarray:
+    angles = np.linspace(0.0, 2.0 * np.pi, n_mics, endpoint=False) + offset_angle
+    return np.stack([radius * np.cos(angles), radius * np.sin(angles)], axis=1)
 
 
 HOUSING_FILTER_PRESETS: tuple[str, ...] = (
@@ -234,8 +165,6 @@ class HousingFilterSpec:
     """Per-robot physical mic housing / windscreen / membrane filter parameters.
 
     Sampled ONCE per robot (C4 fix) and applied identically to event, noise, and ego paths.
-    Supports presets: `metal_cavity` (default), `foam_windscreen`, `ip67_membrane`,
-    and `flush_boundary`.
     """
 
     fs: int
@@ -261,7 +190,9 @@ class HousingFilterSpec:
         for ch in range(n_mics):
             sig_ch = out[ch]
             if self.ch_hp_hz is not None and self.ch_hp_hz[ch] > 1.0:
-                sos_hp = butter(2, min(0.45 * nyq, self.ch_hp_hz[ch]) / nyq, btype="high", output="sos")
+                sos_hp = butter(
+                    2, min(0.45 * nyq, self.ch_hp_hz[ch]) / nyq, btype="high", output="sos"
+                )
                 sig_ch = sosfilt(sos_hp, sig_ch)
             if self.base_gain > 0.0:
                 b_peak, a_peak = iirpeak(self.ch_f_res[ch] / nyq, self.base_q)
@@ -305,7 +236,7 @@ def sample_housing_filter(
         base_gain = float(rng.uniform(0.18, 0.45))
         base_cutoff = float(rng.uniform(0.78 * nyq, 0.94 * nyq))
         base_hp = 0.0
-    else:  # metal_cavity (original default)
+    else:  # metal_cavity
         base_f_res = float(rng.uniform(2800.0, min(5800.0, 0.42 * fs)))
         base_q = float(rng.uniform(1.8, 4.0))
         base_gain = float(rng.uniform(0.25, 0.75))
@@ -374,15 +305,7 @@ def _robust_earliest_onset(rirs: np.ndarray, threshold_ratio: float = 0.25) -> i
 def _resolve_geometric_onset(
     rirs: np.ndarray, fs: int, t_min_s: float | None, direct_samples: int
 ) -> int:
-    """Resolve earliest array-wide onset preserving `fdl2` pre-ringing for LOS & NLOS.
-
-    - LOS / near-LOS (any channel reaches >= 15% of global peak within `direct_samples`
-      of `onset_geom = int(round(t_min_s * fs))`): returns exact `onset_geom` (C5).
-    - Deep NLOS (walls/racks/corners block straight-line arrival completely):
-      anchors to the earliest physical wavefront arrival (`>= 5%` of peak) minus
-      `fdl2` so exact inter-channel ITDs & pre-ringing are preserved and direct-RMS
-      normalization never divides by zero-energy silence!
-    """
+    """Resolve earliest array-wide onset preserving `fdl2` pre-ringing for LOS & NLOS."""
     max_len = rirs.shape[1]
     if t_min_s is None or not np.isfinite(t_min_s) or t_min_s < 0.0:
         return _robust_earliest_onset(rirs)
@@ -399,7 +322,6 @@ def _resolve_geometric_onset(
     if win_peak >= 0.15 * global_peak:
         return onset_geom
 
-    # Deep NLOS: find earliest channel reaching >= 5% of global peak after onset_geom
     arrivals = []
     for ch in range(rirs.shape[0]):
         above = np.where(after[ch] >= 0.05 * global_peak)[0]
@@ -456,17 +378,7 @@ def process_n_ch_rir(
     c: float = 343.0,
     t_min_s: float | None = None,
 ) -> np.ndarray:
-    """Process N-channel RIRs preserving exact ITDs, ILDs, and sinc pre-ringing.
-
-    1. Applies shared housing cavity resonance + mesh low-pass (`cavity_spec`
-       ensures event/noise/ego share identical physical mics — C4 fix).
-    2. Aligns all N channels deterministically to `int(round(t_min_s * fs))`
-       on LOS/near-LOS paths (C5 fix) and to the earliest wavefront `- fdl2` on
-       deep NLOS paths, preserving exact inter-channel ITDs and `fdl2` pre-ringing.
-    3. Normalizes by array-wide direct RMS over `direct_window_ms` (default 9 ms,
-       automatically scaled up to `1000 * aperture_m / c + 4.5 ms` for wide arrays).
-    4. Trims trailing silence below -60 dB relative to array peak.
-    """
+    """Process N-channel RIRs preserving exact ITDs, ILDs, and sinc pre-ringing."""
     n_mics = len(raw_rirs_list)
     max_len = max(len(r) for r in raw_rirs_list)
     rirs = np.zeros((n_mics, max_len), dtype=np.float32)
@@ -499,6 +411,108 @@ def process_n_ch_rir(
     return rirs[:, : active[-1] + 1] if len(active) > 0 else rirs[:, :1]
 
 
+# ---------------------------------------------------------------------------
+# General-purpose STL-adaptive mic & ego layout computation
+# ---------------------------------------------------------------------------
+
+def _compute_stl_mic_local_coords(
+    asset: RobotMeshAsset,
+    n_mics: int,
+    layout: str,
+    offset: float = 0.015,
+) -> tuple[np.ndarray, float | None]:
+    """Derive surface-hugging local 3D mic coordinates automatically from any STL asset."""
+    H = asset.height
+    z0 = asset.bounds_min[2]
+
+    # Upper crown / head section (top 14% of height)
+    top_lo, top_hi, top_r, top_ctr = asset.slice_bounds(0.86, 0.99)
+    # Mid-upper torso / body section (62%..82% of height)
+    mid_lo, mid_hi, mid_r, mid_ctr = asset.slice_bounds(0.62, 0.82)
+
+    head_ring_r = max(0.05, top_r + offset + 0.015)
+    head_z = z0 + 0.93 * H
+    chest_z = z0 + 0.78 * H
+    perim_z = z0 + 0.72 * H
+
+    mid_l = max(0.08, float(mid_hi[0] - mid_lo[0]))
+    mid_w = max(0.08, float(mid_hi[1] - mid_lo[1]))
+    top_w = max(0.06, float(top_hi[1] - top_lo[1]))
+
+    if layout == "front_linear":
+        span = min(top_w * 0.85, max(0.025 * (n_mics - 1), 0.06))
+        ys = np.array([top_ctr[1]]) if n_mics == 1 else np.linspace(
+            top_ctr[1] - 0.5 * span, top_ctr[1] + 0.5 * span, n_mics
+        )
+        xs = np.full(n_mics, float(top_hi[0]) + offset + 0.008)
+        zs = np.full(n_mics, z0 + 0.95 * H)
+        return np.column_stack([xs, ys, zs]), None
+
+    if layout == "perimeter":
+        perim_xy = sample_perimeter_points(n_mics, mid_l, mid_w, offset + 0.012)
+        perim_xy[:, 0] += float(mid_ctr[0])
+        perim_xy[:, 1] += float(mid_ctr[1])
+        return np.column_stack([perim_xy, np.full(n_mics, perim_z)]), None
+
+    if layout == "head_and_chest" and n_mics >= 2:
+        n_head = max(1, n_mics // 2)
+        n_chest = n_mics - n_head
+        h_xy = _ring_xy(n_head, head_ring_r) + top_ctr[None, :]
+        # Keep chest mics strictly clear of arms by focusing on the front chest center
+        chest_span = min(mid_w * 0.45, max(0.03 * (n_chest - 1), 0.06))
+        c_ys = np.array([mid_ctr[1]]) if n_chest == 1 else np.linspace(
+            mid_ctr[1] - 0.5 * chest_span, mid_ctr[1] + 0.5 * chest_span, n_chest
+        )
+        c_xy = np.column_stack([np.full(n_chest, float(mid_hi[0]) + offset + 0.012), c_ys])
+        local_xy = np.vstack([h_xy, c_xy])
+        zs = np.concatenate([np.full(n_head, head_z), np.full(n_chest, chest_z)])
+        return np.column_stack([local_xy, zs]), round(head_ring_r, 4)
+
+    # head_ring (default planar layout)
+    h_xy = _ring_xy(n_mics, head_ring_r) + top_ctr[None, :]
+    return np.column_stack([h_xy, np.full(n_mics, head_z)]), round(head_ring_r, 4)
+
+
+def _compute_stl_ego_local_sources(asset: RobotMeshAsset) -> list[tuple[str, list[float]]]:
+    """Place physically grounded ego-noise sources strictly outside any STL asset."""
+    H = asset.height
+    z0 = asset.bounds_min[2]
+    upper_lo, _, _, upper_ctr = asset.slice_bounds(0.68, 0.84)
+    lower_lo, _, _, lower_ctr = asset.slice_bounds(0.48, 0.62)
+
+    return [
+        (
+            "ego_torso_fan",
+            [float(upper_lo[0]) - 0.030, float(upper_ctr[1]), z0 + 0.77 * H],
+        ),
+        (
+            "ego_pelvis_actuator",
+            [float(lower_lo[0]) - 0.030, float(lower_ctr[1]), z0 + 0.55 * H],
+        ),
+    ]
+
+
+def _ensure_point_outside_robot(
+    pt_world: np.ndarray,
+    center_xy: np.ndarray,
+    room: pra.Room,
+    robot_boxes: Sequence[OrientedBox],
+    step_m: float = 0.008,
+    max_steps: int = 24,
+) -> np.ndarray:
+    """Guarantee a mic or ego point lies strictly in free air outside all robot STL parts."""
+    p = np.asarray(pt_world, dtype=float).copy()
+    rad = p[:2] - center_xy
+    r_norm = float(np.linalg.norm(rad))
+    direction = (rad / r_norm) if r_norm > 1e-6 else np.array([1.0, 0.0], dtype=float)
+    for _ in range(max_steps):
+        inside_any_box = any(b.contains_point(p, pad=0.004) for b in robot_boxes)
+        if not inside_any_box and room.is_inside(p):
+            return p
+        p[:2] += direction * step_m
+    return p
+
+
 def attach_robot_array(
     scene: EnvironmentScene,
     rng: np.random.Generator,
@@ -507,7 +521,6 @@ def attach_robot_array(
     layout: str | None = None,
     robot_center_xy: tuple[float, float] | None = None,
     yaw_rad: float | None = None,
-    chassis_lwh: tuple[float, float, float] | None = None,
     add_ego_source: bool = True,
     add_event_noise_sources: bool = True,
     src_z_range: tuple[float, float] | None = None,
@@ -515,293 +528,84 @@ def attach_robot_array(
     min_src_mic_dist: float = 0.60,
     adapt_ray_tracing: bool = True,
     support_surfaces: list[tuple[np.ndarray, float, float]] | None = None,
-    form_factor: str = "wheeled_amr",
+    form_factor: str | Path = DEFAULT_ROBOT_MODEL,
+    robot_stl: str | Path | None = None,
     directivity: str | None = None,
     housing_filter: str | None = None,
     n_events: int = 1,
+    keyframe: str = "stand",
+    mesh_scale: float = 1.0,
+    acoustic_mesh_mode: str = "convex_links",
+    acoustic_voxel_m: float = 0.055,
+    mic_local_positions: np.ndarray | Sequence[Sequence[float]] | None = None,
+    ego_local_positions: Sequence[tuple[str, Sequence[float]]] | None = None,
 ) -> dict:
-    """Attach a rotated robot chassis + N-mic array (+ sources) to an `EnvironmentScene`.
+    """Load any CAD STL / MuJoCo Menagerie robot, place it collision-free, and attach N mics.
 
     Modifies `scene.room` and `scene.spec` in-place (before `compute_rir()`),
-    rebuilding the C++ libroom engine so ray tracing and polygonal ISM both see
-    the rotated chassis and turret.
+    stores the full CAD STL mesh on `scene.spec.robot_mesh` (for visualization
+    and GPU BVH ray tracing), appends inward-normal STL triangle walls to
+    `libroom`, and rebuilds the C++ engine.
     """
     if n_events < 1:
         raise ValueError(f"n_events must be >= 1, got {n_events}")
-    if form_factor not in ROBOT_PROFILES:
+    if acoustic_mesh_mode not in ACOUSTIC_MESH_MODES:
         raise ValueError(
-            f"Unknown form_factor {form_factor!r}; expected one of {ROBOT_FORM_FACTORS}"
+            f"Unknown acoustic_mesh_mode {acoustic_mesh_mode!r}; expected {ACOUSTIC_MESH_MODES}"
         )
-    profile = ROBOT_PROFILES[form_factor]
-    if layout == "3d":
-        layout = profile.default_3d_layout
-    eff_directivity = directivity if directivity is not None else profile.default_directivity
-    eff_filter = housing_filter if housing_filter is not None else profile.housing_filter
-    has_dir_mics = eff_directivity not in (None, "omni")
-    if form_factor != "wheeled_amr":
-        from hlrir.envs.form_factors import FORM_FACTOR_BUILDERS
 
+    model_source = robot_stl if robot_stl is not None else form_factor
+    profile = ROBOT_PROFILES.get(str(model_source))
+    eff_keyframe = profile.keyframe if (profile is not None and keyframe == "stand") else keyframe
+
+    # Load full CAD STL / MJCF asset (auto-scale down only if ceiling is lower than robot height)
+    asset = load_robot_mesh(model_source, keyframe=eff_keyframe, scale=mesh_scale)
+    max_allowed_h = max(0.30, scene.spec.height - 0.14)
+    if asset.height > max_allowed_h:
+        fit_scale = float(mesh_scale) * (max_allowed_h / asset.height)
+        asset = load_robot_mesh(model_source, keyframe=eff_keyframe, scale=fit_scale)
+
+    if mic_local_positions is not None:
+        mic_local_override = np.asarray(mic_local_positions, dtype=float)
+        if mic_local_override.ndim != 2 or mic_local_override.shape[1] != 3:
+            raise ValueError(
+                f"mic_local_positions must have shape (N, 3), got {mic_local_override.shape}"
+            )
+        n_mics = int(mic_local_override.shape[0])
+        layout = layout or "custom"
+    else:
+        mic_local_override = None
         if n_mics is None:
-            lo_m, hi_m = profile.n_mics_range
+            lo_m, hi_m = profile.n_mics_range if profile is not None else (2, 8)
             n_mics = int(rng.integers(lo_m, hi_m + 1))
         if n_mics < 1:
             raise ValueError("n_mics must be >= 1")
-        if layout is None:
-            layout = str(rng.choice(list(profile.layouts)))
+        if layout == "3d":
+            layout = profile.default_3d_layout if profile is not None else "head_and_chest"
+        elif layout is None:
+            avail = profile.layouts if profile is not None else ROBOT_LAYOUTS
+            layout = str(rng.choice(list(avail)))
+        elif layout not in ROBOT_LAYOUTS:
+            raise ValueError(f"Unknown layout {layout!r}; expected one of {ROBOT_LAYOUTS}")
 
-        # Conservative bounding footprint for collision-free placement
-        fp_map = {
-            "floor_vacuum_puck": (0.42, 0.42, 0.14),
-            "humanoid": (0.38, 0.50, 1.62),
-            "quadruped": (1.10, 0.46, 0.82),
-            "tall_service_column": (0.64, 0.64, 1.48),
-            "quadrotor_uav": (0.85, 0.85, 0.35),
-            "heavy_forklift_amr": (2.05, 1.25, 2.25),
-            "tabletop_cobot": (1.28, 0.88, 1.48),
-            "outdoor_delivery_rover": (0.90, 0.70, 1.55),
-        }
-        fp_lwh = fp_map.get(form_factor, (0.90, 0.70, 0.80))
-        z_bot = 0.015 if form_factor == "floor_vacuum_puck" else (1.35 if form_factor == "quadrotor_uav" else 0.05)
-        if form_factor == "quadrotor_uav" and z_bot + fp_lwh[2] + 0.25 > scene.spec.height:
-            z_bot = max(0.20, 0.5 * (scene.spec.height - fp_lwh[2]))
-        if form_factor == "heavy_forklift_amr":
-            room_x, room_y, room_z = scene.spec.room_dim
-            scale = min(1.0, (0.55 * min(room_x, room_y)) / max(fp_lwh[0], fp_lwh[1]), max(0.35, (room_z - 0.30) / fp_lwh[2]))
-            if scale < 1.0:
-                fp_lwh = (fp_lwh[0] * scale, fp_lwh[1] * scale, fp_lwh[2] * scale)
-        if robot_center_xy is None:
-            (cx, cy), yaw = sample_free_box_pose(
-                rng,
-                scene.spec.footprint_xy,
-                scene.spec.height,
-                fp_lwh,
-                z_bottom=z_bot,
-                obstacles=scene.spec.obstacles,
-                wall_margin=max(0.20, min(wall_margin, 0.35)),
-                obstacle_margin=0.20,
-                yaw_rad=yaw_rad,
-            )
-        else:
-            cx, cy = float(robot_center_xy[0]), float(robot_center_xy[1])
-            yaw = float(yaw_rad) if yaw_rad is not None else float(rng.uniform(0.0, 2.0 * np.pi))
-
-        chassis_mat = make_material(
-            "robot_chassis_metal", rng, scattering=(0.15, 0.35), jitter=0.10
-        )
-        offset = 0.015
-        mic_coords, ego_sources, ff_meta = FORM_FACTOR_BUILDERS[form_factor](
-            scene, rng, cx, cy, yaw, n_mics, layout, chassis_mat, offset
-        )
-        if not add_ego_source:
-            ego_sources = []
-
-        min_mic_ego_dist = (
-            min(
-                float(np.min(np.linalg.norm(mic_coords - np.asarray(ep, dtype=float)[None, :], axis=1)))
-                for _, ep in ego_sources
-            )
-            if ego_sources
-            else None
-        )
-        if adapt_ray_tracing:
-            configure_room_ray_tracing(
-                scene.room,
-                is_semi_outdoor=scene.spec.is_semi_outdoor,
-                is_robot=True,
-                min_room_span=float(min(scene.spec.room_dim)),
-                min_chassis_dim=float(ff_meta["min_chassis_dim"]),
-                min_mic_ego_dist=min_mic_ego_dist,
-                has_directional_mics=has_dir_mics,
-                energy_thres=1e-6,
-            )
-        rebuild_room_engine(scene.room)
-
-        dir_meta: list[dict] | None = None
-        if has_dir_mics:
-            dir_meta = []
-            for m in range(n_mics):
-                az = float(np.arctan2(mic_coords[m, 1] - cy, mic_coords[m, 0] - cx))
-                d_obj = make_mic_directivity(eff_directivity, azimuth_rad=az, colatitude_rad=float(np.pi / 2.0))
-                scene.room.add_microphone([float(v) for v in mic_coords[m]], directivity=d_obj)
-                dir_meta.append({"pattern": eff_directivity, "azimuth_rad": round(az, 4), "colatitude_rad": round(float(np.pi / 2.0), 4)})
-        else:
-            for m in range(n_mics):
-                scene.room.add_microphone([float(v) for v in mic_coords[m]])
-
-        aperture_m = (
-            float(np.max(np.linalg.norm(mic_coords[:, None, :] - mic_coords[None, :, :], axis=2)))
-            if n_mics >= 2
-            else 0.0
-        )
-        scene.spec.mic_array = MicArraySpec(
-            positions=mic_coords.astype(float),
-            layout=ff_meta["layout"],
-            n_mics=n_mics,
-            form_factor=form_factor,
-            housing_filter=eff_filter,
-            aperture_m=round(aperture_m, 4),
-            directivities=dir_meta,
-            body_parts=list(ff_meta.get("body_parts", ["robot_chassis"])),
-            robot_center_xy=(cx, cy),
-            yaw_rad=yaw,
-            chassis_lwh=ff_meta.get("chassis_lwh"),
-            chassis_z_clearance=ff_meta.get("chassis_z_clearance"),
-            ring_radius=ff_meta.get("ring_radius"),
-        )
-
-        z_bounds = src_z_range or (0.5, min(2.5, scene.spec.height - 0.5))
-        mic_pts = [mic_coords[m] for m in range(n_mics)]
-        event_src = None
-        noise_src = None
-        if add_event_noise_sources:
-            def _pick_ff_src(min_dist_to: list) -> list[float]:
-                if support_surfaces:
-                    for _ in range(len(support_surfaces) * 3):
-                        sp, zlo, zhi = support_surfaces[int(rng.integers(0, len(support_surfaces)))]
-                        xs, ys = sp[:, 0], sp[:, 1]
-                        em = min(wall_margin, 0.25 * min(float(xs.max() - xs.min()), float(ys.max() - ys.min())))
-                        try:
-                            return sample_free_point(
-                                rng, sp, scene.spec.height, (zlo, zhi), scene.spec.obstacles,
-                                wall_margin=max(0.15, em), obstacle_margin=0.18,
-                                min_dist_to=min_dist_to, min_dist=min_src_mic_dist,
-                            )
-                        except RuntimeError:
-                            continue
-                return sample_free_point(
-                    rng, scene.spec.footprint_xy, scene.spec.height, z_bounds, scene.spec.obstacles,
-                    wall_margin=wall_margin, obstacle_margin=0.18,
-                    min_dist_to=min_dist_to, min_dist=min_src_mic_dist,
-                )
-
-            event_src = _pick_ff_src(mic_pts)
-            noise_src = _pick_ff_src(mic_pts + [event_src])
-            event_srcs: list[list[float]] = [event_src]
-            for _k in range(1, n_events):
-                try:
-                    ev_k = _pick_ff_src(mic_pts + event_srcs + [noise_src])
-                except RuntimeError:
-                    ev_k = _pick_ff_src(mic_pts)
-                event_srcs.append(ev_k)
-
-            scene.room.add_source(event_src)
-            scene.spec.sources.append(SourceSpec(index=len(scene.room.sources) - 1, role="event", position=tuple(event_src), label="Target event"))
-            scene.room.add_source(noise_src)
-            scene.spec.sources.append(SourceSpec(index=len(scene.room.sources) - 1, role="noise", position=tuple(noise_src), label="Background noise"))
-            for k, ev_k in enumerate(event_srcs[1:], start=1):
-                scene.room.add_source(ev_k)
-                scene.spec.sources.append(SourceSpec(index=len(scene.room.sources) - 1, role="event", position=tuple(ev_k), label=f"Target event {k}"))
-        else:
-            event_srcs = []
-
-        for lbl, ep in ego_sources:
-            scene.room.add_source(ep)
-            scene.spec.sources.append(SourceSpec(index=len(scene.room.sources) - 1, role="ego", position=tuple(ep), label=lbl))
-
-        scene.populate_geometry_acoustics()
-        return {
-            "n_mics": n_mics,
-            "n_events": len(event_srcs),
-            "form_factor": form_factor,
-            "array_layout": ff_meta["layout"],
-            "chassis_lwh": list(ff_meta.get("chassis_lwh") or (0.0, 0.0, 0.0)),
-            "chassis_z_clearance": ff_meta.get("chassis_z_clearance"),
-            "yaw_deg": round(float(np.degrees(yaw)), 1),
-            "robot_center": [round(cx, 3), round(cy, 3)],
-            "mic_coords": mic_coords,
-            "event_src": event_src,
-            "event_srcs": event_srcs,
-            "noise_src": noise_src,
-            "ego_src": ego_sources[0][1] if ego_sources else None,
-            "ego_sources": ego_sources,
-        }
-
-    if n_mics is None:
-        n_mics = int(rng.integers(2, 9))
-    if n_mics < 1:
-        raise ValueError("n_mics must be >= 1")
-
-    if layout is None:
-        if n_mics == 1:
-            layout = str(rng.choice(["top_ring_turret", "perimeter_faces"]))
-        else:
-            layout = str(
-                rng.choice(
-                    ["top_ring_turret", "perimeter_faces", "front_linear_bar"],
-                    p=[0.55, 0.30, 0.15],
-                )
-            )
-    if layout not in ROBOT_LAYOUTS:
-        raise ValueError(f"Unknown layout {layout!r}; expected one of {ROBOT_LAYOUTS}")
-
-    if chassis_lwh is not None:
-        L, W, H = (float(chassis_lwh[0]), float(chassis_lwh[1]), float(chassis_lwh[2]))
-    else:
-        L = float(rng.uniform(0.45, 0.90))
-        W = float(rng.uniform(0.35, 0.70))
-        H = float(rng.uniform(0.30, 0.75))
-    z_clear = float(rng.uniform(0.06, 0.10))
-    body_h = max(0.18, H - z_clear)
-    z_top = z_clear + body_h
-    offset = 0.015  # 1.5 cm mic proud offset outside chassis
-    gap = 0.004     # 4 mm inter-part clearance (prevents coplanar faces in libroom)
-    floor_gap = 0.003
-
-    # Realistic two-tier AMR dimensions strictly inside the (L, W, z_top) envelope
-    bumper_d = float(np.clip(0.06 * L, 0.028, 0.042))
-    wheel_w = float(min(np.clip(0.11 * W, 0.040, 0.064), max(0.025, 0.20 * W)))
-    lower_h = max(0.09, min(0.42 * body_h, 0.22))
-    z_lower_top = z_clear + lower_h
-    upper_z0 = z_lower_top + gap
-    upper_h = max(0.08, z_top - upper_z0)
-
-    base_l = max(0.18, L - bumper_d - gap)
-    base_cx = -0.5 * (bumper_d + gap)
-    base_w = max(0.12, W - 2.0 * (wheel_w + gap))
-
-    wheel_h = max(0.04, min(max(0.10, 0.22 * L), z_lower_top - floor_gap - 0.012))
-    wheel_l = min(0.17, max(0.08, 1.08 * wheel_h), max(0.06, 0.36 * base_l))
-    wheel_x = min(0.28 * base_l, max(0.02, 0.5 * base_l - 0.5 * wheel_l - 0.015))
-    wheel_y = 0.5 * base_w + gap + 0.5 * wheel_w
-    wheel_cz = floor_gap + 0.5 * wheel_h
-
-    bumper_w = min(W * 0.88, base_w + 1.1 * wheel_w)
-    bumper_h = max(0.055, min(0.68 * lower_h, 0.12))
-    bumper_cx = 0.5 * L - 0.5 * bumper_d
-    bumper_cz = z_clear + 0.5 * bumper_h
-
-    upper_l = 0.88 * L
-    upper_w = 0.94 * W
-    upper_cx = -0.025 * L
-    upper_cz = upper_z0 + 0.5 * upper_h
-
-    bar_span = min(upper_w * 0.82, max(0.04 * (n_mics - 1), 0.12))
-    visor_d = 0.018
-    visor_w = (
-        min(upper_w * 0.88, max(0.56 * upper_w, bar_span + 0.03))
-        if layout == "front_linear_bar"
-        else 0.56 * upper_w
+    eff_directivity = (
+        directivity
+        if directivity is not None
+        else (profile.default_directivity if profile is not None else "omni")
     )
-    visor_h = min(0.085, 0.40 * upper_h)
-    visor_cx = upper_cx + 0.5 * upper_l + gap + 0.5 * visor_d
-    visor_cz = upper_z0 + 0.62 * upper_h
-    visor_x_front = visor_cx + 0.5 * visor_d
+    eff_filter = (
+        housing_filter
+        if housing_filter is not None
+        else (profile.housing_filter if profile is not None else "metal_cavity")
+    )
+    has_dir_mics = eff_directivity not in (None, "omni")
 
-    turret_w: float | None = None
-    turret_h: float | None = None
-    ring_radius: float | None = None
-    total_h = z_top + offset
-    if layout in ("top_ring_turret", "turret_and_perimeter"):
-        tw_hi = min(0.15, 0.34 * min(upper_l, upper_w))
-        tw_lo = min(0.10, max(0.06, tw_hi - 0.01))
-        turret_w = float(rng.uniform(tw_lo, max(tw_lo + 1e-4, tw_hi)))
-        th_hi = min(0.16, max(0.10, 0.26 * body_h))
-        th_lo = min(0.09, max(0.06, th_hi - 0.01))
-        turret_h = float(rng.uniform(th_lo, max(th_lo + 1e-4, th_hi)))
-        total_h = z_top + gap + turret_h + offset
+    offset = 0.015
+    floor_gap = 0.003
+    L, W, H = asset.size_lwh
+    pad_xy = max(0.08, 2.0 * offset + 0.04)
+    fp_lwh = (L + 2.0 * pad_xy, W + 2.0 * pad_xy, H + offset)
 
-    # Exact yaw-aware polygon & obstacle containment (H4 fix)
-    fp_lwh = (L + 2.0 * offset, W + 2.0 * offset, total_h - floor_gap)
     if robot_center_xy is None:
         (cx, cy), yaw = sample_free_box_pose(
             rng,
@@ -818,292 +622,220 @@ def attach_robot_array(
         cx, cy = float(robot_center_xy[0]), float(robot_center_xy[1])
         yaw = float(yaw_rad) if yaw_rad is not None else float(rng.uniform(0.0, 2.0 * np.pi))
 
-    chassis_mat = make_material(
-        "robot_chassis_metal",
-        rng,
-        scattering=(0.15, 0.35),
-        jitter=0.10,
-    )
-    rubber_mat = make_material(
-        "robot_rubber_tire",
-        rng,
-        scattering=(0.25, 0.45),
-        jitter=0.10,
-    )
-    visor_mat = make_material(
-        "laminate_countertop",
-        rng,
-        scattering=(0.10, 0.22),
-        jitter=0.08,
-    )
-
     R = rot2d(yaw)
     center_xy = np.array([cx, cy], dtype=float)
 
-    def _world_pt(lx: float, ly: float) -> tuple[float, float]:
-        wxy = np.array([lx, ly], dtype=float) @ R.T + center_xy
-        return float(wxy[0]), float(wxy[1])
+    chassis_mat = make_material(
+        "robot_chassis_metal", rng, scattering=(0.15, 0.35), jitter=0.10
+    )
+    dark_mat = make_material(
+        "robot_rubber_tire", rng, scattering=(0.22, 0.42), jitter=0.10
+    )
 
+    # 1. Append STL triangle walls directly to `scene.room.walls`
+    acoustic_parts = asset.build_acoustic_parts(
+        mode=acoustic_mesh_mode, voxel_m=acoustic_voxel_m
+    )
     body_parts: list[str] = []
+    robot_part_boxes: list[OrientedBox] = []
+    total_acoustic_tris = 0
 
-    def _add_box_part(
-        name: str,
-        lx: float,
-        ly: float,
-        lz: float,
-        size: tuple[float, float, float],
-        *,
-        kind: str,
-        role: str,
-        mat: pra.Material,
-        mat_name: str,
-    ) -> None:
-        wx, wy = _world_pt(lx, ly)
-        box = OrientedBox(
-            name=name,
-            kind=kind,
-            center=(wx, wy, lz),
-            size=size,
-            yaw_rad=yaw,
-            material_name=mat_name,
-        )
-        append_obstacle_to_room(
+    for idx, part in enumerate(acoustic_parts):
+        w_tris = transform_triangles(part.triangles, (cx, cy), yaw, z_offset=floor_gap)
+        is_dark = part.material_hint in ("black", "rubber", "dark")
+        mat_obj = dark_mat if is_dark else chassis_mat
+        mat_name = "robot_rubber_tire" if is_dark else "robot_chassis_metal"
+        is_head = "head" in part.name.lower() or "turret" in part.name.lower()
+        p_kind = "robot_turret" if is_head else "robot_chassis"
+        p_role = "robot_turret" if is_head else "robot_chassis"
+        obs_name = f"robot_{part.name}" if not part.name.startswith("robot_") else part.name
+        obs_spec = append_mesh_to_room(
             scene.room,
-            box,
-            mat,
+            obs_name,
+            w_tris,
+            mat_obj,
             scene.spec.wall_tags,
             scene.spec.obstacles,
-            role=role,
+            kind=p_kind,
+            role=p_role,
             material_name=mat_name,
-            inward=True,
-            skip_bottom=False,
+            yaw_rad=yaw,
+            object_id=asset.name,
         )
-        body_parts.append(name)
-
-    # 1. Stepped two-tier AMR body, 4 outboard rubber wheels, front bumper, and sensor visor
-    _add_box_part(
-        "robot_chassis", base_cx, 0.0, z_clear + 0.5 * lower_h, (base_l, base_w, lower_h),
-        kind="robot_chassis", role="robot_chassis", mat=chassis_mat, mat_name="robot_chassis_metal",
-    )
-    _add_box_part(
-        "robot_upper_body", upper_cx, 0.0, upper_cz, (upper_l, upper_w, upper_h),
-        kind="robot_chassis", role="robot_chassis", mat=chassis_mat, mat_name="robot_chassis_metal",
-    )
-    _add_box_part(
-        "robot_bumper_front", bumper_cx, 0.0, bumper_cz, (bumper_d, bumper_w, bumper_h),
-        kind="robot_chassis", role="robot_chassis", mat=rubber_mat, mat_name="robot_rubber_tire",
-    )
-    for w_name, wx_loc, wy_loc in (
-        ("robot_wheel_fl", base_cx + wheel_x, wheel_y),
-        ("robot_wheel_fr", base_cx + wheel_x, -wheel_y),
-        ("robot_wheel_rl", base_cx - wheel_x, wheel_y),
-        ("robot_wheel_rr", base_cx - wheel_x, -wheel_y),
-    ):
-        _add_box_part(
-            w_name, wx_loc, wy_loc, wheel_cz, (wheel_l, wheel_w, wheel_h),
-            kind="robot_chassis", role="robot_chassis", mat=rubber_mat, mat_name="robot_rubber_tire",
+        body_parts.append(obs_name)
+        robot_part_boxes.append(
+            OrientedBox(
+                name=obs_spec.name,
+                kind=obs_spec.kind,
+                center=obs_spec.center,
+                size=obs_spec.size,
+                yaw_rad=obs_spec.yaw_rad,
+                material_name=obs_spec.material_name,
+            )
         )
-    _add_box_part(
-        "robot_sensor_visor", visor_cx, 0.0, visor_cz, (visor_d, visor_w, visor_h),
-        kind="robot_turret", role="robot_turret", mat=visor_mat, mat_name="laminate_countertop",
+        total_acoustic_tris += int(len(w_tris))
+
+    # Record full CAD STL asset metadata (including all raw CAD triangles for GPU backend)
+    scene.spec.robot_mesh = RobotMeshSpec(
+        name=asset.name,
+        source_path=asset.source_path,
+        center_xy=(cx, cy),
+        yaw_rad=yaw,
+        z_offset=floor_gap,
+        size_lwh=(round(L, 4), round(W, 4), round(H, 4)),
+        total_cad_triangles=asset.total_triangles,
+        acoustic_triangles=total_acoustic_tris,
+        acoustic_mode=acoustic_mesh_mode,
+        keyframe=asset.keyframe,
+        part_names=[p.name for p in asset.parts],
+        asset=asset,
     )
 
-    lower_belt_z = upper_z0 + 0.30 * upper_h
+    # 2. Compute STL-local mic coordinates & ego sources, then transform to world
+    if mic_local_override is not None:
+        mic_local = mic_local_override
+        ring_radius = None
+    else:
+        mic_local, ring_radius = _compute_stl_mic_local_coords(asset, n_mics, layout, offset=offset)
 
-    # 2. Optional cylindrical (8-sided) LiDAR turret on riser neck + mic positions
-    if layout in ("top_ring_turret", "turret_and_perimeter"):
-        assert turret_w is not None and turret_h is not None
-        turret_r = 0.5 * turret_w
-        neck_z0 = z_top + gap
-        neck_h = max(0.028, 0.36 * turret_h)
-        neck_r = 0.58 * turret_r
-        head_z0 = neck_z0 + neck_h + gap
-        head_h = max(0.040, turret_h - neck_h - gap)
-        head_z1 = head_z0 + head_h
+    mic_world_xy = mic_local[:, :2] @ R.T + center_xy
+    mic_coords = np.column_stack([mic_world_xy, mic_local[:, 2] + floor_gap])
 
-        t_wx, t_wy = _world_pt(upper_cx, 0.0)
-        for p_name, p_r, p_h, p_cz in (
-            ("robot_turret_neck", neck_r, neck_h, neck_z0 + 0.5 * neck_h),
-            ("robot_turret", turret_r, head_h, head_z0 + 0.5 * head_h),
-        ):
-            prism = OrientedPrism(
-                name=p_name,
-                kind="robot_turret",
-                center=(t_wx, t_wy, p_cz),
-                radius=p_r,
-                height=p_h,
-                n_sides=8,
-                yaw_rad=yaw,
-                material_name="robot_chassis_metal",
-            )
-            append_prism_to_room(
-                scene.room,
-                prism,
-                chassis_mat,
-                scene.spec.wall_tags,
-                scene.spec.obstacles,
-                role="robot_turret",
-                material_name="robot_chassis_metal",
-                inward=True,
-                skip_bottom=False,
-            )
-            body_parts.append(p_name)
-
-        # L3 fix: generous turret clearance (>= 0.85 * turret_w and >= turret_r + 4.5 cm)
-        min_r = max(turret_w * 0.85, turret_r + 0.045)
-        max_r = max(min_r + 0.008, min(upper_l, upper_w) * 0.43)
-        ring_radius = float(rng.uniform(min_r, max_r))
-        if layout == "turret_and_perimeter" and n_mics >= 2:
-            n_top = max(1, n_mics // 2)
-            n_perim = n_mics - n_top
-            angles_top = np.linspace(0.0, 2.0 * np.pi, n_top, endpoint=False)
-            crown_r = 0.78 * turret_r
-            top_xy = np.stack(
-                [upper_cx + crown_r * np.cos(angles_top), crown_r * np.sin(angles_top)],
-                axis=1,
-            )
-            perim_xy = sample_perimeter_points(n_perim, upper_l, upper_w, offset)
-            perim_xy[:, 0] += upper_cx
-            local_xy = np.vstack([top_xy, perim_xy])
-            world_xy = local_xy @ R.T + center_xy
-            zs = np.concatenate([
-                np.full(n_top, head_z1 + offset),
-                np.full(n_perim, lower_belt_z),
-            ])
-            mic_coords = np.column_stack([world_xy, zs])
-        else:
-            angles = np.linspace(0.0, 2.0 * np.pi, n_mics, endpoint=False)
-            local_xy = np.stack(
-                [upper_cx + ring_radius * np.cos(angles), ring_radius * np.sin(angles)],
-                axis=1,
-            )
-            world_xy = local_xy @ R.T + center_xy
-            mic_coords = np.column_stack([world_xy, np.full(n_mics, z_top + offset)])
-
-    elif layout == "front_linear_bar":
-        y_offsets = np.array([0.0]) if n_mics == 1 else np.linspace(-0.5 * bar_span, 0.5 * bar_span, n_mics)
-        local_xy = np.column_stack([np.full(n_mics, visor_x_front + offset), y_offsets])
-        world_xy = local_xy @ R.T + center_xy
-        mic_coords = np.column_stack([world_xy, np.full(n_mics, visor_cz)])
-
-    else:  # perimeter_faces
-        local_xy = sample_perimeter_points(n_mics, upper_l, upper_w, offset)
-        local_xy[:, 0] += upper_cx
-        world_xy = local_xy @ R.T + center_xy
-        mic_coords = np.column_stack([world_xy, np.full(n_mics, lower_belt_z)])
-
-    # Pre-sample ego source so configure_room_ray_tracing can enforce r_recv <= 0.70 * d_ego
-    ego_src: list[float] | None = None
-    min_mic_ego_dist: float | None = None
     if add_ego_source:
-        # C3 fix: motor/drive ego-noise radiates from open underbody channel between wheels
-        ego_local_xy = np.array(
-            [
-                base_cx + rng.uniform(-0.22 * base_l, 0.22 * base_l),
-                rng.uniform(-0.28 * base_w, 0.28 * base_w),
-            ],
-            dtype=float,
+        ego_local_list = (
+            [(str(lbl), [float(v) for v in pos]) for lbl, pos in ego_local_positions]
+            if ego_local_positions is not None
+            else _compute_stl_ego_local_sources(asset)
         )
-        ego_world_xy = ego_local_xy @ R.T + center_xy
-        ego_z = float(rng.uniform(0.02, max(0.025, z_clear - 0.015)))
-        ego_src = [float(ego_world_xy[0]), float(ego_world_xy[1]), ego_z]
-        min_mic_ego_dist = float(
-            np.min(np.linalg.norm(mic_coords - np.asarray(ego_src, dtype=float)[None, :], axis=1))
-        )
+        ego_sources: list[tuple[str, list[float]]] = []
+        for lbl, epos in ego_local_list:
+            ew_xy = np.asarray(epos[:2], dtype=float) @ R.T + center_xy
+            ego_sources.append((lbl, [float(ew_xy[0]), float(ew_xy[1]), float(epos[2]) + floor_gap]))
+    else:
+        ego_sources = []
 
-    # 3. Configure robot-appropriate ray tracing & cap polygonal max_order <= 2 (H1, H2)
+    min_mic_ego_dist = (
+        min(
+            float(np.min(np.linalg.norm(mic_coords - np.asarray(ep, dtype=float)[None, :], axis=1)))
+            for _, ep in ego_sources
+        )
+        if ego_sources
+        else None
+    )
+
+    # 3. Configure ray tracing & rebuild C++ libroom engine BEFORE adding mics/sources
     if adapt_ray_tracing:
-        spans = scene.spec.room_dim
         configure_room_ray_tracing(
             scene.room,
             is_semi_outdoor=scene.spec.is_semi_outdoor,
             is_robot=True,
-            min_room_span=float(min(spans)),
-            min_chassis_dim=min(L, W),
+            min_room_span=float(min(scene.spec.room_dim)),
+            min_chassis_dim=max(0.18, min(L, W)),
             min_mic_ego_dist=min_mic_ego_dist,
             has_directional_mics=has_dir_mics,
             energy_thres=1e-6,
         )
-
-    # 4. Rebuild C++ libroom engine BEFORE adding mics/sources!
     rebuild_room_engine(scene.room)
 
-    # 5. Add microphones (via add_microphone to bypass pra 0.11.1 add_microphone_array RT guard)
+    # 4. Guarantee every mic & ego point sits strictly in free air outside every STL link
+    for m in range(n_mics):
+        mic_coords[m] = _ensure_point_outside_robot(
+            mic_coords[m], center_xy, scene.room, robot_part_boxes
+        )
+        mic_coords[m, 2] = float(np.clip(mic_coords[m, 2], 0.03, scene.spec.height - 0.05))
+    for i, (lbl, ep) in enumerate(ego_sources):
+        safe_ep = _ensure_point_outside_robot(
+            np.asarray(ep, dtype=float), center_xy, scene.room, robot_part_boxes
+        )
+        safe_ep[2] = float(np.clip(safe_ep[2], 0.03, scene.spec.height - 0.05))
+        ego_sources[i] = (lbl, [float(v) for v in safe_ep])
+
+    # 5. Attach microphones
     dir_meta: list[dict] | None = None
     if has_dir_mics:
         dir_meta = []
         for m in range(n_mics):
             az = float(np.arctan2(mic_coords[m, 1] - cy, mic_coords[m, 0] - cx))
-            d_obj = make_mic_directivity(eff_directivity, azimuth_rad=az, colatitude_rad=float(np.pi / 2.0))
+            d_obj = make_mic_directivity(
+                eff_directivity, azimuth_rad=az, colatitude_rad=float(np.pi / 2.0)
+            )
             scene.room.add_microphone([float(v) for v in mic_coords[m]], directivity=d_obj)
-            dir_meta.append({"pattern": eff_directivity, "azimuth_rad": round(az, 4), "colatitude_rad": round(float(np.pi / 2.0), 4)})
+            dir_meta.append(
+                {
+                    "pattern": eff_directivity,
+                    "azimuth_rad": round(az, 4),
+                    "colatitude_rad": round(float(np.pi / 2.0), 4),
+                }
+            )
     else:
         for m in range(n_mics):
             scene.room.add_microphone([float(v) for v in mic_coords[m]])
 
-    # Compute array aperture (max pairwise mic distance)
-    aperture_m = 0.0
-    if n_mics >= 2:
-        diffs = mic_coords[:, None, :] - mic_coords[None, :, :]
-        aperture_m = float(np.max(np.linalg.norm(diffs, axis=2)))
+    aperture_m = (
+        float(np.max(np.linalg.norm(mic_coords[:, None, :] - mic_coords[None, :, :], axis=2)))
+        if n_mics >= 2
+        else 0.0
+    )
 
     scene.spec.mic_array = MicArraySpec(
         positions=mic_coords.astype(float),
         layout=layout,
         n_mics=n_mics,
-        form_factor=form_factor,
+        form_factor=asset.name,
         housing_filter=eff_filter,
         aperture_m=round(aperture_m, 4),
         directivities=dir_meta,
         body_parts=body_parts,
         robot_center_xy=(cx, cy),
         yaw_rad=yaw,
-        chassis_lwh=(round(L, 4), round(W, 4), round(z_top, 4)),
-        chassis_z_clearance=round(z_clear, 4),
-        turret_w=round(turret_w, 4) if turret_w is not None else None,
-        turret_h=round(turret_h, 4) if turret_h is not None else None,
-        ring_radius=round(ring_radius, 4) if ring_radius is not None else None,
+        chassis_lwh=(round(L, 4), round(W, 4), round(H, 4)),
+        chassis_z_clearance=round(floor_gap, 4),
+        ring_radius=ring_radius,
     )
 
-    # 6. Add event, noise, and ego sources (all strictly in free air!)
+    # 6. Add event, noise, and ego sources in free air
     z_bounds = src_z_range or (0.5, min(2.5, scene.spec.height - 0.5))
     mic_pts = [mic_coords[m] for m in range(n_mics)]
     event_src = None
     noise_src = None
-
-    def _pick_source(min_dist_to: list) -> list[float]:
-        if support_surfaces:
-            for _ in range(len(support_surfaces) * 3):
-                surf_poly, z_lo, z_hi = support_surfaces[int(rng.integers(0, len(support_surfaces)))]
-                xs, ys = surf_poly[:, 0], surf_poly[:, 1]
-                eff_margin = min(wall_margin, 0.25 * min(float(xs.max() - xs.min()), float(ys.max() - ys.min())))
-                try:
-                    return sample_free_point(
-                        rng,
-                        surf_poly,
-                        scene.spec.height,
-                        (z_lo, z_hi),
-                        scene.spec.obstacles,
-                        wall_margin=max(0.15, eff_margin),
-                        obstacle_margin=0.18,
-                        min_dist_to=min_dist_to,
-                        min_dist=min_src_mic_dist,
-                    )
-                except RuntimeError:
-                    continue
-        return sample_free_point(
-            rng,
-            scene.spec.footprint_xy,
-            scene.spec.height,
-            z_bounds,
-            scene.spec.obstacles,
-            wall_margin=wall_margin,
-            obstacle_margin=0.18,
-            min_dist_to=min_dist_to,
-            min_dist=min_src_mic_dist,
-        )
+    event_srcs: list[list[float]] = []
 
     if add_event_noise_sources:
+        def _pick_source(min_dist_to: list) -> list[float]:
+            if support_surfaces:
+                for _ in range(len(support_surfaces) * 3):
+                    sp, zlo, zhi = support_surfaces[int(rng.integers(0, len(support_surfaces)))]
+                    xs, ys = sp[:, 0], sp[:, 1]
+                    em = min(
+                        wall_margin,
+                        0.25 * min(float(xs.max() - xs.min()), float(ys.max() - ys.min())),
+                    )
+                    try:
+                        return sample_free_point(
+                            rng,
+                            sp,
+                            scene.spec.height,
+                            (zlo, zhi),
+                            scene.spec.obstacles,
+                            wall_margin=max(0.15, em),
+                            obstacle_margin=0.18,
+                            min_dist_to=min_dist_to,
+                            min_dist=min_src_mic_dist,
+                        )
+                    except RuntimeError:
+                        continue
+            return sample_free_point(
+                rng,
+                scene.spec.footprint_xy,
+                scene.spec.height,
+                z_bounds,
+                scene.spec.obstacles,
+                wall_margin=wall_margin,
+                obstacle_margin=0.18,
+                min_dist_to=min_dist_to,
+                min_dist=min_src_mic_dist,
+            )
+
         event_src = _pick_source(mic_pts)
         noise_src = _pick_source(mic_pts + [event_src])
         event_srcs = [event_src]
@@ -1119,7 +851,7 @@ def attach_robot_array(
             SourceSpec(
                 index=len(scene.room.sources) - 1,
                 role="event",
-                position=(event_src[0], event_src[1], event_src[2]),
+                position=tuple(event_src),
                 label="Target event",
             )
         )
@@ -1128,7 +860,7 @@ def attach_robot_array(
             SourceSpec(
                 index=len(scene.room.sources) - 1,
                 role="noise",
-                position=(noise_src[0], noise_src[1], noise_src[2]),
+                position=tuple(noise_src),
                 label="Background noise",
             )
         )
@@ -1138,21 +870,19 @@ def attach_robot_array(
                 SourceSpec(
                     index=len(scene.room.sources) - 1,
                     role="event",
-                    position=(ev_k[0], ev_k[1], ev_k[2]),
+                    position=tuple(ev_k),
                     label=f"Target event {k}",
                 )
             )
-    else:
-        event_srcs = []
 
-    if ego_src is not None:
-        scene.room.add_source(ego_src)
+    for lbl, ep in ego_sources:
+        scene.room.add_source(ep)
         scene.spec.sources.append(
             SourceSpec(
                 index=len(scene.room.sources) - 1,
                 role="ego",
-                position=(ego_src[0], ego_src[1], ego_src[2]),
-                label="Robot ego noise",
+                position=tuple(ep),
+                label=lbl,
             )
         )
 
@@ -1161,17 +891,19 @@ def attach_robot_array(
     return {
         "n_mics": n_mics,
         "n_events": len(event_srcs),
+        "form_factor": asset.name,
+        "robot_source": asset.source_path,
+        "total_cad_triangles": asset.total_triangles,
+        "acoustic_triangles": total_acoustic_tris,
         "array_layout": layout,
-        "chassis_lwh": [round(L, 3), round(W, 3), round(z_top, 3)],
-        "chassis_z_clearance": round(z_clear, 3),
-        "turret_w": round(turret_w, 3) if turret_w is not None else None,
-        "turret_h": round(turret_h, 3) if turret_h is not None else None,
-        "ring_radius": round(ring_radius, 3) if ring_radius is not None else None,
+        "chassis_lwh": [round(L, 4), round(W, 4), round(H, 4)],
+        "chassis_z_clearance": round(floor_gap, 4),
         "yaw_deg": round(float(np.degrees(yaw)), 1),
         "robot_center": [round(cx, 3), round(cy, 3)],
         "mic_coords": mic_coords,
         "event_src": event_src,
         "event_srcs": event_srcs,
         "noise_src": noise_src,
-        "ego_src": ego_src,
+        "ego_src": ego_sources[0][1] if ego_sources else None,
+        "ego_sources": ego_sources,
     }

@@ -125,10 +125,15 @@ def build_scene(
     robot: bool = False,
     n_mics: int | None = None,
     layout: str | None = None,
-    form_factor: str = "wheeled_amr",
+    form_factor: str = "unitree_g1",
+    robot_stl: str | None = None,
     directivity: str | None = None,
     housing_filter: str | None = None,
     n_events: int = 1,
+    acoustic_mesh_mode: str = "convex_links",
+    acoustic_voxel_m: float = 0.055,
+    mesh_scale: float = 1.0,
+    keyframe: str = "stand",
     compute_rir: bool = True,
     add_default_sources: bool = True,
     rng: np.random.Generator | None = None,
@@ -140,9 +145,11 @@ def build_scene(
         env_name: Registered environment key (see `list_envs()`).
         seed: Deterministic RNG seed for room geometry, materials, and libroom.
         fs: Sample rate in Hz (default 32000).
-        robot: If True, attaches a rotated robot chassis + N-mic array + ego source.
+        robot: If True, attaches an STL / MuJoCo Menagerie robot + N-mic array + ego source.
         n_mics: Optional mic count when `robot=True` (default Uniform{2..8}).
-        layout: Optional robot layout (`top_ring_turret`, `perimeter_faces`, `front_linear_bar`).
+        layout: Optional robot layout (`head_ring`, `head_and_chest`, `perimeter`, `front_linear`, or `3d`).
+        form_factor: Built-in robot name (default `unitree_g1`) or path to any `.stl`/`.obj`/MJCF `.xml`/folder.
+        robot_stl: Explicit path override to any `.stl`, `.obj`, `.xml`, or `mujoco_menagerie` robot directory.
         compute_rir: If True (default), runs `scene.compute_rir()` before returning.
         add_default_sources: If True (default), populates mic + event/noise (+ ego) sources.
         rng: Optional pre-existing numpy Generator (otherwise created from `seed`).
@@ -170,9 +177,14 @@ def build_scene(
             min_src_mic_dist=hints.min_src_mic_dist,
             support_surfaces=hints.support_surfaces,
             form_factor=form_factor,
+            robot_stl=robot_stl,
             directivity=directivity,
             housing_filter=housing_filter,
             n_events=n_events,
+            acoustic_mesh_mode=acoustic_mesh_mode,
+            acoustic_voxel_m=acoustic_voxel_m,
+            mesh_scale=mesh_scale,
+            keyframe=keyframe,
         )
     elif add_default_sources:
         if hints.support_surfaces:
@@ -276,7 +288,8 @@ def build_robot_scene(
     fs: int = 32000,
     n_mics: int | None = None,
     layout: str | None = None,
-    form_factor: str = "wheeled_amr",
+    form_factor: str = "unitree_g1",
+    robot_stl: str | None = None,
     directivity: str | None = None,
     housing_filter: str | None = None,
     n_events: int = 1,
@@ -292,6 +305,7 @@ def build_robot_scene(
         n_mics=n_mics,
         layout=layout,
         form_factor=form_factor,
+        robot_stl=robot_stl,
         directivity=directivity,
         housing_filter=housing_filter,
         n_events=n_events,

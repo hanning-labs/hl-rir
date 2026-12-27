@@ -59,10 +59,14 @@ def _add_scene_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--form-factor",
         "--form_factor",
+        "--robot-stl",
+        "--robot_stl",
         dest="form_factor",
-        choices=list(ROBOT_FORM_FACTORS),
-        default="wheeled_amr",
-        help="Robot form factor when --robot is set (default wheeled_amr)",
+        default="unitree_g1",
+        help=(
+            "Built-in robot name (e.g. unitree_g1) or path to any .stl, .obj, "
+            "MuJoCo .xml, or mujoco_menagerie robot folder (default unitree_g1)"
+        ),
     )
     parser.add_argument(
         "--directivity",
