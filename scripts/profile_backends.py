@@ -34,6 +34,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import hlrir
+from hlrir.backends import get_backend, pack_scene_geometry
 from hlrir.envs import attach_robot_array, build_scene
 from hlrir.envs.schema import (
     _apply_optical_shadow_diffraction_floor,
@@ -329,24 +330,19 @@ def _run_once_libroom(case_id: str, fs: int) -> dict[str, Any]:
     is_shoebox = bool(meta.get("is_shoebox"))
     room: pra.Room = obj if is_shoebox else obj.room
 
-    # Stage 1: ISM (if enabled)
-    t_ism0 = time.perf_counter()
-    if room.simulator_state.get("ism_needed", False) and not room.simulator_state.get("ism_done", False):
-        room.image_source_model()
-    t_ism = (time.perf_counter() - t_ism0) * 1000.0
+    # Measure geometry packing latency (used by Warp backends in Step 2+; excluded from libroom total_ms)
+    pkt = pack_scene_geometry(obj, use_full_cad=True)
+    t_pack = float(pkt.pack_time_ms)
 
-    # Stage 2: Ray tracing
-    t_rt0 = time.perf_counter()
-    if room.simulator_state.get("rt_needed", False) and not room.simulator_state.get("rt_done", False):
-        room.ray_tracing()
-    t_rt = (time.perf_counter() - t_rt0) * 1000.0
-
-    # Stage 3: Tail synthesis + HPF + diffraction floor
+    # Run via LibroomBackend so Step 1 exercises the exact AcousticBackend protocol
+    be = get_backend("libroom")
+    res = be.compute_rir(obj)
+    t_ism = float(res.timings.ism_ms)
+    t_rt = float(res.timings.ray_trace_ms)
     t_syn0 = time.perf_counter()
-    room.compute_rir()
     if not is_shoebox:
         _apply_optical_shadow_diffraction_floor(obj)
-    t_syn = (time.perf_counter() - t_syn0) * 1000.0
+    t_syn = float(res.timings.tail_synth_ms) + (time.perf_counter() - t_syn0) * 1000.0
 
     n_mics = len(room.rir)
     n_srcs = len(room.rir[0]) if n_mics else 0
@@ -419,7 +415,7 @@ def _run_once_libroom(case_id: str, fs: int) -> dict[str, Any]:
         "time_thres_s": time_thres,
         "compile_cold_ms": 0.0,
         "scene_build_ms": t_build,
-        "geom_pack_ms": 0.0,
+        "geom_pack_ms": t_pack,
         "bvh_build_ms": 0.0,
         "ism_ms": t_ism,
         "ray_trace_ms": t_rt,

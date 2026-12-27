@@ -206,6 +206,154 @@ def rot2d(yaw_rad: float) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
+# 3D planar polygon triangulation (shared by backends & hlrir.viz)
+# ---------------------------------------------------------------------------
+
+def polygon_normal_newell(vertices: np.ndarray) -> np.ndarray:
+    """Robust unit normal of a 3D planar polygon `(M, 3)` via Newell's method."""
+    v = np.asarray(vertices, dtype=float)
+    if len(v) < 3:
+        return np.array([0.0, 0.0, 1.0], dtype=float)
+    v_next = np.roll(v, -1, axis=0)
+    n = np.array(
+        [
+            np.sum((v[:, 1] - v_next[:, 1]) * (v[:, 2] + v_next[:, 2])),
+            np.sum((v[:, 2] - v_next[:, 2]) * (v[:, 0] + v_next[:, 0])),
+            np.sum((v[:, 0] - v_next[:, 0]) * (v[:, 1] + v_next[:, 1])),
+        ],
+        dtype=float,
+    )
+    norm = float(np.linalg.norm(n))
+    if norm < 1e-12:
+        return np.array([0.0, 0.0, 1.0], dtype=float)
+    return n / norm
+
+
+def plane_basis(normal: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Construct right-handed orthonormal basis `(u, v, n)` for a plane normal."""
+    n = np.asarray(normal, dtype=float)
+    n_len = float(np.linalg.norm(n))
+    if n_len < 1e-12:
+        n = np.array([0.0, 0.0, 1.0], dtype=float)
+    else:
+        n = n / n_len
+    ref = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    u = np.cross(n, ref)
+    u /= max(float(np.linalg.norm(u)), 1e-12)
+    v = np.cross(n, u)
+    v /= max(float(np.linalg.norm(v)), 1e-12)
+    return u, v, n
+
+
+def _point_in_triangle_2d(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> bool:
+    """Check if 2D point `p` lies inside or on boundary of CCW triangle `(a, b, c)`."""
+    c1 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+    c2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0])
+    c3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0])
+    eps = -1e-10
+    return (c1 >= eps) and (c2 >= eps) and (c3 >= eps)
+
+
+def triangulate_polygon_3d(
+    vertices: np.ndarray, normal: np.ndarray | None = None
+) -> np.ndarray:
+    """Triangulate any simple 3D planar polygon (convex or concave) via ear clipping.
+
+    Returns integer index array of shape `(T, 3)` indexing into `vertices`.
+    """
+    v = np.asarray(vertices, dtype=float)
+    m = len(v)
+    if m < 3:
+        return np.zeros((0, 3), dtype=np.int32)
+    if m == 3:
+        return np.array([[0, 1, 2]], dtype=np.int32)
+
+    n = polygon_normal_newell(v) if normal is None else np.asarray(normal, dtype=float)
+    if float(np.linalg.norm(n)) < 1e-12:
+        n = polygon_normal_newell(v)
+    u, w, _ = plane_basis(n)
+    origin = v[0]
+    rel = v - origin
+    pts2d = np.column_stack([rel @ u, rel @ w])
+
+    # Remove consecutive near-duplicate vertices while keeping original indices
+    keep = [0]
+    for i in range(1, m):
+        if np.linalg.norm(pts2d[i] - pts2d[keep[-1]]) > 1e-9:
+            keep.append(i)
+    if len(keep) > 1 and np.linalg.norm(pts2d[keep[-1]] - pts2d[keep[0]]) < 1e-9:
+        keep.pop()
+    if len(keep) < 3:
+        return np.zeros((0, 3), dtype=np.int32)
+    if len(keep) == 3:
+        return np.array([[keep[0], keep[1], keep[2]]], dtype=np.int32)
+
+    # Signed area in 2D local frame; ensure CCW order for ear clipping
+    px = pts2d[keep, 0]
+    py = pts2d[keep, 1]
+    area = 0.5 * float(np.sum(px * np.roll(py, -1) - np.roll(px, -1) * py))
+    reversed_winding = False
+    if area < 0.0:
+        keep = keep[::-1]
+        reversed_winding = True
+
+    idx = list(keep)
+    tris: list[tuple[int, int, int]] = []
+    guard = 0
+    max_iters = len(idx) * len(idx) + 16
+
+    while len(idx) > 3 and guard < max_iters:
+        guard += 1
+        ear_found = False
+        k_len = len(idx)
+        for i in range(k_len):
+            i_prev = idx[(i - 1) % k_len]
+            i_curr = idx[i]
+            i_next = idx[(i + 1) % k_len]
+            a, b, c = pts2d[i_prev], pts2d[i_curr], pts2d[i_next]
+            cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            if cross <= 1e-11:
+                continue  # reflex or collinear vertex
+            has_inside = False
+            for j in idx:
+                if j in (i_prev, i_curr, i_next):
+                    continue
+                if _point_in_triangle_2d(pts2d[j], a, b, c):
+                    has_inside = True
+                    break
+            if not has_inside:
+                tris.append((i_prev, i_curr, i_next))
+                idx.pop(i)
+                ear_found = True
+                break
+        if not ear_found:
+            tris.append((idx[0], idx[1], idx[2]))
+            idx.pop(1)
+
+    if len(idx) == 3:
+        tris.append((idx[0], idx[1], idx[2]))
+
+    tri_arr = np.array(tris, dtype=np.int32)
+    if reversed_winding and len(tri_arr) > 0:
+        tri_arr = tri_arr[:, [0, 2, 1]]
+    return tri_arr
+
+
+def polygon_area_3d(vertices: np.ndarray, triangles: np.ndarray | None = None) -> float:
+    """Compute exact surface area of a 3D planar polygon."""
+    v = np.asarray(vertices, dtype=float)
+    if len(v) < 3:
+        return 0.0
+    tris = triangulate_polygon_3d(v) if triangles is None else triangles
+    if len(tris) == 0:
+        return 0.0
+    a = v[tris[:, 0]]
+    b = v[tris[:, 1]]
+    c = v[tris[:, 2]]
+    return float(0.5 * np.sum(np.linalg.norm(np.cross(b - a, c - a), axis=1)))
+
+
+# ---------------------------------------------------------------------------
 # Oriented 3D box obstacle
 # ---------------------------------------------------------------------------
 

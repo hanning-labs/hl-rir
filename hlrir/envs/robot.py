@@ -27,7 +27,7 @@ from hlrir.envs.geometry import (
     sample_free_box_pose,
     sample_free_point,
 )
-from hlrir.envs.materials import make_material
+from hlrir.envs.materials import make_material, safe_resample_material
 from hlrir.envs.schema import (
     EnvironmentScene,
     MicArraySpec,
@@ -675,6 +675,26 @@ def attach_robot_array(
         )
         total_acoustic_tris += int(len(w_tris))
 
+    # Preserve exact sampled & resampled per-group materials on RobotMeshSpec for GPU backends
+    if scene.room.is_multi_band:
+        n_bands = len(scene.room.octave_bands.centers)
+        for mat_obj in (chassis_mat, dark_mat):
+            if len(mat_obj.absorption_coeffs) != n_bands:
+                safe_resample_material(mat_obj, scene.room.octave_bands, is_open=False)
+
+    part_materials = {
+        "metal": {
+            "name": "robot_chassis_metal",
+            "absorption": [float(v) for v in np.atleast_1d(chassis_mat.absorption_coeffs)],
+            "scattering": [float(v) for v in np.atleast_1d(chassis_mat.scattering_coeffs)],
+        },
+        "dark": {
+            "name": "robot_rubber_tire",
+            "absorption": [float(v) for v in np.atleast_1d(dark_mat.absorption_coeffs)],
+            "scattering": [float(v) for v in np.atleast_1d(dark_mat.scattering_coeffs)],
+        },
+    }
+
     # Record full CAD STL asset metadata (including all raw CAD triangles for GPU backend)
     scene.spec.robot_mesh = RobotMeshSpec(
         name=asset.name,
@@ -688,6 +708,7 @@ def attach_robot_array(
         acoustic_mode=acoustic_mesh_mode,
         keyframe=asset.keyframe,
         part_names=[p.name for p in asset.parts],
+        part_materials=part_materials,
         asset=asset,
     )
 

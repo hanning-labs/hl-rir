@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 from scipy.spatial import ConvexHull
@@ -87,6 +87,27 @@ class RobotMeshAsset:
             return np.zeros((0, 3, 3), dtype=np.float64)
         return np.vstack([p.triangles for p in self.parts])
 
+    def full_triangles_with_parts(
+        self, *, dtype: Any = np.float32
+    ) -> tuple[np.ndarray, np.ndarray, list[str]]:
+        """Return `(local_triangles (T, 3, 3), part_ids (T,) int32, part_material_hints)`.
+
+        Preserves per-link material hints (`metal`, `black`, `rubber`, etc.) for
+        GPU BVH ray-tracing backends without duplicating vertex copies per room.
+        """
+        if not self.parts:
+            return (
+                np.zeros((0, 3, 3), dtype=dtype),
+                np.zeros((0,), dtype=np.int32),
+                [],
+            )
+        tris = np.vstack([p.triangles for p in self.parts]).astype(dtype, copy=False)
+        part_ids = np.concatenate(
+            [np.full(p.n_triangles, idx, dtype=np.int32) for idx, p in enumerate(self.parts)]
+        )
+        hints = [str(p.material_hint) for p in self.parts]
+        return np.ascontiguousarray(tris), part_ids, hints
+
     def world_triangles(
         self,
         center_xy: tuple[float, float],
@@ -95,6 +116,21 @@ class RobotMeshAsset:
     ) -> np.ndarray:
         """Transform full CAD STL triangles into world coordinates `(T_total, 3, 3)`."""
         return transform_triangles(self.full_triangles_local(), center_xy, yaw_rad, z_offset)
+
+    def world_triangles_with_parts(
+        self,
+        center_xy: tuple[float, float],
+        yaw_rad: float,
+        z_offset: float = 0.003,
+        *,
+        dtype: Any = np.float32,
+    ) -> tuple[np.ndarray, np.ndarray, list[str]]:
+        """Transform full CAD triangles into world coords while preserving per-part material hints."""
+        local_tris, part_ids, hints = self.full_triangles_with_parts(dtype=np.float64)
+        world_tris = transform_triangles(local_tris, center_xy, yaw_rad, z_offset).astype(
+            dtype, copy=False
+        )
+        return np.ascontiguousarray(world_tris), part_ids, hints
 
     def all_vertices_local(self) -> np.ndarray:
         """All local CAD vertices as `(V, 3)` float64."""

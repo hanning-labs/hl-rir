@@ -16,6 +16,17 @@ try:
 except PackageNotFoundError:
     __version__ = "0.1.0"
 
+from hlrir.backends import (
+    BACKEND_NAMES,
+    AcousticBackend,
+    BackendConfig,
+    SceneGeometryPacket,
+    TraceResult,
+    TraceTimings,
+    get_backend,
+    list_backends,
+    pack_scene_geometry,
+)
 from hlrir.envs import (
     ALL_ENVS,
     ALL_OBJECT_TYPES,
@@ -54,6 +65,16 @@ from hlrir.viz import (
 
 __all__ = [
     "__version__",
+    # Backends & geometry packing
+    "BACKEND_NAMES",
+    "AcousticBackend",
+    "BackendConfig",
+    "SceneGeometryPacket",
+    "TraceResult",
+    "TraceTimings",
+    "get_backend",
+    "list_backends",
+    "pack_scene_geometry",
     # Environments, objects & robot array
     "ALL_ENVS",
     "ALL_OBJECT_TYPES",

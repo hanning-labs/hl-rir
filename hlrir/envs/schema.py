@@ -352,6 +352,7 @@ class RobotMeshSpec:
     acoustic_mode: str = "convex_links"
     keyframe: str = "stand"
     part_names: list[str] = field(default_factory=list)
+    part_materials: dict[str, dict[str, Any]] = field(default_factory=dict)
     asset: Any = field(default=None, repr=False)  # Live `RobotMeshAsset` holding full CAD STL triangles
 
     def world_triangles(self) -> np.ndarray:
@@ -359,6 +360,20 @@ class RobotMeshSpec:
         if self.asset is None:
             return np.zeros((0, 3, 3), dtype=np.float64)
         return self.asset.world_triangles(self.center_xy, self.yaw_rad, self.z_offset)
+
+    def world_triangles_with_parts(
+        self, *, dtype: Any = np.float32
+    ) -> tuple[np.ndarray, np.ndarray, list[str]]:
+        """Return `(world_triangles (T, 3, 3), part_ids (T,) int32, part_material_hints)`."""
+        if self.asset is None:
+            return (
+                np.zeros((0, 3, 3), dtype=dtype),
+                np.zeros((0,), dtype=np.int32),
+                [],
+            )
+        return self.asset.world_triangles_with_parts(
+            self.center_xy, self.yaw_rad, self.z_offset, dtype=dtype
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -855,10 +870,23 @@ class EnvironmentScene:
             self.spec.acoustics.event_dist_median_m = float(np.median(dists))
             self.spec.acoustics.event_dist_m = float(np.median(dists))
 
-    def compute_rir(self, force: bool = False) -> None:
-        """Compute RIRs on `self.room` (if not already done) and populate `spec.acoustics`."""
+    def compute_rir(
+        self,
+        force: bool = False,
+        *,
+        backend: str = "libroom",
+        backend_config: Any = None,
+    ) -> None:
+        """Compute RIRs on `self.room` via `backend` and populate `spec.acoustics`."""
         if force or not self.rirs_computed:
-            self.room.compute_rir()
+            from hlrir.backends import get_backend
+
+            be = get_backend(backend)
+            trace_res = be.compute_rir(self, config=backend_config)
+            self.spec.extra["backend"] = {
+                **trace_res.metadata,
+                "timings": trace_res.timings.to_dict(),
+            }
             _apply_optical_shadow_diffraction_floor(self)
         self.populate_geometry_acoustics()
 

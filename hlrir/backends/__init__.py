@@ -1,0 +1,97 @@
+"""Acoustic ray-tracing backend registry (`libroom`, `warp-cpu`, `warp-gpu`, `auto`)."""
+
+from __future__ import annotations
+
+from hlrir.backends.base import AcousticBackend, BackendConfig, TraceResult, TraceTimings
+from hlrir.backends.cpu_libroom import LibroomBackend
+from hlrir.backends.geometry_pack import (
+    FLAG_NONE,
+    FLAG_OBSTACLE,
+    FLAG_OPEN_PORTAL,
+    FLAG_OPEN_SKY,
+    FLAG_ROBOT_CAD,
+    FLAG_ROOM_WALL,
+    MaterialTable,
+    RobotMeshPacket,
+    RoomMeshPacket,
+    SceneGeometryPacket,
+    pack_scene_geometry,
+)
+from hlrir.backends.synthesis import histograms_to_rirs
+
+BACKEND_NAMES: tuple[str, ...] = ("libroom", "warp-cpu", "warp-gpu", "auto")
+
+
+def is_warp_available() -> bool:
+    try:
+        import warp  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def is_cuda_available() -> bool:
+    try:
+        import warp as wp  # type: ignore
+
+        return bool(wp.is_cuda_available())
+    except Exception:
+        return False
+
+
+def resolve_backend_name(name: str = "libroom") -> str:
+    """Resolve `'auto'` or validate an explicit backend name."""
+    norm = str(name).strip().lower()
+    if norm not in BACKEND_NAMES:
+        raise ValueError(
+            f"Unknown acoustic backend {name!r}; expected one of {BACKEND_NAMES}"
+        )
+    if norm == "auto":
+        # Warp backends come online in Step 2; fall back cleanly to libroom in Step 1.
+        return "libroom"
+    return norm
+
+
+def get_backend(name: str = "libroom") -> AcousticBackend:
+    """Instantiate the requested `AcousticBackend`."""
+    resolved = resolve_backend_name(name)
+    if resolved == "libroom":
+        return LibroomBackend()
+    if resolved in ("warp-cpu", "warp-gpu"):
+        raise NotImplementedError(
+            f"Acoustic backend {resolved!r} is scheduled for Step 2 (warp_bvh.py)."
+        )
+    raise ValueError(f"Unknown acoustic backend {name!r}")
+
+
+def list_backends() -> list[str]:
+    """Return available backend names on the current host."""
+    return ["libroom"]
+
+
+__all__ = [
+    "AcousticBackend",
+    "BACKEND_NAMES",
+    "BackendConfig",
+    "FLAG_NONE",
+    "FLAG_OBSTACLE",
+    "FLAG_OPEN_PORTAL",
+    "FLAG_OPEN_SKY",
+    "FLAG_ROBOT_CAD",
+    "FLAG_ROOM_WALL",
+    "LibroomBackend",
+    "MaterialTable",
+    "RobotMeshPacket",
+    "RoomMeshPacket",
+    "SceneGeometryPacket",
+    "TraceResult",
+    "TraceTimings",
+    "get_backend",
+    "histograms_to_rirs",
+    "is_cuda_available",
+    "is_warp_available",
+    "list_backends",
+    "pack_scene_geometry",
+    "resolve_backend_name",
+]
