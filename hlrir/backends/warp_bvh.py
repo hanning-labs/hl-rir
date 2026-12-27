@@ -1,13 +1,19 @@
-"""NVIDIA Warp (`warp-lang`) BVH acoustic ray-tracing backend (`warp-cpu` & `warp-gpu`).
+"""NVIDIA Warp (`warp-lang`) BVH acoustic ray-tracing & ISM backend (`warp-cpu` & `warp-gpu`).
 
-Implements exact Schröder & Vorländer (2011) simultaneous 8-band acoustic ray
-tracing with diffuse rain (next-event estimation), unbiased frequency-dependent
-scattering branching, spherical-cap receiver solid-angle normalization matching
-`pyroomacoustics` `1/d^2` energy convention, and two-mesh BVH traversal:
-  - Per-room static `wp.Mesh` (world space, non-robot room shell + obstacles)
-  - Cached local-frame full CAD robot `wp.Mesh` (e.g. 393,270 Unitree G1 tris),
-    queried via rigid world-to-robot transform + fast local AABB slab rejection
-    with zero per-room robot BVH rebuilds.
+Implements:
+  1. Standalone exact analytical Image Source Method (orders 0..max_order <= 2)
+     validated with Warp BVH shadow/reflection rays against BOTH room walls AND
+     all 393,270 full Unitree G1 CAD STL triangles (zero `libroom` calls).
+  2. Simultaneous 8-band Schröder & Vorländer (2011) acoustic ray tracing with
+     diffuse rain (next-event estimation), unbiased O(1)-variance frequency-
+     dependent scattering, exact `1/d^2` energy normalization, and two-mesh BVH:
+       - Per-room static `wp.Mesh` (world space, non-robot room shell + obstacles)
+       - Cached local-frame full CAD robot `wp.Mesh` queried via rigid transform
+         + local AABB slab rejection (zero per-room robot BVH rebuilds).
+  3. Analytic `CardioidFamily` directivity mode (exact continuous `g(theta)^2`
+     power weighting inside the kernel, 64x smaller histogram buffer, zero
+     angular quantization) alongside 64-bin Fibonacci grid mode for
+     `MeasuredDirectivity` / HRTF / `libroom` parity.
 
 Runs the exact same `@wp.kernel` source on `device="cpu"` (`warp-cpu`) and
 `device="cuda:0"` (`warp-gpu`).
@@ -23,16 +29,18 @@ from typing import Any
 
 import numpy as np
 import pyroomacoustics as pra
-from pyroomacoustics.directivities import MeasuredDirectivity
+from pyroomacoustics.directivities import CardioidFamily, MeasuredDirectivity
 from pyroomacoustics.room import fibonacci_spherical_sampling
-from pyroomacoustics.simulation.ism import compute_ism_rir
 
 from hlrir.backends.base import BackendConfig, TraceResult, TraceTimings
 from hlrir.backends.geometry_pack import (
     FLAG_OPEN_SKY,
     RobotMeshPacket,
-    SceneGeometryPacket,
     pack_scene_geometry,
+)
+from hlrir.backends.ism import (
+    enumerate_ism_candidates,
+    synthesize_ism_rirs_for_source,
 )
 from hlrir.backends.synthesis import histograms_to_rirs
 
@@ -47,7 +55,6 @@ def _ensure_warp_init():
     import warp as wp  # type: ignore
 
     if not _WARP_INITIALIZED:
-        # Ensure cache dir is writable (important in sandboxed or read-only-HOME containers)
         default_cache = getattr(wp.config, "kernel_cache_dir", None)
         writable = False
         if default_cache:
@@ -71,18 +78,19 @@ def _ensure_warp_init():
 
 
 # ---------------------------------------------------------------------------
-# Warp device functions & acoustic ray-tracing kernel (lazy-defined on import)
+# Warp device functions & kernels (lazy-defined on first use)
 # ---------------------------------------------------------------------------
 
 _KERNELS_BUILT: bool = False
 _TRACE_KERNEL: Any = None
+_VALIDATE_ISM_KERNEL: Any = None
 
 
-def _get_trace_kernel():
-    """Build and return the Warp 8-band acoustic ray-tracing kernel."""
-    global _KERNELS_BUILT, _TRACE_KERNEL
+def _get_kernels() -> tuple[Any, Any]:
+    """Build and return `(trace_acoustic_rays_kernel, validate_ism_paths_kernel)`."""
+    global _KERNELS_BUILT, _TRACE_KERNEL, _VALIDATE_ISM_KERNEL
     if _KERNELS_BUILT:
-        return _TRACE_KERNEL
+        return _TRACE_KERNEL, _VALIDATE_ISM_KERNEL
 
     wp = _ensure_warp_init()
     vec8f = wp.types.vector(length=8, dtype=wp.float32)
@@ -253,7 +261,6 @@ def _get_trace_kernel():
         x_loc = r_disk * wp.cos(phi)
         y_loc = r_disk * wp.sin(phi)
 
-        # Build orthonormal tangent frame (t1, t2, n_air)
         if wp.abs(n_air[0]) < 0.9:
             ref = wp.vec3(1.0, 0.0, 0.0)
         else:
@@ -262,6 +269,265 @@ def _get_trace_kernel():
         t2 = wp.cross(n_air, t1)
         d = wp.normalize(t1 * x_loc + t2 * y_loc + n_air * z_loc)
         return d, rng
+
+    @wp.kernel
+    def validate_ism_paths_kernel(
+        room_mesh_id: wp.uint64,
+        room_tri_wall_ids: wp.array(dtype=wp.int32),
+        has_robot: int,
+        robot_mesh_id: wp.uint64,
+        robot_cx: float,
+        robot_cy: float,
+        robot_z0: float,
+        robot_cos_y: float,
+        robot_sin_y: float,
+        robot_aabb_min: wp.vec3,
+        robot_aabb_max: wp.vec3,
+        cand_order: wp.array(dtype=wp.int32),
+        cand_p0: wp.array(dtype=wp.vec3),
+        cand_p1: wp.array(dtype=wp.vec3),
+        cand_p2: wp.array(dtype=wp.vec3),
+        cand_p3: wp.array(dtype=wp.vec3),
+        cand_n1: wp.array(dtype=wp.vec3),
+        cand_n2: wp.array(dtype=wp.vec3),
+        cand_w1: wp.array(dtype=wp.int32),
+        cand_w2: wp.array(dtype=wp.int32),
+        n_cands: int,
+        out_valid: wp.array(dtype=wp.int32),
+    ):
+        """Validate order 0/1/2 ISM paths against room polygon bounds + full 393k CAD STL."""
+        tid = wp.tid()
+        if tid >= n_cands:
+            return
+
+        ord_k = cand_order[tid]
+        p0 = cand_p0[tid]
+        p1 = cand_p1[tid]
+
+        # Order 0: direct unoccluded shadow ray p0 (mic) -> p1 (src)
+        if ord_k == 0:
+            v01 = p1 - p0
+            d01 = wp.length(v01)
+            if d01 <= 1.0e-5:
+                out_valid[tid] = 0
+                return
+            u01 = v01 / d01
+            eps0 = 5.0e-5 * wp.max(
+                1.0, wp.max(wp.abs(p0[0]), wp.max(wp.abs(p0[1]), wp.abs(p0[2])))
+            )
+            sh_t = d01 - 2.0 * eps0
+            if sh_t <= 1.0e-5:
+                out_valid[tid] = 1
+                return
+            hit0, m0, f0, t0, n0 = _query_scene_closest(
+                room_mesh_id,
+                has_robot,
+                robot_mesh_id,
+                robot_cx,
+                robot_cy,
+                robot_z0,
+                robot_cos_y,
+                robot_sin_y,
+                robot_aabb_min,
+                robot_aabb_max,
+                p0 + u01 * eps0,
+                u01,
+                sh_t,
+                -1,
+                -1,
+            )
+            out_valid[tid] = 1 if hit0 == 0 else 0
+            return
+
+        # Segment 1 (order 1 & 2): p0 (mic) -> p1 (must hit expected wall w1 at d01)
+        v01 = p1 - p0
+        d01 = wp.length(v01)
+        if d01 <= 1.0e-5:
+            out_valid[tid] = 0
+            return
+        u01 = v01 / d01
+        n1 = cand_n1[tid]
+        eps1 = 1.0e-4 * wp.max(
+            1.0, wp.max(wp.abs(p1[0]), wp.max(wp.abs(p1[1]), wp.abs(p1[2])))
+        )
+        p2 = cand_p2[tid]
+        is_edge_bounce = (ord_k == 2) and (wp.length(p2 - p1) <= 5.0e-4)
+
+        # Exact dihedral corner-edge order-2 bounce (p1 == p2): step strictly into air along -(n1 + n2)
+        # so neither segment aims into a zero-width float32 triangle seam.
+        if is_edge_bounce:
+            n_edge = wp.normalize(n1 + cand_n2[tid])
+            p_edge_air = p1 - n_edge * (2.0 * eps1)
+            v_me = p_edge_air - p0
+            d_me = wp.length(v_me)
+            if d_me > 2.0 * eps1:
+                u_me = v_me / d_me
+                h_me, m_me, f_me, t_me, n_me = _query_scene_closest(
+                    room_mesh_id,
+                    has_robot,
+                    robot_mesh_id,
+                    robot_cx,
+                    robot_cy,
+                    robot_z0,
+                    robot_cos_y,
+                    robot_sin_y,
+                    robot_aabb_min,
+                    robot_aabb_max,
+                    p0,
+                    u_me,
+                    d_me - eps1,
+                    -1,
+                    -1,
+                )
+                if h_me != 0:
+                    out_valid[tid] = 0
+                    return
+            p3 = cand_p3[tid]
+            ve = p3 - p_edge_air
+            de = wp.length(ve)
+            if de <= 2.0 * eps1:
+                out_valid[tid] = 1
+                return
+            ue = ve / de
+            hite, me, fe, te, ne = _query_scene_closest(
+                room_mesh_id,
+                has_robot,
+                robot_mesh_id,
+                robot_cx,
+                robot_cy,
+                robot_z0,
+                robot_cos_y,
+                robot_sin_y,
+                robot_aabb_min,
+                robot_aabb_max,
+                p_edge_air,
+                ue,
+                de - eps1,
+                -1,
+                -1,
+            )
+            out_valid[tid] = 1 if hite == 0 else 0
+            return
+
+        tol1 = wp.max(2.0e-3, 2.0e-4 * d01)
+        hit1, hm1, hf1, ht1, hn1 = _query_scene_closest(
+            room_mesh_id,
+            has_robot,
+            robot_mesh_id,
+            robot_cx,
+            robot_cy,
+            robot_z0,
+            robot_cos_y,
+            robot_sin_y,
+            robot_aabb_min,
+            robot_aabb_max,
+            p0,
+            u01,
+            d01 + tol1,
+            -1,
+            -1,
+        )
+        if hit1 == 0 or hm1 != 0:
+            out_valid[tid] = 0
+            return
+        if room_tri_wall_ids[hf1] != cand_w1[tid] or wp.abs(ht1 - d01) > tol1:
+            out_valid[tid] = 0
+            return
+
+        # Step off wall w1 into air (-n1 because wall normals point air-outward)
+        p1_air = p1 - n1 * eps1
+
+        # Order 1 final segment: p1_air -> p2 (src) must be unoccluded
+        if ord_k == 1:
+            v12 = p2 - p1_air
+            d12 = wp.length(v12)
+            if d12 <= 2.0 * eps1:
+                out_valid[tid] = 1
+                return
+            u12 = v12 / d12
+            hit2, m2, f2, t2, n2 = _query_scene_closest(
+                room_mesh_id,
+                has_robot,
+                robot_mesh_id,
+                robot_cx,
+                robot_cy,
+                robot_z0,
+                robot_cos_y,
+                robot_sin_y,
+                robot_aabb_min,
+                robot_aabb_max,
+                p1_air,
+                u12,
+                d12 - eps1,
+                0,
+                hf1,
+            )
+            out_valid[tid] = 1 if hit2 == 0 else 0
+            return
+
+        # Order 2 segment 2: p1_air -> p2 (must hit expected wall w2 at d12)
+        v12 = p2 - p1_air
+        d12 = wp.length(v12)
+        if d12 <= 1.0e-5:
+            out_valid[tid] = 0
+            return
+        u12 = v12 / d12
+        tol2 = wp.max(2.0e-3, 2.0e-4 * d12)
+        hit2, hm2, hf2, ht2, hn2 = _query_scene_closest(
+            room_mesh_id,
+            has_robot,
+            robot_mesh_id,
+            robot_cx,
+            robot_cy,
+            robot_z0,
+            robot_cos_y,
+            robot_sin_y,
+            robot_aabb_min,
+            robot_aabb_max,
+            p1_air,
+            u12,
+            d12 + tol2,
+            0,
+            hf1,
+        )
+        if hit2 == 0 or hm2 != 0:
+            out_valid[tid] = 0
+            return
+        if room_tri_wall_ids[hf2] != cand_w2[tid] or wp.abs(ht2 - d12) > tol2:
+            out_valid[tid] = 0
+            return
+
+        # Order 2 final segment: p2_air -> p3 (src) must be unoccluded
+        n2 = cand_n2[tid]
+        eps2 = 1.0e-4 * wp.max(
+            1.0, wp.max(wp.abs(p2[0]), wp.max(wp.abs(p2[1]), wp.abs(p2[2])))
+        )
+        p2_air = p2 - n2 * eps2
+        p3 = cand_p3[tid]
+        v23 = p3 - p2_air
+        d23 = wp.length(v23)
+        if d23 <= 2.0 * eps2:
+            out_valid[tid] = 1
+            return
+        u23 = v23 / d23
+        hit3, m3, f3, t3, n3 = _query_scene_closest(
+            room_mesh_id,
+            has_robot,
+            robot_mesh_id,
+            robot_cx,
+            robot_cy,
+            robot_z0,
+            robot_cos_y,
+            robot_sin_y,
+            robot_aabb_min,
+            robot_aabb_max,
+            p2_air,
+            u23,
+            d23 - eps2,
+            0,
+            hf2,
+        )
+        out_valid[tid] = 1 if hit3 == 0 else 0
 
     @wp.kernel
     def trace_acoustic_rays_kernel(
@@ -284,6 +550,9 @@ def _get_trace_kernel():
         ray_dirs: wp.array(dtype=wp.vec3),
         source_energies: wp.array2d(dtype=wp.float32),
         mic_positions: wp.array(dtype=wp.vec3),
+        mic_dir_axes: wp.array(dtype=wp.vec3),
+        mic_cardioid_p: wp.array(dtype=wp.float32),
+        use_analytic_dir: int,
         n_mics: int,
         dir_vectors: wp.array(dtype=wp.vec3),
         n_dirs: int,
@@ -362,7 +631,11 @@ def _get_trace_kernel():
             )
             if log_sphere:
                 doa_spec = -ray_d
-                d_idx_spec = _nearest_dir_bin(doa_spec, dir_vectors, n_dirs)
+                d_idx_spec = (
+                    0
+                    if use_analytic_dir != 0
+                    else _nearest_dir_bin(doa_spec, dir_vectors, n_dirs)
+                )
                 for m in range(n_mics):
                     to_m = mic_positions[m] - ray_o
                     t_proj = wp.dot(to_m, ray_d)
@@ -372,12 +645,19 @@ def _get_trace_kernel():
                             t_arr = (cum_dist + t_proj) / c_sound
                             bin_idx = int(wp.floor(t_arr / hist_bin_size))
                             if bin_idx >= 0 and bin_idx < n_bins:
+                                if use_analytic_dir != 0:
+                                    p_m = mic_cardioid_p[m]
+                                    g_m = p_m + (1.0 - p_m) * wp.dot(doa_spec, mic_dir_axes[m])
+                                    dir_e = g_m * g_m
+                                else:
+                                    dir_e = 1.0
+                                w_spec = inv_r2 * dir_e
                                 base = ((m * n_dirs + d_idx_spec) * n_bands) * n_bins + bin_idx
                                 for b in range(n_bands):
                                     wp.atomic_add(
                                         hist_out,
                                         base + b * n_bins,
-                                        energy[b] * spec_weight[b] * inv_r2,
+                                        energy[b] * spec_weight[b] * w_spec,
                                     )
 
             if hit == 0:
@@ -464,18 +744,24 @@ def _get_trace_kernel():
                                 )
                                 occluded = sh_hit
                             if occluded == 0:
-                                # Exact spherical-cap solid angle / (pi * r_recv^2):
-                                # approaches 1/d_hm^2 for d_hm >> r_recv, smoothly capped at 2/r_recv^2
                                 ratio = r_recv / d_hm
                                 if ratio >= 1.0:
                                     gamma = 1.0
                                 else:
                                     gamma = 1.0 - wp.sqrt(wp.max(0.0, 1.0 - ratio * ratio))
-                                geom_weight = 2.0 * gamma * inv_r2 * cos_t
+                                doa_diff = -u_to_m
+                                if use_analytic_dir != 0:
+                                    p_m = mic_cardioid_p[m]
+                                    g_m = p_m + (1.0 - p_m) * wp.dot(doa_diff, mic_dir_axes[m])
+                                    dir_e = g_m * g_m
+                                    d_idx = 0
+                                else:
+                                    dir_e = 1.0
+                                    d_idx = _nearest_dir_bin(doa_diff, dir_vectors, n_dirs)
+                                geom_weight = 2.0 * gamma * inv_r2 * cos_t * dir_e
                                 t_arr = (cum_dist + d_hm) / c_sound
                                 bin_idx = int(wp.floor(t_arr / hist_bin_size))
                                 if bin_idx >= 0 and bin_idx < n_bins:
-                                    d_idx = _nearest_dir_bin(-u_to_m, dir_vectors, n_dirs)
                                     base = ((m * n_dirs + d_idx) * n_bands) * n_bins + bin_idx
                                     for b in range(n_bands):
                                         s_b = mat_scattering[mat_id, b]
@@ -487,8 +773,6 @@ def _get_trace_kernel():
                                             )
 
             # C. Unbiased per-band specular vs. Lambertian diffuse branch
-            # Carry unweighted e_refl across bounces (O(1) variance across all 8 bands);
-            # apply single-bounce (1 - s_b) / (1 - p_d) only to the next specular sphere deposit.
             p_d = s_sum / float(n_bands)
             if s_max > 0.0 and s_min < 1.0:
                 p_d = wp.clamp(p_d, 0.05, 0.95)
@@ -515,8 +799,9 @@ def _get_trace_kernel():
             last_face = hit_face
 
     _TRACE_KERNEL = trace_acoustic_rays_kernel
+    _VALIDATE_ISM_KERNEL = validate_ism_paths_kernel
     _KERNELS_BUILT = True
-    return _TRACE_KERNEL
+    return _TRACE_KERNEL, _VALIDATE_ISM_KERNEL
 
 
 def _get_or_build_robot_mesh(wp, robot_pkt: RobotMeshPacket, device: str):
@@ -529,7 +814,6 @@ def _get_or_build_robot_mesh(wp, robot_pkt: RobotMeshPacket, device: str):
     pts_wp = wp.array(robot_pkt.local_vertices, dtype=wp.vec3, device=device)
     idx_wp = wp.array(robot_pkt.local_indices.reshape(-1), dtype=wp.int32, device=device)
     mesh = wp.Mesh(points=pts_wp, indices=idx_wp)
-    # Keep backing arrays alive alongside mesh object
     entry = (mesh, pts_wp, idx_wp, robot_pkt.cache_key)
     if len(_WARP_ROBOT_MESH_CACHE) >= 8:
         _WARP_ROBOT_MESH_CACHE.pop(next(iter(_WARP_ROBOT_MESH_CACHE)))
@@ -537,24 +821,76 @@ def _get_or_build_robot_mesh(wp, robot_pkt: RobotMeshPacket, device: str):
     return entry, False
 
 
-def _prepare_directional_responses(
-    room: pra.Room, n_dirs: int
-) -> tuple[np.ndarray, list[dict[str, Any]], int]:
-    """Match `pra.Room.ray_tracing` receiver directional grid & response arrays."""
-    if room.mic_array is None or room.mic_array.M == 0:
-        return np.array([[1.0, 0.0, 0.0]], dtype=np.float32), [], 1
+def _prepare_directional_setup(
+    room: pra.Room, n_dirs: int, directivity_mode: str
+) -> tuple[np.ndarray, list[dict[str, Any]], int, int, np.ndarray, np.ndarray]:
+    """Prepare receiver directional arrays for either analytic CardioidFamily or Fibonacci grid.
 
-    mic_all_omni = all(d is None for d in room.mic_array.directivity)
+    Returns `(dir_vecs_f32, rt_dir_responses, eff_n_dirs, use_analytic_dir, mic_axes_f32, mic_p_f32)`.
+    """
+    n_mics = int(room.mic_array.M) if room.mic_array is not None else 0
+    if n_mics == 0:
+        return (
+            np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+            [],
+            1,
+            0,
+            np.zeros((1, 3), dtype=np.float32),
+            np.ones((1,), dtype=np.float32),
+        )
+
+    mic_dirs = list(room.mic_array.directivity)
+    mic_all_omni = all(d is None for d in mic_dirs)
+    mic_all_cardioid_or_omni = all(d is None or isinstance(d, CardioidFamily) for d in mic_dirs)
+
     if mic_all_omni:
         responses = [
             {"response": np.ones(1, dtype=np.float64), "is_impulse_response": False}
-            for _ in range(room.mic_array.M)
+            for _ in range(n_mics)
         ]
-        return np.array([[1.0, 0.0, 0.0]], dtype=np.float32), responses, 1
+        return (
+            np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+            responses,
+            1,
+            0,
+            np.broadcast_to(np.array([1.0, 0.0, 0.0], dtype=np.float32), (n_mics, 3)).copy(),
+            np.ones((n_mics,), dtype=np.float32),
+        )
 
-    default_dirs = fibonacci_spherical_sampling(int(n_dirs)).T  # (n_dirs, 3)
+    # Analytic CardioidFamily mode: exact continuous g(theta)^2 in kernel, n_dirs=1 (64x less VRAM)
+    if directivity_mode == "analytic" and mic_all_cardioid_or_omni:
+        axes = np.zeros((n_mics, 3), dtype=np.float32)
+        ps = np.ones((n_mics,), dtype=np.float32)
+        for m, d in enumerate(mic_dirs):
+            if d is None:
+                axes[m] = (1.0, 0.0, 0.0)
+                ps[m] = 1.0
+            else:
+                az = float(d.get_azimuth(degrees=False))
+                colat = float(d.get_colatitude(degrees=False))
+                axes[m] = (
+                    math.sin(colat) * math.cos(az),
+                    math.sin(colat) * math.sin(az),
+                    math.cos(colat),
+                )
+                ps[m] = float(d._p)
+        responses = [
+            {"response": np.ones(1, dtype=np.float64), "is_impulse_response": False}
+            for _ in range(n_mics)
+        ]
+        return (
+            np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+            responses,
+            1,
+            1,
+            axes,
+            ps,
+        )
+
+    # Fibonacci-sphere directional histogram mode (strict libroom parity & MeasuredDirectivity/HRTF)
+    default_dirs = fibonacci_spherical_sampling(int(n_dirs)).T
     responses = []
-    for directivity in room.mic_array.directivity:
+    for directivity in mic_dirs:
         if directivity is None:
             responses.append(
                 {
@@ -577,11 +913,18 @@ def _prepare_directional_responses(
                     "is_impulse_response": directivity.is_impulse_response,
                 }
             )
-    return np.ascontiguousarray(default_dirs, dtype=np.float32), responses, int(n_dirs)
+    return (
+        np.ascontiguousarray(default_dirs, dtype=np.float32),
+        responses,
+        int(n_dirs),
+        0,
+        np.broadcast_to(np.array([1.0, 0.0, 0.0], dtype=np.float32), (n_mics, 3)).copy(),
+        np.ones((n_mics,), dtype=np.float32),
+    )
 
 
 class WarpBVHBackend:
-    """NVIDIA Warp BVH acoustic ray tracer (`warp-cpu` or `warp-gpu`)."""
+    """NVIDIA Warp BVH acoustic ray tracer & standalone exact ISM (`warp-cpu` or `warp-gpu`)."""
 
     def __init__(self, device: str = "cpu") -> None:
         self.device = str(device)
@@ -614,13 +957,13 @@ class WarpBVHBackend:
         )
         timings = TraceTimings()
 
-        # 1. Pack unified room + full CAD STL robot geometry
+        # 1. Pack unified room + full CAD STL robot geometry + planar walls for ISM
         pkt = pack_scene_geometry(
             scene_or_room, use_full_cad=bool(cfg.use_full_cad), verify_area=False
         )
         timings.geom_pack_ms = float(pkt.pack_time_ms)
 
-        # Resolve simulation parameters (inherit room.rt_args unless overridden)
+        # Resolve simulation parameters
         n_rays = int(cfg.n_rays if cfg.n_rays is not None else room.rt_args.get("n_rays", 10000))
         r_recv = float(
             cfg.receiver_radius
@@ -652,7 +995,6 @@ class WarpBVHBackend:
         n_bins = max(1, int(math.ceil(time_thres / hist_bin_size)))
         max_dist = float(pkt.c * time_thres)
 
-        # Seed resolution: deterministic per scene/config
         if cfg.seed is not None:
             base_seed = int(cfg.seed)
         elif hasattr(scene_or_room, "spec") and hasattr(scene_or_room.spec, "seed"):
@@ -660,35 +1002,7 @@ class WarpBVHBackend:
         else:
             base_seed = 42
 
-        # 2. Early specular ISM (Step 2 reuses libroom ISM in hybrid mode; Step 3 replaces with standalone exact ISM + Warp full-STL shadow rays)
-        ism_rirs: list[list[np.ndarray]] | None = None
-        if max_order >= 0 and room.simulator_state.get("ism_needed", False):
-            t_ism0 = time.perf_counter()
-            if not room.simulator_state.get("ism_done", False):
-                room.image_source_model()
-            fdl = int(pra.constants.get("frac_delay_length"))
-            ism_rirs = []
-            for m, mic in enumerate(room.mic_array.R.T):
-                row_m = []
-                for s, src in enumerate(room.sources):
-                    ir_ism = compute_ism_rir(
-                        src,
-                        mic,
-                        room.mic_array.directivity[m],
-                        src.directions[m, :, :],
-                        room.visibility[s][m, :],
-                        fdl,
-                        room.c,
-                        room.fs,
-                        room.octave_bands,
-                        min_phase=room.min_phase,
-                        air_abs_coeffs=room.air_absorption,
-                    )
-                    row_m.append(ir_ism)
-                ism_rirs.append(row_m)
-            timings.ism_ms = (time.perf_counter() - t_ism0) * 1000.0
-
-        # 3. Build per-room BVH & fetch cached robot CAD BVH
+        # 2. Build per-room BVH & fetch cached robot CAD BVH (shared by BOTH ISM & RT!)
         t_bvh0 = time.perf_counter()
         room_pts_wp = wp.array(pkt.room_mesh.vertices, dtype=wp.vec3, device=dev)
         room_idx_wp = wp.array(
@@ -696,6 +1010,7 @@ class WarpBVHBackend:
         )
         room_mesh_wp = wp.Mesh(points=room_pts_wp, indices=room_idx_wp)
         room_mat_ids_wp = wp.array(pkt.room_mesh.tri_mat_ids, dtype=wp.int32, device=dev)
+        room_wall_ids_wp = wp.array(pkt.room_mesh.tri_wall_ids, dtype=wp.int32, device=dev)
 
         robot_cache_hit = False
         if pkt.robot_mesh is not None and pkt.robot_mesh.n_triangles > 0:
@@ -730,19 +1045,105 @@ class WarpBVHBackend:
         mat_flags_wp = wp.array(pkt.materials.flags, dtype=wp.uint32, device=dev)
         mic_pos_wp = wp.array(pkt.mic_positions, dtype=wp.vec3, device=dev)
 
-        dir_vecs_np, rt_dir_responses, eff_n_dirs = _prepare_directional_responses(
-            room, n_dirs_req
-        )
+        (
+            dir_vecs_np,
+            rt_dir_responses,
+            eff_n_dirs,
+            use_analytic_dir,
+            mic_axes_np,
+            mic_p_np,
+        ) = _prepare_directional_setup(room, n_dirs_req, cfg.directivity_mode)
         dir_vecs_wp = wp.array(dir_vecs_np, dtype=wp.vec3, device=dev)
+        mic_axes_wp = wp.array(mic_axes_np, dtype=wp.vec3, device=dev)
+        mic_p_wp = wp.array(mic_p_np, dtype=wp.float32, device=dev)
         if is_cuda:
             wp.synchronize_device(dev)
         timings.bvh_build_ms = (time.perf_counter() - t_bvh0) * 1000.0
 
-        # 4. Ray tracing kernel launch per source
-        kernel = _get_trace_kernel()
+        trace_kernel, validate_ism_kernel = _get_kernels()
+
+        # Separate first-time Warp JIT compilation time from steady-state trace time
+        if dev not in _WARP_COMPILED_DEVICES:
+            t_comp0 = time.perf_counter()
+            wp.load_module(device=dev)
+            if is_cuda:
+                wp.synchronize_device(dev)
+            timings.compile_cold_ms = (time.perf_counter() - t_comp0) * 1000.0
+            _WARP_COMPILED_DEVICES.add(dev)
+
         n_mics = int(pkt.mic_positions.shape[0])
         n_srcs = int(pkt.source_positions.shape[0])
+        fdl = int(pra.constants.get("frac_delay_length"))
 
+        # 3. Standalone exact analytical ISM (orders 0..max_order) + Warp full-STL BVH validation
+        ism_rirs: list[list[np.ndarray]] | None = None
+        ism_total_valid = 0
+        ism_total_cands = 0
+        if max_order >= 0:
+            t_ism0 = time.perf_counter()
+            ism_rirs = [[] for _ in range(n_mics)]
+            for s_idx in range(n_srcs):
+                batch = enumerate_ism_candidates(
+                    pkt.wall_planes,
+                    pkt.source_positions[s_idx].astype(np.float64),
+                    pkt.mic_positions.astype(np.float64),
+                    max_order=min(max_order, 2),
+                )
+                ism_total_cands += batch.n_candidates
+                if batch.n_candidates > 0:
+                    out_valid_wp = wp.zeros(batch.n_candidates, dtype=wp.int32, device=dev)
+                    wp.launch(
+                        validate_ism_kernel,
+                        dim=batch.n_candidates,
+                        inputs=[
+                            room_mesh_wp.id,
+                            room_wall_ids_wp,
+                            has_robot,
+                            robot_mesh_id,
+                            robot_cx,
+                            robot_cy,
+                            robot_z0,
+                            robot_cos_y,
+                            robot_sin_y,
+                            robot_aabb_min,
+                            robot_aabb_max,
+                            wp.array(batch.order, dtype=wp.int32, device=dev),
+                            wp.array(batch.p0, dtype=wp.vec3, device=dev),
+                            wp.array(batch.p1, dtype=wp.vec3, device=dev),
+                            wp.array(batch.p2, dtype=wp.vec3, device=dev),
+                            wp.array(batch.p3, dtype=wp.vec3, device=dev),
+                            wp.array(batch.n1, dtype=wp.vec3, device=dev),
+                            wp.array(batch.n2, dtype=wp.vec3, device=dev),
+                            wp.array(batch.w1_id, dtype=wp.int32, device=dev),
+                            wp.array(batch.w2_id, dtype=wp.int32, device=dev),
+                            batch.n_candidates,
+                            out_valid_wp,
+                        ],
+                        device=dev,
+                    )
+                    if is_cuda:
+                        wp.synchronize_device(dev)
+                    valid_mask = out_valid_wp.numpy().astype(bool)
+                else:
+                    valid_mask = np.zeros((0,), dtype=bool)
+
+                ism_total_valid += int(np.count_nonzero(valid_mask))
+                src_ism_rirs = synthesize_ism_rirs_for_source(
+                    batch,
+                    valid_mask,
+                    n_mics=n_mics,
+                    mic_directivities=pkt.mic_directivities,
+                    fs=pkt.fs,
+                    c=pkt.c,
+                    fdl=fdl,
+                    octave_bands=room.octave_bands,
+                    air_abs_coeffs=pkt.air_abs_coeffs,
+                )
+                for m in range(n_mics):
+                    ism_rirs[m].append(src_ism_rirs[m])
+            timings.ism_ms = (time.perf_counter() - t_ism0) * 1000.0
+
+        # 4. Ray tracing kernel launch per source
         default_ray_dirs = np.ascontiguousarray(
             fibonacci_spherical_sampling(n_rays).T, dtype=np.float32
         )
@@ -753,17 +1154,7 @@ class WarpBVHBackend:
 
         hist_flat_len = n_mics * eff_n_dirs * n_bands * n_bins
         hist_wp = wp.zeros(hist_flat_len, dtype=wp.float32, device=dev)
-
         rt_histograms: list[list[list[np.ndarray]]] = [[] for _ in range(n_mics)]
-
-        # Separate first-time Warp JIT compilation time from steady-state trace time
-        if dev not in _WARP_COMPILED_DEVICES:
-            t_comp0 = time.perf_counter()
-            wp.load_module(device=dev)
-            if is_cuda:
-                wp.synchronize_device(dev)
-            timings.compile_cold_ms = (time.perf_counter() - t_comp0) * 1000.0
-            _WARP_COMPILED_DEVICES.add(dev)
 
         t_rt0 = time.perf_counter()
         for s_idx in range(n_srcs):
@@ -783,7 +1174,7 @@ class WarpBVHBackend:
 
             src_seed = int((base_seed * 1000003 + s_idx * 9176 + 17) & 0x7FFFFFFF)
             wp.launch(
-                kernel,
+                trace_kernel,
                 dim=n_rays,
                 inputs=[
                     room_mesh_wp.id,
@@ -805,6 +1196,9 @@ class WarpBVHBackend:
                     ray_dirs_wp,
                     src_en_wp,
                     mic_pos_wp,
+                    mic_axes_wp,
+                    mic_p_wp,
+                    use_analytic_dir,
                     n_mics,
                     dir_vecs_wp,
                     eff_n_dirs,
@@ -828,7 +1222,6 @@ class WarpBVHBackend:
 
             hist_np = hist_wp.numpy().reshape(n_mics, eff_n_dirs, n_bands, n_bins)
             for m in range(n_mics):
-                # Format matches pra.Room.rt_histograms[m][s] = list[n_dirs] of (n_bands, n_bins)
                 rt_histograms[m].append(
                     [hist_np[m, d].astype(np.float64, copy=True) for d in range(eff_n_dirs)]
                 )
@@ -858,10 +1251,11 @@ class WarpBVHBackend:
         )
         timings.tail_synth_ms = (time.perf_counter() - t_syn0) * 1000.0
 
-        # Populate pra.Room fields for seamless downstream compatibility
+        # Populate pra.Room fields for downstream compatibility
         room.rt_histograms = rt_histograms
         room.rt_directional_responses = rt_dir_responses
         room.rir = rirs
+        room.simulator_state["ism_done"] = max_order >= 0
         room.simulator_state["rt_done"] = True
         room.simulator_state["rir_done"] = True
 
@@ -875,6 +1269,7 @@ class WarpBVHBackend:
                 "device": dev,
                 "warp_version": str(getattr(wp, "__version__", "unknown")),
                 "use_full_cad": bool(cfg.use_full_cad),
+                "directivity_mode": "analytic" if use_analytic_dir else "fibonacci",
                 "n_room_triangles": pkt.room_mesh.n_triangles,
                 "n_cad_triangles": pkt.robot_mesh.n_triangles if pkt.robot_mesh else 0,
                 "robot_bvh_cache_hit": robot_cache_hit,
@@ -883,5 +1278,7 @@ class WarpBVHBackend:
                 "time_thres_s": time_thres,
                 "n_dirs": eff_n_dirs,
                 "max_order": max_order,
+                "ism_candidates": ism_total_cands,
+                "ism_valid_paths": ism_total_valid,
             },
         )

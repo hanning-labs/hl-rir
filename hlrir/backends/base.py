@@ -20,7 +20,7 @@ class BackendConfig:
     max_bounces: int = 256
     max_order: int | None = None
     receiver_n_directions: int | None = None
-    directivity_mode: str = "fibonacci"  # "fibonacci" | "analytic"
+    directivity_mode: str = "analytic"  # "analytic" (exact CardioidFamily, 64x smaller) | "fibonacci" (64-dir grid)
     use_full_cad: bool = True  # Set False for matched-proxy parity tests vs libroom
     seed: int | None = None
     device: str | None = None  # e.g. "cpu", "cuda:0"

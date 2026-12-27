@@ -329,6 +329,7 @@ def _run_once_backend(
     use_full_cad: bool = True,
     n_rays_override: int | None = None,
     r_recv_override: float | None = None,
+    directivity_mode: str = "analytic",
 ) -> dict[str, Any]:
     """Run one full iteration for `libroom`, `warp-cpu`, or `warp-gpu` with stage timings."""
     t0 = time.perf_counter()
@@ -342,6 +343,7 @@ def _run_once_backend(
         use_full_cad=use_full_cad,
         n_rays=n_rays_override,
         receiver_radius=r_recv_override,
+        directivity_mode=directivity_mode,
     )
     be = get_backend(backend)
     if backend == "libroom":
@@ -469,6 +471,7 @@ def _run_once(
     use_full_cad: bool = True,
     n_rays_override: int | None = None,
     r_recv_override: float | None = None,
+    directivity_mode: str = "analytic",
 ) -> dict[str, Any]:
     if backend in ("libroom", "warp-cpu", "warp-gpu"):
         return _run_once_backend(
@@ -478,6 +481,7 @@ def _run_once(
             use_full_cad=use_full_cad,
             n_rays_override=n_rays_override,
             r_recv_override=r_recv_override,
+            directivity_mode=directivity_mode,
         )
     raise ValueError(f"Unknown backend: {backend!r}")
 
@@ -492,6 +496,7 @@ def profile_case(
     use_full_cad: bool = True,
     n_rays_override: int | None = None,
     r_recv_override: float | None = None,
+    directivity_mode: str = "analytic",
 ) -> CaseProfile:
     # Warmup (captures JIT compile cost separately when Warp is added)
     compile_cold_ms = 0.0
@@ -504,6 +509,7 @@ def profile_case(
             use_full_cad=use_full_cad,
             n_rays_override=n_rays_override,
             r_recv_override=r_recv_override,
+            directivity_mode=directivity_mode,
         )
         if w == 0 and backend != "libroom":
             compile_cold_ms = float(w_res.get("compile_cold_ms", 0.0)) or (
@@ -521,6 +527,7 @@ def profile_case(
                 use_full_cad=use_full_cad,
                 n_rays_override=n_rays_override,
                 r_recv_override=r_recv_override,
+                directivity_mode=directivity_mode,
             )
         )
 
@@ -708,6 +715,12 @@ def main(argv: list[str] | None = None) -> None:
         help="Optional receiver sphere radius override (m)",
     )
     parser.add_argument(
+        "--directivity-mode",
+        choices=["analytic", "fibonacci"],
+        default="analytic",
+        help="Warp directional mic mode: analytic (exact CardioidFamily, default) or fibonacci (64-dir)",
+    )
+    parser.add_argument(
         "--baseline",
         type=str,
         default=None,
@@ -759,6 +772,7 @@ def main(argv: list[str] | None = None) -> None:
                 use_full_cad=not args.proxy_only,
                 n_rays_override=args.n_rays,
                 r_recv_override=args.receiver_radius,
+                directivity_mode=args.directivity_mode,
             )
             profiles.append(prof)
             print(

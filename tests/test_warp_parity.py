@@ -216,7 +216,9 @@ class TestWarpParity(unittest.TestCase):
                 )
                 r.add_source([1.5, 2.5, 1.5])
                 r.add_microphone([4.5, 2.5, 1.5], directivity=d)
-                get_backend(be_name).compute_rir(r, BackendConfig(seed=11))
+                get_backend(be_name).compute_rir(
+                    r, BackendConfig(seed=11, directivity_mode="fibonacci")
+                )
                 norms[tag] = float(np.linalg.norm(r.rir[0][0]))
                 hs = np.array([np.asarray(x).sum() for x in r.rt_histograms[0][0]])
                 resp = np.asarray(r.rt_directional_responses[0]["response"], dtype=float)
@@ -384,6 +386,140 @@ class TestWarpParity(unittest.TestCase):
                     rir = np.asarray(sc1.room.rir[m][s], dtype=np.float64)
                     self.assertTrue(bool(np.isfinite(rir).all()))
                     self.assertGreater(float(np.max(np.abs(rir))), 1e-6)
+
+
+    def test_stage3_standalone_ism_waveform_parity_vs_libroom(self):
+        """Standalone exact order 0..2 Warp ISM matches libroom ISM waveforms (corr > 0.9999)."""
+        for be_name in self._active_backends():
+            be = get_backend(be_name)
+            # 1. Symmetric ShoeBox (including exact dihedral corner-edge order-2 bounces)
+            r1 = pra.ShoeBox([6, 5, 3], fs=16000, materials=pra.Material(0.2, 0.3), max_order=2, ray_tracing=True, air_absorption=False)
+            r1.add_source([1.5, 2.5, 1.5]); r1.add_microphone([4.5, 2.5, 1.5])
+            r1.image_source_model()
+            r1.simulator_state["rt_needed"] = False
+            r1.compute_rir()
+
+            r2 = pra.ShoeBox([6, 5, 3], fs=16000, materials=pra.Material(0.2, 0.3), max_order=2, ray_tracing=True, air_absorption=False)
+            r2.add_source([1.5, 2.5, 1.5]); r2.add_microphone([4.5, 2.5, 1.5])
+            res2 = be.compute_rir(
+                r2,
+                BackendConfig(
+                    use_full_cad=False, max_order=2, n_rays=1, energy_thres=2.0, time_thres=0.001, seed=42
+                ),
+            )
+            self.assertEqual(res2.metadata["ism_valid_paths"], int(np.count_nonzero(r1.visibility[0][0])))
+            L = min(len(r1.rir[0][0]), len(r2.rir[0][0]))
+            corr = float(np.corrcoef(r1.rir[0][0][:L], r2.rir[0][0][:L])[0, 1])
+            self.assertGreater(corr, 0.9999, f"{be_name} ShoeBox ISM corr={corr:.6f}")
+
+            # 2. Realistic architectural envs (concave L-shape, kitchen, semi-outdoor canyon)
+            for env_name in ("domestic_kitchen", "l_shaped_apartment", "urban_street_canyon"):
+                sc1 = build_scene(env_name, seed=42, fs=16000, robot=False, compute_rir=False)
+                sc2 = build_scene(env_name, seed=42, fs=16000, robot=False, compute_rir=False)
+                sc1.room.simulator_state["rt_needed"] = False
+                sc1.room.compute_rir()
+                be.compute_rir(
+                    sc2,
+                    BackendConfig(
+                        use_full_cad=False, max_order=2, n_rays=1, energy_thres=2.0, time_thres=0.001, seed=42
+                    ),
+                )
+                L = min(len(sc1.room.rir[0][0]), len(sc2.room.rir[0][0]))
+                corr = float(np.corrcoef(sc1.room.rir[0][0][:L], sc2.room.rir[0][0][:L])[0, 1])
+                self.assertGreater(corr, 0.9999, f"{be_name} {env_name} ISM corr={corr:.6f}")
+
+    def test_stage3_analytic_cardioid_family_polar_accuracy(self):
+        """Analytic CardioidFamily mode matches exact theoretical F/B and F/Side ratios."""
+        expected = [
+            ("subcardioid", 0.70, 7.96, 3.10),
+            ("cardioid", 0.50, 30.0, 6.02),  # F/B theoretical inf -> require >= 30 dB
+            ("hypercardioid", 0.25, 6.02, 12.04),
+            ("figure8", 0.00, 0.00, 20.0),  # F/Side theoretical inf -> require >= 20 dB
+        ]
+        for be_name in self._active_backends():
+            be = get_backend(be_name)
+            for pname, p_val, fb_exp, fside_exp in expected:
+                energies = {}
+                for tag, az in (("front", 180.0), ("side", 90.0), ("back", 0.0)):
+                    d = CardioidFamily(
+                        orientation=DirectionVector(azimuth=az, colatitude=90.0, degrees=True),
+                        p=p_val,
+                    )
+                    r = pra.ShoeBox(
+                        [6.0, 5.0, 3.0],
+                        fs=16000,
+                        materials=pra.Material(0.9999, 0.0),
+                        max_order=-1,
+                        ray_tracing=True,
+                        air_absorption=False,
+                    )
+                    r.set_ray_tracing(n_rays=20000, receiver_radius=0.30, time_thres=0.1, hist_bin_size=0.004)
+                    r.add_source([1.5, 2.5, 1.5])
+                    r.add_microphone([4.5, 2.5, 1.5], directivity=d)
+                    res = be.compute_rir(r, BackendConfig(directivity_mode="analytic", seed=42))
+                    self.assertEqual(res.metadata["directivity_mode"], "analytic")
+                    self.assertEqual(res.metadata["n_dirs"], 1)
+                    energies[tag] = float(np.asarray(res.rt_histograms[0][0][0]).sum())
+
+                fb_db = 10.0 * np.log10(energies["front"] / max(energies["back"], 1e-12))
+                fs_db = 10.0 * np.log10(energies["front"] / max(energies["side"], 1e-12))
+                if pname == "cardioid":
+                    self.assertGreater(fb_db, fb_exp, f"{be_name} cardioid F/B={fb_db:.1f} dB")
+                else:
+                    self.assertLess(abs(fb_db - fb_exp), 0.5, f"{be_name} {pname} F/B={fb_db:.2f} vs {fb_exp}")
+                if pname == "figure8":
+                    self.assertGreater(fs_db, fside_exp, f"{be_name} figure8 F/Side={fs_db:.1f} dB")
+                else:
+                    self.assertLess(abs(fs_db - fside_exp), 0.5, f"{be_name} {pname} F/Side={fs_db:.2f} vs {fside_exp}")
+
+    def test_stage4_full_cad_g1_393k_ism_shadowing_ild_and_itd(self):
+        """Full 393,270-tri Unitree G1 CAD STL occludes direct ISM path & produces real ILD + ITD."""
+        for be_name in self._active_backends():
+            sc = build_scene(
+                "transit_concourse",
+                seed=555,
+                fs=32000,
+                robot=False,
+                add_default_sources=False,
+                compute_rir=False,
+            )
+            L = sc.spec.room_dim[0]
+            cx, cy, yaw = 0.5 * L, 2.2, float(np.radians(35.0))
+            attach_robot_array(
+                sc,
+                np.random.default_rng(1234),
+                n_mics=4,
+                layout="perimeter",
+                robot_center_xy=(cx, cy),
+                yaw_rad=yaw,
+                directivity="omni",
+                add_ego_source=False,
+                add_event_noise_sources=False,
+            )
+            mz = float(sc.mic_array.positions[0, 2])
+            sxy = np.array([cx, cy]) + 1.6 * np.array([np.cos(yaw), np.sin(yaw)])
+            sc.room.add_source([float(sxy[0]), float(sxy[1]), mz])
+
+            res = get_backend(be_name).compute_rir(
+                sc, BackendConfig(use_full_cad=True, n_rays=15000, seed=42)
+            )
+            self.assertEqual(res.metadata["n_cad_triangles"], 393_270)
+            rf = np.asarray(sc.room.rir[0][0], dtype=float)
+            rr = np.asarray(sc.room.rir[2][0], dtype=float)
+            ild_db = 20.0 * np.log10((np.linalg.norm(rf) + 1e-12) / (np.linalg.norm(rr) + 1e-12))
+            self.assertGreaterEqual(
+                ild_db, 4.0, f"{be_name} full-CAD G1 front/rear ILD too low: {ild_db:.2f} dB"
+            )
+            # Sub-sample ITD check between unoccluded front mic (M0) and side mic (M1)
+            d0 = float(np.linalg.norm(sc.mic_array.positions[0] - np.array([sxy[0], sxy[1], mz])))
+            d1 = float(np.linalg.norm(sc.mic_array.positions[1] - np.array([sxy[0], sxy[1], mz])))
+            expected_lag = int(round((d1 - d0) / float(sc.room.c) * 32000.0))
+            got_lag = int(np.argmax(np.abs(sc.room.rir[1][0]))) - int(np.argmax(np.abs(rf)))
+            self.assertLessEqual(
+                abs(got_lag - expected_lag),
+                1,
+                f"{be_name} ITD mismatch: got {got_lag} vs expected {expected_lag} samples",
+            )
 
 
 if __name__ == "__main__":

@@ -92,11 +92,29 @@ class RobotMeshPacket:
 
 
 @dataclass
+class WallPlaneTable:
+    """Planar wall metadata for standalone exact analytical ISM (orders 0..2)."""
+
+    wall_ids: np.ndarray  # (W,) int32 -> original room.walls index (matches RoomMeshPacket.tri_wall_ids)
+    origins: np.ndarray  # (W, 3) float64 -> corners[0]
+    normals: np.ndarray  # (W, 3) float64 -> unit air-outward normal (pointing INTO solid)
+    aabb_min: np.ndarray  # (W, 3) float64
+    aabb_max: np.ndarray  # (W, 3) float64
+    damping_amp: np.ndarray  # (W, B) float64 -> sqrt((1 - alpha_b) * (1 - s_b))
+    is_open_sky: np.ndarray  # (W,) bool
+
+    @property
+    def n_walls(self) -> int:
+        return int(self.wall_ids.shape[0])
+
+
+@dataclass
 class SceneGeometryPacket:
     """Complete backend-ready geometric, material, and acoustic packet."""
 
     room_mesh: RoomMeshPacket
     robot_mesh: RobotMeshPacket | None
+    wall_planes: WallPlaneTable
     materials: MaterialTable
     mic_positions: np.ndarray  # (N_m, 3) float32
     mic_directivities: list[Any]  # pra directivity objects or None, len N_m
@@ -258,6 +276,14 @@ def pack_scene_geometry(
     excluded_wall_indices: list[int] = []
     v_offset = 0
 
+    wp_wall_ids: list[int] = []
+    wp_origins: list[np.ndarray] = []
+    wp_normals: list[np.ndarray] = []
+    wp_aabb_min: list[np.ndarray] = []
+    wp_aabb_max: list[np.ndarray] = []
+    wp_damp: list[np.ndarray] = []
+    wp_open_sky: list[bool] = []
+
     for wi, wall in enumerate(room.walls):
         tag = tag_by_idx.get(wi)
         role = tag.role if tag is not None else ""
@@ -320,6 +346,18 @@ def pack_scene_geometry(
         flag_chunks.append(np.full((n_t,), w_flag, dtype=np.uint32))
         wall_id_chunks.append(np.full((n_t,), wi, dtype=np.int32))
         v_offset += int(corners.shape[0])
+
+        # Record planar wall metadata for standalone exact ISM (orders 0..2)
+        a_f64 = _pad_or_tile_coeffs(abs_c, n_bands).astype(np.float64)
+        s_f64 = _pad_or_tile_coeffs(scat_c, n_bands).astype(np.float64)
+        damp_amp = np.sqrt(np.maximum(0.0, (1.0 - a_f64) * (1.0 - s_f64)))
+        wp_wall_ids.append(int(wi))
+        wp_origins.append(corners[0].copy())
+        wp_normals.append(w_normal.copy())
+        wp_aabb_min.append(np.min(corners, axis=0))
+        wp_aabb_max.append(np.max(corners, axis=0))
+        wp_damp.append(damp_amp)
+        wp_open_sky.append(bool(w_flag == FLAG_OPEN_SKY))
 
     if verts_chunks:
         room_mesh = RoomMeshPacket(
@@ -444,10 +482,32 @@ def pack_scene_geometry(
     except Exception:
         volume_m3 = float(spec.acoustics.volume_m3) if (spec and spec.acoustics.volume_m3) else 100.0
 
+    if wp_wall_ids:
+        wall_planes = WallPlaneTable(
+            wall_ids=np.asarray(wp_wall_ids, dtype=np.int32),
+            origins=np.ascontiguousarray(np.vstack(wp_origins), dtype=np.float64),
+            normals=np.ascontiguousarray(np.vstack(wp_normals), dtype=np.float64),
+            aabb_min=np.ascontiguousarray(np.vstack(wp_aabb_min), dtype=np.float64),
+            aabb_max=np.ascontiguousarray(np.vstack(wp_aabb_max), dtype=np.float64),
+            damping_amp=np.ascontiguousarray(np.vstack(wp_damp), dtype=np.float64),
+            is_open_sky=np.asarray(wp_open_sky, dtype=bool),
+        )
+    else:
+        wall_planes = WallPlaneTable(
+            wall_ids=np.zeros((0,), dtype=np.int32),
+            origins=np.zeros((0, 3), dtype=np.float64),
+            normals=np.zeros((0, 3), dtype=np.float64),
+            aabb_min=np.zeros((0, 3), dtype=np.float64),
+            aabb_max=np.zeros((0, 3), dtype=np.float64),
+            damping_amp=np.zeros((0, n_bands), dtype=np.float64),
+            is_open_sky=np.zeros((0,), dtype=bool),
+        )
+
     pack_ms = (time.perf_counter() - t0) * 1000.0
     return SceneGeometryPacket(
         room_mesh=room_mesh,
         robot_mesh=robot_packet,
+        wall_planes=wall_planes,
         materials=materials,
         mic_positions=mic_positions,
         mic_directivities=mic_directivities,

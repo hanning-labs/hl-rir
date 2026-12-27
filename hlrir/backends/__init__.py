@@ -15,7 +15,13 @@ from hlrir.backends.geometry_pack import (
     RobotMeshPacket,
     RoomMeshPacket,
     SceneGeometryPacket,
+    WallPlaneTable,
     pack_scene_geometry,
+)
+from hlrir.backends.ism import (
+    ISMCandidateBatch,
+    enumerate_ism_candidates,
+    synthesize_ism_rirs_for_source,
 )
 from hlrir.backends.synthesis import histograms_to_rirs
 
@@ -92,6 +98,7 @@ __all__ = [
     "FLAG_OPEN_SKY",
     "FLAG_ROBOT_CAD",
     "FLAG_ROOM_WALL",
+    "ISMCandidateBatch",
     "LibroomBackend",
     "MaterialTable",
     "RobotMeshPacket",
@@ -99,6 +106,8 @@ __all__ = [
     "SceneGeometryPacket",
     "TraceResult",
     "TraceTimings",
+    "WallPlaneTable",
+    "enumerate_ism_candidates",
     "get_backend",
     "histograms_to_rirs",
     "is_cuda_available",
@@ -106,4 +115,5 @@ __all__ = [
     "list_backends",
     "pack_scene_geometry",
     "resolve_backend_name",
+    "synthesize_ism_rirs_for_source",
 ]
