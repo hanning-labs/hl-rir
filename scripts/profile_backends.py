@@ -34,7 +34,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import hlrir
-from hlrir.backends import get_backend, pack_scene_geometry
+from hlrir.backends import BackendConfig, get_backend, pack_scene_geometry
 from hlrir.envs import attach_robot_array, build_scene
 from hlrir.envs.schema import (
     _apply_optical_shadow_diffraction_floor,
@@ -321,8 +321,16 @@ def _build_case_scene(case_id: str, fs: int) -> tuple[Any, dict[str, Any]]:
     raise ValueError(f"Unknown benchmark case: {case_id!r}")
 
 
-def _run_once_libroom(case_id: str, fs: int) -> dict[str, Any]:
-    """Run one full `libroom` iteration with granular per-stage wall-clock timing."""
+def _run_once_backend(
+    case_id: str,
+    backend: str,
+    fs: int,
+    *,
+    use_full_cad: bool = True,
+    n_rays_override: int | None = None,
+    r_recv_override: float | None = None,
+) -> dict[str, Any]:
+    """Run one full iteration for `libroom`, `warp-cpu`, or `warp-gpu` with stage timings."""
     t0 = time.perf_counter()
     obj, meta = _build_case_scene(case_id, fs)
     t_build = (time.perf_counter() - t0) * 1000.0
@@ -330,13 +338,22 @@ def _run_once_libroom(case_id: str, fs: int) -> dict[str, Any]:
     is_shoebox = bool(meta.get("is_shoebox"))
     room: pra.Room = obj if is_shoebox else obj.room
 
-    # Measure geometry packing latency (used by Warp backends in Step 2+; excluded from libroom total_ms)
-    pkt = pack_scene_geometry(obj, use_full_cad=True)
-    t_pack = float(pkt.pack_time_ms)
+    cfg = BackendConfig(
+        use_full_cad=use_full_cad,
+        n_rays=n_rays_override,
+        receiver_radius=r_recv_override,
+    )
+    be = get_backend(backend)
+    if backend == "libroom":
+        pkt = pack_scene_geometry(obj, use_full_cad=True)
+        t_pack = float(pkt.pack_time_ms)
+        res = be.compute_rir(obj, config=cfg)
+        t_bvh = 0.0
+    else:
+        res = be.compute_rir(obj, config=cfg)
+        t_pack = float(res.timings.geom_pack_ms)
+        t_bvh = float(res.timings.bvh_build_ms)
 
-    # Run via LibroomBackend so Step 1 exercises the exact AcousticBackend protocol
-    be = get_backend("libroom")
-    res = be.compute_rir(obj)
     t_ism = float(res.timings.ism_ms)
     t_rt = float(res.timings.ray_trace_ms)
     t_syn0 = time.perf_counter()
@@ -346,12 +363,12 @@ def _run_once_libroom(case_id: str, fs: int) -> dict[str, Any]:
 
     n_mics = len(room.rir)
     n_srcs = len(room.rir[0]) if n_mics else 0
-    n_rays = int(room.rt_args.get("n_rays", 0))
-    r_recv = float(room.rt_args.get("receiver_radius", 0.0))
-    time_thres = float(room.rt_args.get("time_thres", 0.0))
+    n_rays = int(res.metadata.get("n_rays", room.rt_args.get("n_rays", 0)))
+    r_recv = float(res.metadata.get("receiver_radius_m", room.rt_args.get("receiver_radius", 0.0)))
+    time_thres = float(res.metadata.get("time_thres_s", room.rt_args.get("time_thres", 0.0)))
     n_cad_tris = 0
     if not is_shoebox and obj.robot_mesh is not None:
-        n_cad_tris = int(obj.robot_mesh.total_cad_triangles)
+        n_cad_tris = int(obj.robot_mesh.total_cad_triangles) if use_full_cad else 0
 
     dead = 0
     nonfinite = 0
@@ -393,7 +410,6 @@ def _run_once_libroom(case_id: str, fs: int) -> dict[str, Any]:
 
     direct_energy = None
     if is_shoebox:
-        # Direct arrival at d=3m -> t=8.746ms -> bin 2 (0.008..0.012s)
         h = np.asarray(room.rt_histograms[0][0][0], dtype=np.float64)
         t_dir = 3.0 / float(room.c)
         b_dir = int(t_dir / float(room.rt_args["hist_bin_size"]))
@@ -405,23 +421,32 @@ def _run_once_libroom(case_id: str, fs: int) -> dict[str, Any]:
     )
     edc_t, edc_db = _compute_edc_snapshot(r0, fs)
 
+    total_ms = (
+        t_build + t_ism + t_rt + t_syn
+        if backend == "libroom"
+        else t_build + t_pack + t_bvh + t_ism + t_rt + t_syn
+    )
     return {
-        "n_room_walls": len(room.walls),
+        "n_room_walls": (
+            int(res.metadata.get("n_room_triangles", len(room.walls)))
+            if backend != "libroom"
+            else len(room.walls)
+        ),
         "n_cad_tris": n_cad_tris,
         "n_mics": n_mics,
         "n_srcs": n_srcs,
         "n_rays": n_rays,
         "receiver_radius_m": r_recv,
         "time_thres_s": time_thres,
-        "compile_cold_ms": 0.0,
+        "compile_cold_ms": float(res.timings.compile_cold_ms),
         "scene_build_ms": t_build,
         "geom_pack_ms": t_pack,
-        "bvh_build_ms": 0.0,
+        "bvh_build_ms": t_bvh,
         "ism_ms": t_ism,
         "ray_trace_ms": t_rt,
         "tail_synth_ms": t_syn,
-        "total_ms": t_build + t_ism + t_rt + t_syn,
-        "peak_vram_mb": 0.0,
+        "total_ms": total_ms,
+        "peak_vram_mb": float(res.timings.peak_vram_mb),
         "rt60_s": rt60,
         "event_drr_db": event_drr,
         "front_rear_ild_db": front_rear_ild,
@@ -436,31 +461,68 @@ def _run_once_libroom(case_id: str, fs: int) -> dict[str, Any]:
     }
 
 
-def _run_once(case_id: str, backend: str, fs: int) -> dict[str, Any]:
-    if backend == "libroom":
-        return _run_once_libroom(case_id, fs)
-    if backend in ("warp-cpu", "warp-gpu"):
-        raise NotImplementedError(
-            f"Backend {backend!r} is not implemented yet (scheduled for Step 2)."
+def _run_once(
+    case_id: str,
+    backend: str,
+    fs: int,
+    *,
+    use_full_cad: bool = True,
+    n_rays_override: int | None = None,
+    r_recv_override: float | None = None,
+) -> dict[str, Any]:
+    if backend in ("libroom", "warp-cpu", "warp-gpu"):
+        return _run_once_backend(
+            case_id,
+            backend,
+            fs,
+            use_full_cad=use_full_cad,
+            n_rays_override=n_rays_override,
+            r_recv_override=r_recv_override,
         )
     raise ValueError(f"Unknown backend: {backend!r}")
 
 
 def profile_case(
-    case_id: str, backend: str, *, fs: int, warmup: int, runs: int
+    case_id: str,
+    backend: str,
+    *,
+    fs: int,
+    warmup: int,
+    runs: int,
+    use_full_cad: bool = True,
+    n_rays_override: int | None = None,
+    r_recv_override: float | None = None,
 ) -> CaseProfile:
     # Warmup (captures JIT compile cost separately when Warp is added)
     compile_cold_ms = 0.0
     for w in range(warmup):
         t_w0 = time.perf_counter()
-        _run_once(case_id, backend, fs)
+        w_res = _run_once(
+            case_id,
+            backend,
+            fs,
+            use_full_cad=use_full_cad,
+            n_rays_override=n_rays_override,
+            r_recv_override=r_recv_override,
+        )
         if w == 0 and backend != "libroom":
-            compile_cold_ms = (time.perf_counter() - t_w0) * 1000.0
+            compile_cold_ms = float(w_res.get("compile_cold_ms", 0.0)) or (
+                (time.perf_counter() - t_w0) * 1000.0
+            )
     gc.collect()
 
     samples: list[dict[str, Any]] = []
     for _ in range(runs):
-        samples.append(_run_once(case_id, backend, fs))
+        samples.append(
+            _run_once(
+                case_id,
+                backend,
+                fs,
+                use_full_cad=use_full_cad,
+                n_rays_override=n_rays_override,
+                r_recv_override=r_recv_override,
+            )
+        )
 
     def _med(key: str) -> float:
         return round(float(np.median([s[key] for s in samples])), 3)
@@ -632,6 +694,20 @@ def main(argv: list[str] | None = None) -> None:
         "--out-dir", type=str, default="benchmarks", help="Output directory for JSON/MD reports"
     )
     parser.add_argument(
+        "--proxy-only",
+        action="store_true",
+        help="For Warp backends, trace matched 986-tri proxy mesh instead of 393,270 CAD STLs (parity check)",
+    )
+    parser.add_argument(
+        "--n-rays", type=int, default=None, help="Optional ray count override for all cases"
+    )
+    parser.add_argument(
+        "--receiver-radius",
+        type=float,
+        default=None,
+        help="Optional receiver sphere radius override (m)",
+    )
+    parser.add_argument(
         "--baseline",
         type=str,
         default=None,
@@ -675,11 +751,19 @@ def main(argv: list[str] | None = None) -> None:
         for case_id in cases:
             print(f"[profile] step={args.step} backend={backend} case={case_id} ...", flush=True)
             prof = profile_case(
-                case_id, backend, fs=args.fs, warmup=args.warmup, runs=args.runs
+                case_id,
+                backend,
+                fs=args.fs,
+                warmup=args.warmup,
+                runs=args.runs,
+                use_full_cad=not args.proxy_only,
+                n_rays_override=args.n_rays,
+                r_recv_override=args.receiver_radius,
             )
             profiles.append(prof)
             print(
                 f"          total={prof.total_ms:.1f}ms (build={prof.scene_build_ms:.1f} "
+                f"pack={prof.geom_pack_ms:.1f} bvh={prof.bvh_build_ms:.1f} "
                 f"ism={prof.ism_ms:.1f} rt={prof.ray_trace_ms:.1f} synth={prof.tail_synth_ms:.1f}) "
                 f"rt60={prof.rt60_s} drr={prof.event_drr_db} ild={prof.front_rear_ild_db}",
                 flush=True,

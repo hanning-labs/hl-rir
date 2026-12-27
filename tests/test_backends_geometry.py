@@ -252,8 +252,8 @@ class TestBackendsGeometry(unittest.TestCase):
         self.assertEqual(sc.spec.extra["backend"]["backend"], "libroom")
         self.assertIn("timings", sc.spec.extra["backend"])
 
-        with self.assertRaises(NotImplementedError):
-            get_backend("warp-gpu")
+        self.assertEqual(get_backend("warp-cpu").name, "warp-cpu")
+        self.assertEqual(get_backend("warp-gpu").name, "warp-gpu")
         with self.assertRaises(ValueError):
             get_backend("does-not-exist")
 

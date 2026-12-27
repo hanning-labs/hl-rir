@@ -48,7 +48,10 @@ def resolve_backend_name(name: str = "libroom") -> str:
             f"Unknown acoustic backend {name!r}; expected one of {BACKEND_NAMES}"
         )
     if norm == "auto":
-        # Warp backends come online in Step 2; fall back cleanly to libroom in Step 1.
+        if is_cuda_available():
+            return "warp-gpu"
+        if is_warp_available():
+            return "warp-cpu"
         return "libroom"
     return norm
 
@@ -58,16 +61,25 @@ def get_backend(name: str = "libroom") -> AcousticBackend:
     resolved = resolve_backend_name(name)
     if resolved == "libroom":
         return LibroomBackend()
-    if resolved in ("warp-cpu", "warp-gpu"):
-        raise NotImplementedError(
-            f"Acoustic backend {resolved!r} is scheduled for Step 2 (warp_bvh.py)."
-        )
+    if resolved == "warp-cpu":
+        from hlrir.backends.warp_bvh import WarpBVHBackend
+
+        return WarpBVHBackend(device="cpu")
+    if resolved == "warp-gpu":
+        from hlrir.backends.warp_bvh import WarpBVHBackend
+
+        return WarpBVHBackend(device="cuda:0")
     raise ValueError(f"Unknown acoustic backend {name!r}")
 
 
 def list_backends() -> list[str]:
     """Return available backend names on the current host."""
-    return ["libroom"]
+    out = ["libroom"]
+    if is_warp_available():
+        out.append("warp-cpu")
+    if is_cuda_available():
+        out.append("warp-gpu")
+    return out
 
 
 __all__ = [
