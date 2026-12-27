@@ -16,7 +16,14 @@ import json
 from typing import Sequence
 
 from hlrir import __version__
-from hlrir.banks import add_robot_args, add_synth_args, run_robot, run_synth
+from hlrir.banks import (
+    add_backend_args,
+    add_robot_args,
+    add_synth_args,
+    backend_config_from_args,
+    run_robot,
+    run_synth,
+)
 from hlrir.envs import (
     ALL_ENVS,
     DIRECTIVITY_PATTERNS,
@@ -35,7 +42,7 @@ from hlrir.viz import (
 )
 
 
-def _add_scene_args(parser: argparse.ArgumentParser) -> None:
+def _add_scene_args(parser: argparse.ArgumentParser, *, ray_flag_conflict: bool = False) -> None:
     parser.add_argument(
         "env",
         choices=list(ALL_ENVS),
@@ -84,6 +91,7 @@ def _add_scene_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Skip RIR computation (geometry-only render)",
     )
+    add_backend_args(parser, ray_flag_conflict=ray_flag_conflict)
 
 
 def _cmd_list(args: argparse.Namespace) -> None:
@@ -117,6 +125,8 @@ def _cmd_viz(args: argparse.Namespace) -> None:
         form_factor=args.form_factor,
         directivity=args.directivity,
         compute_rir=not args.no_rir,
+        backend=args.backend,
+        backend_config=backend_config_from_args(args),
     )
     with use_theme(args.theme):
         visualize_env(scene, out=args.out, dpi=args.dpi)
@@ -134,6 +144,8 @@ def _cmd_animate(args: argparse.Namespace) -> None:
         form_factor=args.form_factor,
         directivity=args.directivity,
         compute_rir=not args.no_rir,
+        backend=args.backend,
+        backend_config=backend_config_from_args(args),
     )
     with use_theme(args.theme):
         if args.mode == "wavefront":
@@ -178,6 +190,8 @@ def _cmd_html(args: argparse.Namespace) -> None:
         form_factor=args.form_factor,
         directivity=args.directivity,
         compute_rir=not args.no_rir,
+        backend=args.backend,
+        backend_config=backend_config_from_args(args),
     )
     out = export_interactive_html(scene, out=args.out)
     print(f"[html] wrote {out}")
@@ -248,7 +262,7 @@ def build_parser() -> argparse.ArgumentParser:
         "animate",
         help="Render a synchronized wavefront propagation or 3D cutaway orbit animation (MP4/GIF)",
     )
-    _add_scene_args(p_anim)
+    _add_scene_args(p_anim, ray_flag_conflict=True)
     p_anim.add_argument("--out", "-o", required=True, help="Output animation path (.mp4 or .gif)")
     p_anim.add_argument(
         "--mode",

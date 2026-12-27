@@ -19,8 +19,10 @@ import json
 import os
 import platform
 import resource
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -28,6 +30,7 @@ from typing import Any
 
 import numpy as np
 import pyroomacoustics as pra
+from scipy.signal import fftconvolve
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -677,6 +680,209 @@ def format_markdown(
     return "\n".join(lines)
 
 
+@dataclass
+class BankProfile:
+    backend: str
+    n_rooms: int
+    workers: int
+    fs: int
+    n_mics: int
+    layout: str
+    directivity_mode: str
+    n_rays_override: int | None
+    receiver_radius_override: float | None
+    wall_s: float
+    rooms_per_s: float
+    ms_per_room: float
+    median_ism_ms: float | None
+    median_rt_ms: float | None
+    n_cad_tris: int
+    peak_rss_mb: float
+    peak_vram_mb: float
+    npz_verified: int
+    failures: int
+    dead_channels: int
+    nonfinite_channels: int
+    total_npz_mb: float
+
+
+def _cuda_peak_vram_mb() -> float:
+    try:
+        import warp as wp  # type: ignore
+
+        if wp.is_cuda_available():
+            return round(float(wp.get_mempool_used_mem_high("cuda:0")) / (1024.0 * 1024.0), 1)
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        if out:
+            return round(float(out.splitlines()[0].strip()), 1)
+    except Exception:
+        pass
+    return 0.0
+
+
+def profile_bank(
+    backend: str,
+    *,
+    n_rooms: int,
+    workers: int,
+    fs: int,
+    seed: int = 2027,
+    n_mics: int = 6,
+    layout: str = "head_and_chest",
+    n_rays_override: int | None = None,
+    r_recv_override: float | None = None,
+    directivity_mode: str = "analytic",
+) -> BankProfile:
+    """Benchmark end-to-end `hl-rir gen-robot` bank generation + hl-sed NPZ verification."""
+    from hlrir.banks import run_robot
+
+    tmp_dir = tempfile.mkdtemp(prefix=f"hlrir_prof_bank_{backend}_")
+    try:
+        args = argparse.Namespace(
+            out_dir=tmp_dir,
+            fs=fs,
+            rooms=n_rooms,
+            envs="all",
+            form_factors="unitree_g1",
+            n_mics=str(n_mics),
+            n_events=1,
+            layout=layout,
+            workers=workers,
+            seed=seed,
+            idx_start=0,
+            backend=backend,
+            backend_n_rays=n_rays_override,
+            backend_receiver_radius=r_recv_override,
+            directivity_mode=directivity_mode,
+        )
+        t0 = time.perf_counter()
+        run_robot(args)
+        wall_s = time.perf_counter() - t0
+
+        manifest_path = Path(tmp_dir) / "manifest.jsonl"
+        rows = [
+            json.loads(line)
+            for line in manifest_path.read_text().splitlines()
+            if line.strip()
+        ] if manifest_path.exists() else []
+
+        ism_vals: list[float] = []
+        rt_vals: list[float] = []
+        cad_tris = 0
+        for row in rows:
+            be = row.get("backend")
+            if isinstance(be, dict):
+                if be.get("ism_ms") is not None:
+                    ism_vals.append(float(be["ism_ms"]))
+                if be.get("ray_trace_ms") is not None:
+                    rt_vals.append(float(be["ray_trace_ms"]))
+                cad_tris = max(cad_tris, int(be.get("n_cad_triangles", 0)))
+
+        # Verify every NPZ against the hl-sed multi-channel convolution contract
+        npz_dir = Path(tmp_dir) / "npz"
+        npz_files = sorted(npz_dir.glob("*.npz"))
+        rng = np.random.default_rng(0)
+        dry = rng.standard_normal(int(0.05 * fs)).astype(np.float32)
+        verified = 0
+        dead = 0
+        nonfinite = 0
+        total_bytes = 0
+        for npz_path in npz_files:
+            total_bytes += npz_path.stat().st_size
+            with np.load(npz_path, allow_pickle=False) as z:
+                for key in ("event_rir", "noise_rir", "ego_rir"):
+                    arr = np.asarray(z[key], dtype=np.float32)
+                    if arr.ndim != 2 or arr.shape[0] != n_mics:
+                        raise AssertionError(f"{npz_path.name}:{key} bad shape {arr.shape}")
+                    if not np.isfinite(arr).all():
+                        nonfinite += 1
+                    for ch in range(arr.shape[0]):
+                        if float(np.max(np.abs(arr[ch]))) <= 1e-12:
+                            dead += 1
+                # hl-sed pure-NumPy/SciPy convolution contract check
+                wet = np.stack([fftconvolve(dry, z["event_rir"][m]) for m in range(n_mics)])
+                if not np.isfinite(wet).all() or float(np.max(np.abs(wet))) <= 0.0:
+                    raise AssertionError(f"{npz_path.name}: convolution failed")
+                verified += 1
+
+        fail_log = Path(tmp_dir) / "failures.log"
+        n_failures = max(0, n_rooms - len(rows))
+        if fail_log.exists() and fail_log.read_text().strip():
+            n_failures = max(n_failures, fail_log.read_text().count("=== "))
+
+        return BankProfile(
+            backend=backend,
+            n_rooms=n_rooms,
+            workers=workers,
+            fs=fs,
+            n_mics=n_mics,
+            layout=layout,
+            directivity_mode=directivity_mode,
+            n_rays_override=n_rays_override,
+            receiver_radius_override=r_recv_override,
+            wall_s=round(wall_s, 3),
+            rooms_per_s=round(n_rooms / max(wall_s, 1e-9), 3),
+            ms_per_room=round(1000.0 * wall_s / max(n_rooms, 1), 1),
+            median_ism_ms=round(float(np.median(ism_vals)), 2) if ism_vals else None,
+            median_rt_ms=round(float(np.median(rt_vals)), 2) if rt_vals else None,
+            n_cad_tris=cad_tris,
+            peak_rss_mb=round(_rss_mb(), 1),
+            peak_vram_mb=_cuda_peak_vram_mb(),
+            npz_verified=verified,
+            failures=n_failures,
+            dead_channels=dead,
+            nonfinite_channels=nonfinite,
+            total_npz_mb=round(total_bytes / (1024.0 * 1024.0), 2),
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def format_bank_markdown(
+    step: str,
+    host_info: dict[str, Any],
+    bank_profiles: list[BankProfile],
+) -> str:
+    lines: list[str] = [
+        f"# hl-rir End-to-End Robot Bank Profile — `{step}`",
+        "",
+        f"- **Date**: {host_info['timestamp']}",
+        f"- **Git commit**: `{host_info['git_commit']}`",
+        f"- **Host**: `{host_info['platform']}` | **CPU**: {host_info['cpu']} | **GPU**: {host_info['gpu']}",
+        f"- **Python**: `{host_info['python']}` | **pyroomacoustics**: `{host_info['pra_version']}` | **warp**: `{host_info['warp_version']}`",
+        f"- **Sample rate**: `{host_info['fs']} Hz` | **Bank size**: `{host_info['bank_rooms']} rooms` (`unitree_g1`, 6-mic `head_and_chest`, all 17 envs)",
+        "",
+        "## End-to-End `gen-robot` Throughput & Verification",
+        "",
+        "| Backend | Workers | CAD Tris | Wall (s) | Throughput (rooms/s) | ms / room | Median ISM (ms) | Median RT (ms) | Peak RSS (MB) | Peak VRAM (MB) | Verified NPZ | Dead/NaN | Speedup vs libroom |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    ref = next((p for p in bank_profiles if p.backend == "libroom"), None)
+    for p in bank_profiles:
+        spd = (
+            "baseline"
+            if (ref is None or p.backend == "libroom")
+            else f"{ref.wall_s / max(p.wall_s, 1e-6):.2f}x"
+        )
+        lines.append(
+            f"| `{p.backend}` | {p.workers} | {p.n_cad_tris:,} | {p.wall_s:.2f} | "
+            f"**{p.rooms_per_s:.2f}** | {p.ms_per_room:.1f} | "
+            f"{_fmt_opt(p.median_ism_ms, '.1f')} | {_fmt_opt(p.median_rt_ms, '.1f')} | "
+            f"{p.peak_rss_mb:.1f} | {p.peak_vram_mb:.1f} | "
+            f"{p.npz_verified}/{p.n_rooms} ({p.total_npz_mb:.2f} MB) | "
+            f"{p.dead_channels}/{p.nonfinite_channels} | {spd} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Standardized hl-rir backend profiler (libroom -> warp-cpu -> warp-gpu)."
@@ -726,9 +932,73 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="Optional baseline JSON path (e.g. benchmarks/step0_profile.json) for delta columns",
     )
+    parser.add_argument(
+        "--bank-rooms",
+        type=int,
+        default=0,
+        help="If > 0, run end-to-end `gen-robot` bank throughput benchmark of N rooms instead of single-scene cases",
+    )
+    parser.add_argument(
+        "--bank-workers",
+        type=int,
+        default=max(1, min(4, (os.cpu_count() or 2))),
+        help="Worker count for CPU multiprocessing in --bank-rooms mode (ignored for warp-gpu single-context pipeline)",
+    )
     args = parser.parse_args(argv)
 
     backends = [b.strip() for b in args.backends.split(",") if b.strip()]
+    if args.bank_rooms > 0:
+        host_info = {
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime()),
+            "git_commit": _git_commit(),
+            "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
+            "cpu": _cpu_model(),
+            "gpu": _gpu_info(),
+            "python": platform.python_version(),
+            "pra_version": pra.__version__,
+            "warp_version": _warp_version(),
+            "fs": args.fs,
+            "bank_rooms": args.bank_rooms,
+            "bank_workers": args.bank_workers,
+        }
+        bank_profiles: list[BankProfile] = []
+        for backend in backends:
+            w = 1 if backend == "warp-gpu" else args.bank_workers
+            print(
+                f"[bank-profile] step={args.step} backend={backend} rooms={args.bank_rooms} workers={w} ...",
+                flush=True,
+            )
+            bp = profile_bank(
+                backend,
+                n_rooms=args.bank_rooms,
+                workers=w,
+                fs=args.fs,
+                n_rays_override=args.n_rays,
+                r_recv_override=args.receiver_radius,
+                directivity_mode=args.directivity_mode,
+            )
+            bank_profiles.append(bp)
+            print(
+                f"               wall={bp.wall_s:.2f}s ({bp.rooms_per_s:.2f} rooms/s, "
+                f"{bp.ms_per_room:.1f} ms/room) verified={bp.npz_verified}/{bp.n_rooms} "
+                f"failures={bp.failures} dead={bp.dead_channels} nonfinite={bp.nonfinite_channels}",
+                flush=True,
+            )
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        json_path = out_dir / f"{args.step}_profile.json"
+        md_path = out_dir / f"{args.step}_profile.md"
+        payload = {
+            "step": args.step,
+            "mode": "bank",
+            "host": host_info,
+            "bank_profiles": [asdict(p) for p in bank_profiles],
+        }
+        json_path.write_text(json.dumps(payload, indent=2) + "\n")
+        md_path.write_text(format_bank_markdown(args.step, host_info, bank_profiles))
+        print(f"\n[done] wrote {json_path} and {md_path}\n")
+        return
+
     cases = list(ALL_CASES) if args.cases == "all" else [
         c.strip() for c in args.cases.split(",") if c.strip()
     ]
