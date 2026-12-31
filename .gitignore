@@ -222,7 +222,8 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# Project-specific (generated data banks, docs, macOS)
+# Project-specific (generated data banks, benchmarks, docs, macOS)
+benchmarks/
 data/
 docs/
 .DS_Store

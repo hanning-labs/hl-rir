@@ -133,7 +133,7 @@ hl-rir html domestic_kitchen --robot -o kitchen_viewer.html
 
 ### 3. Profiling & RTX 3090 Benchmarks (`scripts/profile_backends.py`)
 
-Measured on **AMD Ryzen 5 9600X + NVIDIA GeForce RTX 3090 (24 GB)** at 32 kHz, tracing all **393,270** Unitree G1 CAD STL triangles (`benchmarks/step5_3090_profile.md` & `benchmarks/step5_3090_bank_profile.md`):
+Measured on **AMD Ryzen 5 9600X + NVIDIA GeForce RTX 3090 (24 GB)** at 32 kHz, tracing all **393,270** Unitree G1 CAD STL triangles:
 
 | Case | `warp-cpu` (393k CAD tris) | `warp-gpu` (393k CAD tris) | `warp-gpu` RT | Peak VRAM |
 |---|---:|---:|---:|---:|
