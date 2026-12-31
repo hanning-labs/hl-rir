@@ -904,16 +904,15 @@ class EnvironmentScene:
         self,
         force: bool = False,
         *,
-        backend: str = "auto",
-        backend_config: Any = None,
+        device: str = "auto",
+        sim_config: Any = None,
     ) -> None:
-        """Compute RIRs on `self.room` via `backend` and populate `spec.acoustics`."""
+        """Compute RIRs on `self.room` via NVIDIA Warp BVH and populate `spec.acoustics`."""
         if force or not self.rirs_computed:
-            from hlrir.backends import get_backend
+            from hlrir.sim import trace_scene
 
-            be = get_backend(backend)
-            trace_res = be.compute_rir(self, config=backend_config)
-            self.spec.extra["backend"] = {
+            trace_res = trace_scene(self, device=device, config=sim_config)
+            self.spec.extra["sim"] = {
                 **trace_res.metadata,
                 "timings": trace_res.timings.to_dict(),
             }

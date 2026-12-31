@@ -133,8 +133,8 @@ def build_scene(
     keyframe: str = "stand",
     compute_rir: bool = True,
     add_default_sources: bool = True,
-    backend: str = "auto",
-    backend_config: object | None = None,
+    device: str = "auto",
+    sim_config: object | None = None,
     rng: np.random.Generator | None = None,
     **builder_kwargs,
 ) -> EnvironmentScene:
@@ -273,7 +273,7 @@ def build_scene(
         scene.populate_geometry_acoustics()
 
     if compute_rir and add_default_sources:
-        scene.compute_rir(backend=backend, backend_config=backend_config)
+        scene.compute_rir(device=device, sim_config=sim_config)
 
     return scene
 
@@ -291,8 +291,8 @@ def build_robot_scene(
     housing_filter: str | None = None,
     n_events: int = 1,
     compute_rir: bool = True,
-    backend: str = "auto",
-    backend_config: object | None = None,
+    device: str = "auto",
+    sim_config: object | None = None,
     **kwargs,
 ) -> EnvironmentScene:
     """Convenience wrapper for `build_scene(..., robot=True)`."""
@@ -309,7 +309,7 @@ def build_robot_scene(
         housing_filter=housing_filter,
         n_events=n_events,
         compute_rir=compute_rir,
-        backend=backend,
-        backend_config=backend_config,
+        device=device,
+        sim_config=sim_config,
         **kwargs,
     )

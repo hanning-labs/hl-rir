@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standardized NVIDIA Warp acoustic profiler (`warp-cpu` & `warp-gpu`).
+"""Standardized NVIDIA Warp acoustic profiler (`cpu` & `cuda`).
 
 Benchmarks wall-clock stage timings, peak host/GPU memory, ray throughput, and
 physical acoustic metrics across a fixed deterministic suite of scenes (and
@@ -7,8 +7,9 @@ end-to-end `gen-robot` banks), with optional comparison against an archived
 baseline JSON (`--baseline`).
 
 Usage:
-    .venv/bin/python scripts/profile_backends.py --step step5_m4 --backends warp-cpu --baseline benchmarks/step0_m4_profile.json
-    .venv/bin/python scripts/profile_backends.py --step step5_3090 --backends warp-cpu,warp-gpu --baseline benchmarks/step0_3090_profile.json
+    .venv/bin/python scripts/profile_sim.py --step m4 --devices cpu
+    .venv/bin/python scripts/profile_sim.py --step rtx3090 --devices cpu,cuda
+    .venv/bin/python scripts/profile_sim.py --step rtx3090_bank --devices cuda --bank-rooms 50
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import hlrir
-from hlrir.backends import BackendConfig, get_backend, pack_scene_geometry
+from hlrir.sim import SimConfig, resolve_device, trace_scene
 from hlrir.envs import attach_robot_array, build_scene
 from hlrir.envs.schema import (
     _apply_optical_shadow_diffraction_floor,
@@ -58,7 +59,7 @@ ALL_CASES: tuple[str, ...] = (
 @dataclass
 class CaseProfile:
     case_id: str
-    backend: str
+    device: str
     fs: int
     n_runs: int
     # Geometry / config metadata
@@ -323,17 +324,16 @@ def _build_case_scene(case_id: str, fs: int) -> tuple[Any, dict[str, Any]]:
     raise ValueError(f"Unknown benchmark case: {case_id!r}")
 
 
-def _run_once_backend(
+def _run_once(
     case_id: str,
-    backend: str,
+    device: str,
     fs: int,
     *,
-    use_full_cad: bool = True,
     n_rays_override: int | None = None,
     r_recv_override: float | None = None,
     directivity_mode: str = "analytic",
 ) -> dict[str, Any]:
-    """Run one full iteration for `warp-cpu`, `warp-gpu`, or `auto` with stage timings."""
+    """Run one full iteration on `device` (`cpu`, `cuda`, or `auto`) with stage timings."""
     t0 = time.perf_counter()
     obj, meta = _build_case_scene(case_id, fs)
     t_build = (time.perf_counter() - t0) * 1000.0
@@ -341,14 +341,12 @@ def _run_once_backend(
     is_shoebox = bool(meta.get("is_shoebox"))
     room: pra.Room = obj if is_shoebox else obj.room
 
-    cfg = BackendConfig(
-        use_full_cad=use_full_cad,
+    cfg = SimConfig(
         n_rays=n_rays_override,
         receiver_radius=r_recv_override,
         directivity_mode=directivity_mode,
     )
-    be = get_backend(backend)
-    res = be.compute_rir(obj, config=cfg)
+    res = trace_scene(obj, device=device, config=cfg)
     t_pack = float(res.timings.geom_pack_ms)
     t_bvh = float(res.timings.bvh_build_ms)
 
@@ -364,9 +362,11 @@ def _run_once_backend(
     n_rays = int(res.metadata.get("n_rays", room.rt_args.get("n_rays", 0)))
     r_recv = float(res.metadata.get("receiver_radius_m", room.rt_args.get("receiver_radius", 0.0)))
     time_thres = float(res.metadata.get("time_thres_s", room.rt_args.get("time_thres", 0.0)))
-    n_cad_tris = 0
-    if not is_shoebox and obj.robot_mesh is not None:
-        n_cad_tris = int(obj.robot_mesh.total_cad_triangles) if use_full_cad else 0
+    n_cad_tris = (
+        int(obj.robot_mesh.total_cad_triangles)
+        if (not is_shoebox and obj.robot_mesh is not None)
+        else 0
+    )
 
     dead = 0
     nonfinite = 0
@@ -451,50 +451,25 @@ def _run_once_backend(
     }
 
 
-def _run_once(
-    case_id: str,
-    backend: str,
-    fs: int,
-    *,
-    use_full_cad: bool = True,
-    n_rays_override: int | None = None,
-    r_recv_override: float | None = None,
-    directivity_mode: str = "analytic",
-) -> dict[str, Any]:
-    if backend in ("warp-cpu", "warp-gpu", "auto"):
-        return _run_once_backend(
-            case_id,
-            backend,
-            fs,
-            use_full_cad=use_full_cad,
-            n_rays_override=n_rays_override,
-            r_recv_override=r_recv_override,
-            directivity_mode=directivity_mode,
-        )
-    raise ValueError(f"Unknown backend: {backend!r}")
-
-
 def profile_case(
     case_id: str,
-    backend: str,
+    device: str,
     *,
     fs: int,
     warmup: int,
     runs: int,
-    use_full_cad: bool = True,
     n_rays_override: int | None = None,
     r_recv_override: float | None = None,
     directivity_mode: str = "analytic",
 ) -> CaseProfile:
-    # Warmup (captures JIT compile cost separately when Warp is added)
+    resolved = resolve_device(device)
     compile_cold_ms = 0.0
     for w in range(warmup):
         t_w0 = time.perf_counter()
         w_res = _run_once(
             case_id,
-            backend,
+            resolved,
             fs,
-            use_full_cad=use_full_cad,
             n_rays_override=n_rays_override,
             r_recv_override=r_recv_override,
             directivity_mode=directivity_mode,
@@ -510,9 +485,8 @@ def profile_case(
         samples.append(
             _run_once(
                 case_id,
-                backend,
+                resolved,
                 fs,
-                use_full_cad=use_full_cad,
                 n_rays_override=n_rays_override,
                 r_recv_override=r_recv_override,
                 directivity_mode=directivity_mode,
@@ -529,7 +503,7 @@ def profile_case(
 
     return CaseProfile(
         case_id=case_id,
-        backend=backend,
+        device=resolved,
         fs=fs,
         n_runs=runs,
         n_room_walls=int(last["n_room_walls"]),
@@ -589,7 +563,7 @@ def format_markdown(
     baseline_map: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     lines: list[str] = [
-        f"# hl-rir Backend Profile — `{step}`",
+        f"# hl-rir NVIDIA Warp Profile — `{step}`",
         "",
         f"- **Date**: {host_info['timestamp']}",
         f"- **Git commit**: `{host_info['git_commit']}`",
@@ -599,12 +573,12 @@ def format_markdown(
         "",
         "## Timing & Throughput (Median ms)",
         "",
-        "| Case | Backend | Walls | CAD Tris | Rays | r_recv (m) | Build | Pack | BVH | ISM | RT | Synth | Total (ms) | M rays/s | RSS (MB) | VRAM (MB) |",
+        "| Case | Device | Walls | CAD Tris | Rays | r_recv (m) | Build | Pack | BVH | ISM | RT | Synth | Total (ms) | M rays/s | RSS (MB) | VRAM (MB) |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for p in profiles:
         lines.append(
-            f"| `{p.case_id}` | `{p.backend}` | {p.n_room_walls} | {p.n_cad_tris:,} | "
+            f"| `{p.case_id}` | `{p.device}` | {p.n_room_walls} | {p.n_cad_tris:,} | "
             f"{p.n_rays:,} | {p.receiver_radius_m:.3f} | {p.scene_build_ms:.1f} | "
             f"{p.geom_pack_ms:.1f} | {p.bvh_build_ms:.1f} | {p.ism_ms:.1f} | "
             f"{p.ray_trace_ms:.1f} | {p.tail_synth_ms:.1f} | **{p.total_ms:.1f}** | "
@@ -616,15 +590,15 @@ def format_markdown(
             "",
             "## Acoustic Quality & Parity Metrics",
             "",
-            "| Case | Backend | RT60 (s) | DRR (dB) | ILD (dB) | Direct E (vs 1/d²) | ITD m1-m0 (samp) | Dead/NaN | vs Baseline (Speedup / RT60% / DRR Δ / EDC RMS) |",
+            "| Case | Device | RT60 (s) | DRR (dB) | ILD (dB) | Direct E (vs 1/d²) | ITD m1-m0 (samp) | Dead/NaN | vs Baseline (Speedup / RT60% / DRR Δ / EDC RMS) |",
             "|---|---|---:|---:|---:|---:|---:|---:|---|",
         ]
     )
 
-    # Allow in-run `warp-cpu` profiles to act as baseline automatically if no external baseline given
+    # Allow in-run `cpu` profiles to act as baseline automatically if no external baseline given
     ref_map: dict[str, dict[str, Any]] = dict(baseline_map or {})
     for p in profiles:
-        if p.backend == "warp-cpu" and p.case_id not in ref_map:
+        if p.device == "cpu" and p.case_id not in ref_map:
             ref_map[p.case_id] = asdict(p)
 
     for p in profiles:
@@ -636,7 +610,7 @@ def format_markdown(
 
         delta_str = "baseline"
         ref = ref_map.get(p.case_id)
-        if ref is not None and not (p.backend == "warp-cpu" and baseline_map is None):
+        if ref is not None and not (p.device == "cpu" and baseline_map is None):
             spd = ref["total_ms"] / max(p.total_ms, 1e-6)
             rt_pct = (
                 f"{100.0 * (p.rt60_s - ref['rt60_s']) / ref['rt60_s']:+.2f}%"
@@ -655,7 +629,7 @@ def format_markdown(
             delta_str = f"{spd:.2f}x / {rt_pct} / {drr_d} / {edc_str}"
 
         lines.append(
-            f"| `{p.case_id}` | `{p.backend}` | {_fmt_opt(p.rt60_s, '.3f')} | "
+            f"| `{p.case_id}` | `{p.device}` | {_fmt_opt(p.rt60_s, '.3f')} | "
             f"{_fmt_opt(p.event_drr_db, '.2f')} | {_fmt_opt(p.front_rear_ild_db, '.2f')} | "
             f"{dir_e_str} | {_fmt_opt(p.direct_itd_m1_m0_samples, 'd')} | "
             f"{p.dead_channels}/{p.nonfinite_channels} | {delta_str} |"
@@ -667,7 +641,7 @@ def format_markdown(
 
 @dataclass
 class BankProfile:
-    backend: str
+    device: str
     n_rooms: int
     workers: int
     fs: int
@@ -713,7 +687,7 @@ def _cuda_peak_vram_mb() -> float:
 
 
 def profile_bank(
-    backend: str,
+    device: str,
     *,
     n_rooms: int,
     workers: int,
@@ -728,7 +702,8 @@ def profile_bank(
     """Benchmark end-to-end `hl-rir gen-robot` bank generation + hl-sed NPZ verification."""
     from hlrir.banks import run_robot
 
-    tmp_dir = tempfile.mkdtemp(prefix=f"hlrir_prof_bank_{backend}_")
+    resolved = resolve_device(device)
+    tmp_dir = tempfile.mkdtemp(prefix=f"hlrir_prof_bank_{resolved.replace(':', '_')}_")
     try:
         args = argparse.Namespace(
             out_dir=tmp_dir,
@@ -742,9 +717,9 @@ def profile_bank(
             workers=workers,
             seed=seed,
             idx_start=0,
-            backend=backend,
-            backend_n_rays=n_rays_override,
-            backend_receiver_radius=r_recv_override,
+            device=resolved,
+            sim_n_rays=n_rays_override,
+            sim_receiver_radius=r_recv_override,
             directivity_mode=directivity_mode,
         )
         t0 = time.perf_counter()
@@ -762,13 +737,13 @@ def profile_bank(
         rt_vals: list[float] = []
         cad_tris = 0
         for row in rows:
-            be = row.get("backend")
-            if isinstance(be, dict):
-                if be.get("ism_ms") is not None:
-                    ism_vals.append(float(be["ism_ms"]))
-                if be.get("ray_trace_ms") is not None:
-                    rt_vals.append(float(be["ray_trace_ms"]))
-                cad_tris = max(cad_tris, int(be.get("n_cad_triangles", 0)))
+            sim_meta = row.get("sim")
+            if isinstance(sim_meta, dict):
+                if sim_meta.get("ism_ms") is not None:
+                    ism_vals.append(float(sim_meta["ism_ms"]))
+                if sim_meta.get("ray_trace_ms") is not None:
+                    rt_vals.append(float(sim_meta["ray_trace_ms"]))
+                cad_tris = max(cad_tris, int(sim_meta.get("n_cad_triangles", 0)))
 
         # Verify every NPZ against the hl-sed multi-channel convolution contract
         npz_dir = Path(tmp_dir) / "npz"
@@ -803,7 +778,7 @@ def profile_bank(
             n_failures = max(n_failures, fail_log.read_text().count("=== "))
 
         return BankProfile(
-            backend=backend,
+            device=resolved,
             n_rooms=n_rooms,
             workers=workers,
             fs=fs,
@@ -846,10 +821,10 @@ def format_bank_markdown(
         "",
         "## End-to-End `gen-robot` Throughput & Verification",
         "",
-        "| Backend | Workers | CAD Tris | Wall (s) | Throughput (rooms/s) | ms / room | Median ISM (ms) | Median RT (ms) | Peak RSS (MB) | Peak VRAM (MB) | Verified NPZ | Dead/NaN | Speedup |",
+        "| Device | Workers | CAD Tris | Wall (s) | Throughput (rooms/s) | ms / room | Median ISM (ms) | Median RT (ms) | Peak RSS (MB) | Peak VRAM (MB) | Verified NPZ | Dead/NaN | Speedup |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    ref = next((p for p in bank_profiles if p.backend == "warp-cpu"), None) or (
+    ref = next((p for p in bank_profiles if p.device == "cpu"), None) or (
         bank_profiles[0] if bank_profiles else None
     )
     for p in bank_profiles:
@@ -859,7 +834,7 @@ def format_bank_markdown(
             else f"{ref.wall_s / max(p.wall_s, 1e-6):.2f}x"
         )
         lines.append(
-            f"| `{p.backend}` | {p.workers} | {p.n_cad_tris:,} | {p.wall_s:.2f} | "
+            f"| `{p.device}` | {p.workers} | {p.n_cad_tris:,} | {p.wall_s:.2f} | "
             f"**{p.rooms_per_s:.2f}** | {p.ms_per_room:.1f} | "
             f"{_fmt_opt(p.median_ism_ms, '.1f')} | {_fmt_opt(p.median_rt_ms, '.1f')} | "
             f"{p.peak_rss_mb:.1f} | {p.peak_vram_mb:.1f} | "
@@ -872,14 +847,14 @@ def format_bank_markdown(
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        description="Standardized hl-rir NVIDIA Warp backend profiler (warp-cpu & warp-gpu)."
+        description="Standardized hl-rir NVIDIA Warp profiler (cpu & cuda)."
     )
-    parser.add_argument("--step", type=str, default="step0", help="Step tag for output files")
+    parser.add_argument("--step", type=str, default="warp", help="Tag for output files")
     parser.add_argument(
-        "--backends",
+        "--devices",
         type=str,
         default="auto",
-        help="Comma-separated backends: warp-cpu,warp-gpu,auto",
+        help="Comma-separated Warp devices: cpu,cuda,auto",
     )
     parser.add_argument(
         "--cases",
@@ -894,11 +869,6 @@ def main(argv: list[str] | None = None) -> None:
         "--out-dir", type=str, default="benchmarks", help="Output directory for JSON/MD reports"
     )
     parser.add_argument(
-        "--proxy-only",
-        action="store_true",
-        help="For Warp backends, trace matched 986-tri proxy mesh instead of 393,270 CAD STLs (parity check)",
-    )
-    parser.add_argument(
         "--n-rays", type=int, default=None, help="Optional ray count override for all cases"
     )
     parser.add_argument(
@@ -911,13 +881,13 @@ def main(argv: list[str] | None = None) -> None:
         "--directivity-mode",
         choices=["analytic", "fibonacci"],
         default="analytic",
-        help="Warp directional mic mode: analytic (exact CardioidFamily, default) or fibonacci (64-dir)",
+        help="Directional mic mode: analytic (exact CardioidFamily, default) or fibonacci (64-dir)",
     )
     parser.add_argument(
         "--baseline",
         type=str,
         default=None,
-        help="Optional baseline JSON path (e.g. benchmarks/step0_profile.json) for delta columns",
+        help="Optional baseline JSON path for delta columns",
     )
     parser.add_argument(
         "--bank-rooms",
@@ -929,11 +899,11 @@ def main(argv: list[str] | None = None) -> None:
         "--bank-workers",
         type=int,
         default=max(1, min(4, (os.cpu_count() or 2))),
-        help="Worker count for CPU multiprocessing in --bank-rooms mode (ignored for warp-gpu single-context pipeline)",
+        help="Worker count for CPU multiprocessing in --bank-rooms mode (ignored for CUDA single-context pipeline)",
     )
     args = parser.parse_args(argv)
 
-    backends = [b.strip() for b in args.backends.split(",") if b.strip()]
+    devices = [d.strip() for d in args.devices.split(",") if d.strip()]
     if args.bank_rooms > 0:
         host_info = {
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime()),
@@ -949,14 +919,15 @@ def main(argv: list[str] | None = None) -> None:
             "bank_workers": args.bank_workers,
         }
         bank_profiles: list[BankProfile] = []
-        for backend in backends:
-            w = 1 if backend == "warp-gpu" else args.bank_workers
+        for dev in devices:
+            resolved = resolve_device(dev)
+            w = 1 if resolved.startswith("cuda") else args.bank_workers
             print(
-                f"[bank-profile] step={args.step} backend={backend} rooms={args.bank_rooms} workers={w} ...",
+                f"[bank-profile] step={args.step} device={resolved} rooms={args.bank_rooms} workers={w} ...",
                 flush=True,
             )
             bp = profile_bank(
-                backend,
+                resolved,
                 n_rooms=args.bank_rooms,
                 workers=w,
                 fs=args.fs,
@@ -1019,16 +990,16 @@ def main(argv: list[str] | None = None) -> None:
     }
 
     profiles: list[CaseProfile] = []
-    for backend in backends:
+    for dev in devices:
+        resolved = resolve_device(dev)
         for case_id in cases:
-            print(f"[profile] step={args.step} backend={backend} case={case_id} ...", flush=True)
+            print(f"[profile] step={args.step} device={resolved} case={case_id} ...", flush=True)
             prof = profile_case(
                 case_id,
-                backend,
+                resolved,
                 fs=args.fs,
                 warmup=args.warmup,
                 runs=args.runs,
-                use_full_cad=not args.proxy_only,
                 n_rays_override=args.n_rays,
                 r_recv_override=args.receiver_radius,
                 directivity_mode=args.directivity_mode,

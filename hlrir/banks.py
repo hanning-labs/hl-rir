@@ -22,7 +22,7 @@ from typing import Any, Sequence
 import numpy as np
 import pyroomacoustics as pra
 
-from hlrir.backends import BACKEND_NAMES, BackendConfig, resolve_backend_name
+from hlrir.sim import DEVICES, SimConfig, resolve_device
 from hlrir.envs import (
     ALL_ENVS,
     CENTER_FREQS,
@@ -81,32 +81,32 @@ def process_rir(
     return process_mono_rir(raw_rir, fs, t_min_s=t_min_s)
 
 
-def add_backend_args(parser: argparse.ArgumentParser, *, ray_flag_conflict: bool = False) -> None:
-    """Attach shared acoustic backend & Warp ray-tracing flags to a CLI parser."""
+def add_sim_args(parser: argparse.ArgumentParser, *, ray_flag_conflict: bool = False) -> None:
+    """Attach shared NVIDIA Warp simulation flags to a CLI parser."""
     parser.add_argument(
-        "--backend",
-        choices=list(BACKEND_NAMES),
+        "--device",
+        choices=list(DEVICES),
         default="auto",
         help=(
-            "Acoustic ray-tracing backend: 'auto' (default: prefers warp-gpu -> warp-cpu), "
-            "'warp-cpu' (NVIDIA Warp BVH on CPU), or 'warp-gpu' (NVIDIA Warp BVH on CUDA GPU)."
+            "Compute device for NVIDIA Warp BVH simulation: 'auto' (default: "
+            "uses CUDA GPU if available, otherwise CPU), 'cpu', or 'cuda'."
         ),
     )
     ray_flags = ("--rt-n-rays", "--rt_n_rays") if ray_flag_conflict else ("--n-rays", "--n_rays", "--rt-n-rays", "--rt_n_rays")
     parser.add_argument(
         *ray_flags,
-        dest="backend_n_rays",
+        dest="sim_n_rays",
         type=int,
         default=None,
-        help="Optional acoustic ray count override (e.g. 250000 on RTX 3090)",
+        help="Optional acoustic ray count override (e.g. 100000 on RTX 3090)",
     )
     parser.add_argument(
         "--receiver-radius",
         "--receiver_radius",
-        dest="backend_receiver_radius",
+        dest="sim_receiver_radius",
         type=float,
         default=None,
-        help="Optional receiver sphere radius override in meters (e.g. 0.025 on GPU)",
+        help="Optional receiver sphere radius override in meters (e.g. 0.05 on GPU)",
     )
     parser.add_argument(
         "--directivity-mode",
@@ -115,57 +115,57 @@ def add_backend_args(parser: argparse.ArgumentParser, *, ray_flag_conflict: bool
         choices=["analytic", "fibonacci"],
         default="analytic",
         help=(
-            "Directional mic mode for Warp backends: 'analytic' (exact continuous "
-            "CardioidFamily, 64x less RAM, default) or 'fibonacci' (64-dir grid)."
+            "Directional mic mode: 'analytic' (exact continuous CardioidFamily, "
+            "64x less RAM, default) or 'fibonacci' (64-dir grid)."
         ),
     )
 
 
-def backend_config_from_args(args: argparse.Namespace) -> BackendConfig | None:
-    """Build a `BackendConfig` from parsed CLI args (or None if defaults only)."""
-    n_rays = getattr(args, "backend_n_rays", None)
-    r_recv = getattr(args, "backend_receiver_radius", None)
+def sim_config_from_args(args: argparse.Namespace) -> SimConfig | None:
+    """Build a `SimConfig` from parsed CLI args (or None if defaults only)."""
+    n_rays = getattr(args, "sim_n_rays", None)
+    r_recv = getattr(args, "sim_receiver_radius", None)
     dir_mode = getattr(args, "directivity_mode", "analytic")
     if n_rays is None and r_recv is None and dir_mode == "analytic":
         return None
-    return BackendConfig(
+    return SimConfig(
         n_rays=n_rays,
         receiver_radius=r_recv,
         directivity_mode=dir_mode,
     )
 
 
-def _compact_backend_meta(extra: dict[str, Any]) -> dict[str, Any] | None:
-    be = extra.get("backend")
-    if not isinstance(be, dict):
+def _compact_sim_meta(extra: dict[str, Any]) -> dict[str, Any] | None:
+    sim = extra.get("sim")
+    if not isinstance(sim, dict):
         return None
-    timings = be.get("timings") or {}
+    timings = sim.get("timings") or {}
     return {
-        "name": be.get("backend"),
-        "n_cad_triangles": int(be.get("n_cad_triangles", 0)),
-        "n_rays": int(be.get("n_rays", 0)),
-        "receiver_radius_m": round(float(be.get("receiver_radius_m", 0.0)), 4),
-        "directivity_mode": be.get("directivity_mode"),
+        "device": sim.get("device"),
+        "n_cad_triangles": int(sim.get("n_cad_triangles", 0)),
+        "n_rays": int(sim.get("n_rays", 0)),
+        "receiver_radius_m": round(float(sim.get("receiver_radius_m", 0.0)), 4),
+        "directivity_mode": sim.get("directivity_mode"),
         "ism_ms": round(float(timings.get("ism_ms", 0.0)), 2),
         "ray_trace_ms": round(float(timings.get("ray_trace_ms", 0.0)), 2),
     }
 
 
-def _unpack_synth_task(task) -> tuple[str, str, int, int, str, int, str, BackendConfig | None]:
+def _unpack_synth_task(task) -> tuple[str, str, int, int, str, int, str, SimConfig | None]:
     if len(task) == 8:
-        rid, env_type, idx, fs, out_dir, base_seed, backend, be_cfg = task
+        rid, env_type, idx, fs, out_dir, base_seed, device, sim_cfg = task
     elif len(task) == 7:
-        rid, env_type, idx, fs, out_dir, base_seed, backend = task
-        be_cfg = None
+        rid, env_type, idx, fs, out_dir, base_seed, device = task
+        sim_cfg = None
     else:
         rid, env_type, idx, fs, out_dir, base_seed = task
-        backend = "auto"
-        be_cfg = None
-    return rid, env_type, int(idx), int(fs), str(out_dir), int(base_seed), str(backend), be_cfg
+        device = "auto"
+        sim_cfg = None
+    return rid, env_type, int(idx), int(fs), str(out_dir), int(base_seed), str(device), sim_cfg
 
 
 def _build_and_trace_synth(task) -> dict[str, Any]:
-    rid, env_type, idx, fs, out_dir, base_seed, backend, be_cfg = _unpack_synth_task(task)
+    rid, env_type, idx, fs, out_dir, base_seed, device, sim_cfg = _unpack_synth_task(task)
     seed_used = int(base_seed) + int(ENV_OFFSETS[env_type]) + int(idx)
     scene = build_scene(
         env_type,
@@ -173,8 +173,8 @@ def _build_and_trace_synth(task) -> dict[str, Any]:
         fs=fs,
         robot=False,
         compute_rir=True,
-        backend=backend,
-        backend_config=be_cfg,
+        device=device,
+        sim_config=sim_cfg,
     )
     room = scene.room
     spec = scene.spec
@@ -199,7 +199,7 @@ def _build_and_trace_synth(task) -> dict[str, Any]:
         "raw_event": np.array(room.rir[0][0], dtype=np.float64, copy=True),
         "raw_noise": np.array(room.rir[0][1], dtype=np.float64, copy=True),
         "rt60": float(spec.acoustics.rt60_s or 0.0),
-        "backend_meta": _compact_backend_meta(spec.extra),
+        "sim_meta": _compact_sim_meta(spec.extra),
     }
 
 
@@ -285,8 +285,8 @@ def _finalize_synth_outputs(traced: dict[str, Any]) -> dict[str, Any]:
         "duration_s": round(len(event_rir) / fs, 3),
         "seed": traced["seed_used"],
     }
-    if traced["backend_meta"] is not None:
-        row["backend"] = traced["backend_meta"]
+    if traced["sim_meta"] is not None:
+        row["sim"] = traced["sim_meta"]
     return row
 
 
@@ -452,7 +452,7 @@ def add_synth_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     parser.add_argument("--seed", type=int, default=2026)
-    add_backend_args(parser)
+    add_sim_args(parser)
 
 
 def run_synth(args: argparse.Namespace, parser: argparse.ArgumentParser | None = None) -> None:
@@ -488,9 +488,9 @@ def run_synth(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
 
     _check_synth_design_version(args.out_dir)
 
-    backend_req = getattr(args, "backend", "auto")
-    resolved_backend = resolve_backend_name(backend_req)
-    be_cfg = backend_config_from_args(args)
+    device_req = getattr(args, "device", "auto")
+    resolved_device = resolve_device(device_req)
+    sim_cfg = sim_config_from_args(args)
 
     tasks = []
     skipped = 0
@@ -509,15 +509,13 @@ def run_synth(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
                 skipped += 1
                 continue
             tasks.append(
-                (rid, env_type, idx, args.fs, args.out_dir, args.seed, resolved_backend, be_cfg)
+                (rid, env_type, idx, args.fs, args.out_dir, args.seed, resolved_device, sim_cfg)
             )
 
     total = sum(counts.values())
-    use_gpu_pipeline = resolved_backend == "warp-gpu" or (
-        resolved_backend == "warp-cpu" and args.workers <= 1
-    )
+    use_gpu_pipeline = resolved_device.startswith("cuda") or args.workers <= 1
     print(
-        f"[start] pra {pra.__version__} backend={resolved_backend} "
+        f"[start] warp device={resolved_device} "
         f"pipeline={'single_ctx_threaded_io' if use_gpu_pipeline else f'mp({args.workers})'} "
         f"design v{SYNTH_DESIGN_VERSION} | total={total} "
         f"to_generate={len(tasks)} already_present={skipped} "
@@ -677,12 +675,12 @@ def parse_n_mics_spec(spec: str | int | Sequence[int] | None) -> tuple[int, ...]
 
 def _unpack_robot_task(task):
     """Unpack 6..12-element robot task tuples cleanly (backward compatible)."""
-    backend = "auto"
-    be_cfg = None
+    device = "auto"
+    sim_cfg = None
     if len(task) == 12:
-        rid, idx, fs, out_dir, base_seed, envs, form_factors, n_mics_choices, n_events, layout, backend, be_cfg = task
+        rid, idx, fs, out_dir, base_seed, envs, form_factors, n_mics_choices, n_events, layout, device, sim_cfg = task
     elif len(task) == 11:
-        rid, idx, fs, out_dir, base_seed, envs, form_factors, n_mics_choices, n_events, layout, backend = task
+        rid, idx, fs, out_dir, base_seed, envs, form_factors, n_mics_choices, n_events, layout, device = task
     elif len(task) == 10:
         rid, idx, fs, out_dir, base_seed, envs, form_factors, n_mics_choices, n_events, layout = task
     elif len(task) == 9:
@@ -705,14 +703,14 @@ def _unpack_robot_task(task):
         layout = None
     return (
         rid, int(idx), int(fs), str(out_dir), int(base_seed),
-        envs, form_factors, n_mics_choices, int(n_events), layout, str(backend), be_cfg,
+        envs, form_factors, n_mics_choices, int(n_events), layout, str(device), sim_cfg,
     )
 
 
 def _build_and_trace_robot(task) -> dict[str, Any]:
     (
         rid, idx, fs, out_dir, base_seed,
-        envs, form_factors, n_mics_choices, n_events, layout, backend, be_cfg,
+        envs, form_factors, n_mics_choices, n_events, layout, device, sim_cfg,
     ) = _unpack_robot_task(task)
     if n_events < 1:
         raise ValueError(f"n_events must be >= 1, got {n_events}")
@@ -740,8 +738,8 @@ def _build_and_trace_robot(task) -> dict[str, Any]:
         form_factor=form_factor,
         n_events=n_events,
         compute_rir=True,
-        backend=backend,
-        backend_config=be_cfg,
+        device=device,
+        sim_config=sim_cfg,
         rng=rng,
     )
     room = scene.room
@@ -808,7 +806,7 @@ def _build_and_trace_robot(task) -> dict[str, Any]:
             ([np.array(room.rir[m][eg_s.index], dtype=np.float64, copy=True) for m in range(n_mics)], scene.min_propagation_time_s(eg_s.index))
             for eg_s in ego_specs
         ],
-        "backend_meta": _compact_backend_meta(spec.extra),
+        "sim_meta": _compact_sim_meta(spec.extra),
     }
 
 
@@ -993,8 +991,8 @@ def _finalize_robot_outputs(traced: dict[str, Any]) -> dict[str, Any]:
         },
         "seed": traced["seed_used"],
     }
-    if traced["backend_meta"] is not None:
-        row["backend"] = traced["backend_meta"]
+    if traced["sim_meta"] is not None:
+        row["sim"] = traced["sim_meta"]
     return row
 
 
@@ -1065,20 +1063,20 @@ def write_robot_readme(rows, out_dir, seed, fs):
         if el_degs
         else "n/a"
     )
-    backends_used = Counter(
-        (r.get("backend") or {}).get("name", "warp-cpu") for r in rows
+    devices_used = Counter(
+        (r.get("sim") or {}).get("device", "cpu") for r in rows
     )
-    backend_str = ", ".join(f"{k}: {v}" for k, v in sorted(backends_used.items()))
+    device_str = ", ".join(f"{k}: {v}" for k, v in sorted(devices_used.items()))
     lines = [
         f"# Robot mic-array RIR bank (`{GENERATOR_TAG}`)",
         "",
         f"- **Generated**: {time.strftime('%Y-%m-%d %H:%M', time.localtime())} "
         "(rewritten from full manifest on every run)",
         "- **Generator**: `hl-rir gen-robot` (`hlrir.banks`) via `hlrir.envs` "
-        "(realistic architectural environments; robot CAD/proxy geometry, "
+        "(realistic architectural environments; full CAD STL robot mesh, "
         "shared per-robot cavity/mesh filter bank, geometric onset alignment "
         "preserving full `fdl2` pre-ringing).",
-        f"- **Acoustic backend(s)**: {backend_str} (pyroomacoustics {pra.__version__})",
+        f"- **Warp device(s)**: {device_str}",
         f"- **fs**: {fs} Hz | **base seed**: {seed} (per-room seed = seed + idx)",
         f"- **Rooms**: {len(rows)}",
         "",
@@ -1202,7 +1200,7 @@ def add_robot_args(parser: argparse.ArgumentParser) -> None:
         default=0,
         help="First room id index for disjoint multi-batch runs",
     )
-    add_backend_args(parser)
+    add_sim_args(parser)
 
 
 def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None = None) -> None:
@@ -1241,9 +1239,9 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
     _check_robot_design_version(args.out_dir)
     os.makedirs(os.path.join(args.out_dir, "npz"), exist_ok=True)
 
-    backend_req = getattr(args, "backend", "auto")
-    resolved_backend = resolve_backend_name(backend_req)
-    be_cfg = backend_config_from_args(args)
+    device_req = getattr(args, "device", "auto")
+    resolved_device = resolve_device(device_req)
+    sim_cfg = sim_config_from_args(args)
 
     tasks = []
     skipped = 0
@@ -1255,7 +1253,7 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
         tasks.append((
             rid, idx, args.fs, args.out_dir, args.seed,
             envs, form_factors, n_mics_choices, n_events, layout,
-            resolved_backend, be_cfg,
+            resolved_device, sim_cfg,
         ))
 
     n_mics_desc = (
@@ -1263,11 +1261,9 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
         if n_mics_choices is not None
         else "per_form_factor_default"
     )
-    use_gpu_pipeline = resolved_backend == "warp-gpu" or (
-        resolved_backend == "warp-cpu" and args.workers <= 1
-    )
+    use_gpu_pipeline = resolved_device.startswith("cuda") or args.workers <= 1
     print(
-        f"[start] pra {pra.__version__} backend={resolved_backend} "
+        f"[start] warp device={resolved_device} "
         f"pipeline={'single_ctx_threaded_io' if use_gpu_pipeline else f'mp({args.workers})'} "
         f"generator {GENERATOR_TAG} | rooms={args.rooms} "
         f"to_generate={len(tasks)} already_present={skipped} "
@@ -1383,10 +1379,9 @@ __all__ = [
     "ROBOT_ENVS",
     "SURFACE_PRESETS",
     "SYNTH_DESIGN_VERSION",
-    "add_backend_args",
     "add_robot_args",
+    "add_sim_args",
     "add_synth_args",
-    "backend_config_from_args",
     "generate_robot_task",
     "generate_synth_task",
     "main_robot",
@@ -1396,6 +1391,7 @@ __all__ = [
     "process_rir",
     "run_robot",
     "run_synth",
+    "sim_config_from_args",
     "write_float_wav",
     "write_robot_readme",
     "write_summary",

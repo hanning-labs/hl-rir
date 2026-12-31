@@ -1,15 +1,43 @@
-"""Core protocol and configuration types for `hlrir.backends`."""
+"""Configuration, device resolution, and telemetry types for `hlrir.sim`."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Any, Protocol
+from typing import Any
 
 import numpy as np
 
+DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
 
-def populate_warp_rt_args(
+
+def is_cuda_available() -> bool:
+    """Return True if a CUDA-capable GPU is available to NVIDIA Warp."""
+    try:
+        import warp as wp  # type: ignore
+
+        return bool(wp.is_cuda_available())
+    except Exception:
+        return False
+
+
+def resolve_device(device: str = "auto") -> str:
+    """Resolve `'auto'`, `'cpu'`, `'cuda'`, or `'cuda:<idx>'` to a Warp device string."""
+    norm = str(device).strip().lower()
+    if norm == "auto":
+        return "cuda:0" if is_cuda_available() else "cpu"
+    if norm == "cpu":
+        return "cpu"
+    if norm == "cuda":
+        return "cuda:0"
+    if norm.startswith("cuda:") and norm[5:].isdigit():
+        return norm
+    raise ValueError(
+        f"Unknown Warp device {device!r}; expected 'auto', 'cpu', 'cuda', or 'cuda:<idx>'"
+    )
+
+
+def populate_rt_args(
     room: Any,
     *,
     is_semi_outdoor: bool = False,
@@ -121,8 +149,8 @@ def populate_warp_rt_args(
 
 
 @dataclass
-class BackendConfig:
-    """Configuration overrides passed to an `AcousticBackend`."""
+class SimConfig:
+    """Configuration overrides passed to `hlrir.sim.trace_scene()`."""
 
     n_rays: int | None = None
     receiver_radius: float | None = None
@@ -133,9 +161,8 @@ class BackendConfig:
     max_order: int | None = None
     receiver_n_directions: int | None = None
     directivity_mode: str = "analytic"  # "analytic" (exact CardioidFamily, 64x smaller) | "fibonacci" (64-dir grid)
-    use_full_cad: bool = True  # Trace full CAD STL triangles on Warp BVH
     seed: int | None = None
-    device: str | None = None  # e.g. "cpu", "cuda:0"
+    device: str | None = None  # Optional override: "auto", "cpu", "cuda", "cuda:0"
 
 
 @dataclass
@@ -175,26 +202,10 @@ class TraceTimings:
 
 @dataclass
 class TraceResult:
-    """Standardized return object from any `AcousticBackend.compute_rir()`."""
+    """Standardized return object from `hlrir.sim.trace_scene()`."""
 
     rirs: list[list[np.ndarray]]
     rt_histograms: list[list[list[np.ndarray]]] | None = None
     rt_directional_responses: list[dict[str, Any]] | None = None
     timings: TraceTimings = field(default_factory=TraceTimings)
     metadata: dict[str, Any] = field(default_factory=dict)
-
-
-class AcousticBackend(Protocol):
-    """Framework-agnostic acoustic simulation backend contract."""
-
-    name: str
-
-    def is_available(self) -> bool:
-        """Return True if this backend can execute on the current machine."""
-        ...
-
-    def compute_rir(
-        self, scene_or_room: Any, config: BackendConfig | None = None
-    ) -> TraceResult:
-        """Compute RIRs for every `(mic, source)` pair and populate `room.rir`."""
-        ...

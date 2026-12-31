@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage 1 tests for `hlrir.backends`: geometry packing, dedup, triangulation, and synthesis."""
+"""Tests for `hlrir.sim.geometry`: packing, deduplication, triangulation, and synthesis."""
 
 from __future__ import annotations
 
@@ -18,13 +18,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import hlrir
-from hlrir.backends import (
+from hlrir.sim import (
     FLAG_OPEN_PORTAL,
     FLAG_OPEN_SKY,
     FLAG_ROBOT_CAD,
-    get_backend,
     histograms_to_rirs,
     pack_scene_geometry,
+    resolve_device,
+    trace_scene,
 )
 from hlrir.envs import ALL_ENVS, build_scene
 from hlrir.envs.geometry import triangulate_polygon_3d as envs_triangulate
@@ -39,9 +40,8 @@ class TestBackendsGeometry(unittest.TestCase):
         for env_name in ALL_ENVS:
             # 1. Mono scene
             sc_mono = build_scene(env_name, seed=42, fs=32000, robot=False, compute_rir=False)
-            pkt_m = pack_scene_geometry(sc_mono, use_full_cad=True, verify_area=True)
+            pkt_m = pack_scene_geometry(sc_mono, verify_area=True)
             self.assertIsNone(pkt_m.robot_mesh)
-            self.assertEqual(pkt_m.room_mesh.excluded_wall_indices, [])
             self.assertEqual(pkt_m.n_bands, 8)
             self.assertGreater(pkt_m.room_mesh.n_triangles, 0)
             self.assertEqual(pkt_m.mic_positions.shape, (1, 3))
@@ -87,14 +87,13 @@ class TestBackendsGeometry(unittest.TestCase):
                 layout="head_and_chest",
                 compute_rir=False,
             )
-            pkt = pack_scene_geometry(sc, use_full_cad=True, verify_area=True)
+            pkt = pack_scene_geometry(sc, verify_area=True)
 
             # No robot proxy walls live in room.walls; full 393,270-tri G1 CAD lives on robot_mesh
             robot_wall_ids = {
                 t.wall_index for t in sc.wall_tags if t.role in ("robot_chassis", "robot_turret")
             }
             self.assertEqual(len(robot_wall_ids), 0)
-            self.assertEqual(pkt.room_mesh.excluded_wall_indices, [])
 
             # Full 393,270-triangle Unitree G1 CAD mesh attached
             self.assertIsNotNone(pkt.robot_mesh)
@@ -129,11 +128,6 @@ class TestBackendsGeometry(unittest.TestCase):
                     atol=1e-6,
                 )
             )
-
-            # Geometry-only room pack (`use_full_cad=False`) omits CAD robot mesh cleanly
-            pkt_room_only = pack_scene_geometry(sc, use_full_cad=False, verify_area=True)
-            self.assertIsNone(pkt_room_only.robot_mesh)
-            self.assertEqual(pkt_room_only.room_mesh.excluded_wall_indices, [])
 
     def test_world_triangles_with_parts_matches_world_triangles(self):
         sc = build_scene(
@@ -185,10 +179,9 @@ class TestBackendsGeometry(unittest.TestCase):
                 n_mics=4,
                 compute_rir=False,
             )
-            pkt = pack_scene_geometry(sc, use_full_cad=True, verify_area=True)
+            pkt = pack_scene_geometry(sc, verify_area=True)
             assert pkt.robot_mesh is not None
             self.assertEqual(pkt.robot_mesh.n_triangles, 12)
-            self.assertEqual(len(pkt.room_mesh.excluded_wall_indices), 0)
 
     def test_raw_shoebox_pack_and_deterministic_histogram_synthesis(self):
         # 1. Pack raw ShoeBox (single-band)
@@ -205,14 +198,13 @@ class TestBackendsGeometry(unittest.TestCase):
         r1.add_source([1.5, 2.5, 1.5])
         r1.add_microphone([4.5, 2.5, 1.5])
 
-        pkt = pack_scene_geometry(r1, use_full_cad=True, verify_area=True)
+        pkt = pack_scene_geometry(r1, verify_area=True)
         self.assertEqual(pkt.room_mesh.n_triangles, 12)
         self.assertEqual(pkt.n_bands, 1)
         self.assertAlmostEqual(pkt.volume_m3, 90.0, places=3)
 
         # 2. Trace with Warp and verify `histograms_to_rirs` is bit-for-bit deterministic
-        be = get_backend("warp-cpu")
-        res = be.compute_rir(r1)
+        res = trace_scene(r1, device="cpu")
         pra_random.seed(numpy=999)
         syn1 = histograms_to_rirs(
             r1,
@@ -231,20 +223,23 @@ class TestBackendsGeometry(unittest.TestCase):
         self.assertTrue(bool(np.isfinite(syn1[0][0]).all()))
         self.assertGreater(float(np.max(np.abs(syn1[0][0]))), 1e-4)
 
-    def test_backend_registry_and_scene_metadata(self):
+    def test_device_resolution_and_scene_metadata(self):
         sc = build_scene(
             "domestic_kitchen", seed=12, fs=16000, robot=True, n_mics=4
         )
         self.assertTrue(sc.rirs_computed)
-        self.assertIn("backend", sc.spec.extra)
-        self.assertIn(sc.spec.extra["backend"]["backend"], ("warp-cpu", "warp-gpu"))
-        self.assertEqual(sc.spec.extra["backend"]["n_cad_triangles"], 393_270)
-        self.assertIn("timings", sc.spec.extra["backend"])
+        self.assertIn("sim", sc.spec.extra)
+        self.assertTrue(
+            sc.spec.extra["sim"]["device"] == "cpu"
+            or sc.spec.extra["sim"]["device"].startswith("cuda")
+        )
+        self.assertEqual(sc.spec.extra["sim"]["n_cad_triangles"], 393_270)
+        self.assertIn("timings", sc.spec.extra["sim"])
 
-        self.assertEqual(get_backend("warp-cpu").name, "warp-cpu")
-        self.assertEqual(get_backend("warp-gpu").name, "warp-gpu")
+        self.assertEqual(resolve_device("cpu"), "cpu")
+        self.assertEqual(resolve_device("cuda"), "cuda:0")
         with self.assertRaises(ValueError):
-            get_backend("does-not-exist")
+            resolve_device("does-not-exist")
 
 
 if __name__ == "__main__":

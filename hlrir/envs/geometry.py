@@ -21,7 +21,7 @@ from typing import Sequence
 import numpy as np
 import pyroomacoustics as pra
 
-from hlrir.backends.base import populate_warp_rt_args
+from hlrir.sim.config import populate_rt_args
 from hlrir.envs.materials import (
     make_octave_bands,
     material_mean_absorption,
@@ -588,7 +588,7 @@ def build_extruded_room(
 
     if ray_tracing:
         if rt_params:
-            populate_warp_rt_args(
+            populate_rt_args(
                 r2d,
                 is_semi_outdoor=is_semi_outdoor,
                 is_robot=False,
@@ -600,7 +600,7 @@ def build_extruded_room(
             )
         else:
             spans = poly.max(axis=0) - poly.min(axis=0)
-            populate_warp_rt_args(
+            populate_rt_args(
                 r2d,
                 is_semi_outdoor=is_semi_outdoor,
                 is_robot=False,

@@ -18,7 +18,7 @@ import numpy as np
 import pyroomacoustics as pra
 from scipy.signal import butter, iirpeak, sosfilt, tf2sos
 
-from hlrir.backends.base import populate_warp_rt_args
+from hlrir.sim.config import populate_rt_args
 from hlrir.envs.geometry import (
     OrientedBox,
     point_in_room_air,
@@ -734,7 +734,7 @@ def attach_robot_array(
 
     # 3. Configure Warp ray-tracing parameters
     if adapt_ray_tracing:
-        populate_warp_rt_args(
+        populate_rt_args(
             scene.room,
             is_semi_outdoor=scene.spec.is_semi_outdoor,
             is_robot=True,

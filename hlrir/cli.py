@@ -17,12 +17,12 @@ from typing import Sequence
 
 from hlrir import __version__
 from hlrir.banks import (
-    add_backend_args,
     add_robot_args,
+    add_sim_args,
     add_synth_args,
-    backend_config_from_args,
     run_robot,
     run_synth,
+    sim_config_from_args,
 )
 from hlrir.envs import (
     ALL_ENVS,
@@ -91,7 +91,7 @@ def _add_scene_args(parser: argparse.ArgumentParser, *, ray_flag_conflict: bool 
         action="store_true",
         help="Skip RIR computation (geometry-only render)",
     )
-    add_backend_args(parser, ray_flag_conflict=ray_flag_conflict)
+    add_sim_args(parser, ray_flag_conflict=ray_flag_conflict)
 
 
 def _cmd_list(args: argparse.Namespace) -> None:
@@ -125,8 +125,8 @@ def _cmd_viz(args: argparse.Namespace) -> None:
         form_factor=args.form_factor,
         directivity=args.directivity,
         compute_rir=not args.no_rir,
-        backend=args.backend,
-        backend_config=backend_config_from_args(args),
+        device=args.device,
+        sim_config=sim_config_from_args(args),
     )
     with use_theme(args.theme):
         visualize_env(scene, out=args.out, dpi=args.dpi)
@@ -144,8 +144,8 @@ def _cmd_animate(args: argparse.Namespace) -> None:
         form_factor=args.form_factor,
         directivity=args.directivity,
         compute_rir=not args.no_rir,
-        backend=args.backend,
-        backend_config=backend_config_from_args(args),
+        device=args.device,
+        sim_config=sim_config_from_args(args),
     )
     with use_theme(args.theme):
         if args.mode == "wavefront":
@@ -190,8 +190,8 @@ def _cmd_html(args: argparse.Namespace) -> None:
         form_factor=args.form_factor,
         directivity=args.directivity,
         compute_rir=not args.no_rir,
-        backend=args.backend,
-        backend_config=backend_config_from_args(args),
+        device=args.device,
+        sim_config=sim_config_from_args(args),
     )
     out = export_interactive_html(scene, out=args.out)
     print(f"[html] wrote {out}")

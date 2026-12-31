@@ -18,7 +18,7 @@ Covers four major architectural and acoustic regimes:
 
 All internal 3D obstacles use closed 6-face `OrientedBox` solids with inward
 (= air-outward) normals, dynamic volume/RT60-calibrated
-Warp ray tracing (`populate_warp_rt_args`), flat 16 kHz high-frequency material
+Warp ray tracing (`populate_rt_args`), flat 16 kHz high-frequency material
 clamping, and true anechoic sky (`alpha=1.0`).
 """
 
@@ -29,7 +29,7 @@ from typing import Callable
 import numpy as np
 import pyroomacoustics as pra
 
-from hlrir.backends.base import populate_warp_rt_args
+from hlrir.sim.config import populate_rt_args
 from hlrir.envs.geometry import (
     OrientedBox,
     append_obstacle_to_room,
@@ -252,7 +252,7 @@ def _finalize_scene(
     poly = ensure_ccw(footprint_xy)
     spans = poly.max(axis=0) - poly.min(axis=0)
     # Configure dynamic Warp ray tracing AFTER all obstacles are added (exact air volume & RT60)
-    populate_warp_rt_args(
+    populate_rt_args(
         room,
         is_semi_outdoor=env_info.is_semi_outdoor,
         is_robot=False,

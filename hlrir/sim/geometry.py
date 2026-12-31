@@ -1,11 +1,9 @@
-"""Unified, deduplicated triangle & material packet extractor for GPU/CPU backends.
+"""Unified, deduplicated triangle & material packet extractor for NVIDIA Warp.
 
 Converts either an `EnvironmentScene` or a raw `pyroomacoustics.Room` into a
 flat, `float32`-packed `SceneGeometryPacket` with:
   1. Static room + obstacle triangles (`RoomMeshPacket`) triangulated via exact
-     ear-clipping (handling concave 6-/12-vertex floor/ceiling polygons) and
-     excluding `robot_chassis` / `robot_turret` proxy walls when `use_full_cad=True`
-     to prevent double-counting.
+     ear-clipping (handling concave 6-/12-vertex floor/ceiling polygons).
   2. Cached local-frame full CAD robot STL buffers (`RobotMeshPacket`, e.g.
      393,270 triangles for Unitree G1) paired with rigid pose `(center_xy,
      yaw_rad, z_offset)` so Warp can cache one `wp.Mesh` BLAS across all rooms.
@@ -63,7 +61,6 @@ class RoomMeshPacket:
     tri_mat_ids: np.ndarray  # (T,) int32 -> MaterialTable row
     tri_flags: np.ndarray  # (T,) uint32
     tri_wall_ids: np.ndarray  # (T,) int32 -> original room.walls index
-    excluded_wall_indices: list[int] = field(default_factory=list)
 
     @property
     def n_triangles(self) -> int:
@@ -129,7 +126,6 @@ class SceneGeometryPacket:
     max_order: int
     is_semi_outdoor: bool
     rt_args: dict[str, Any]
-    use_full_cad: bool
     pack_time_ms: float = 0.0
 
     @property
@@ -147,13 +143,10 @@ class SceneGeometryPacket:
         cls,
         scene_or_room: Any,
         *,
-        use_full_cad: bool = True,
         verify_area: bool = True,
     ) -> "SceneGeometryPacket":
         """Extract a deduplicated `SceneGeometryPacket` from `EnvironmentScene` or `pra.Room`."""
-        return pack_scene_geometry(
-            scene_or_room, use_full_cad=use_full_cad, verify_area=verify_area
-        )
+        return pack_scene_geometry(scene_or_room, verify_area=verify_area)
 
 
 _LOCAL_ROBOT_BUFFER_CACHE: dict[
@@ -211,7 +204,6 @@ def _pad_or_tile_coeffs(arr: Any, n_bands: int) -> np.ndarray:
 def pack_scene_geometry(
     scene_or_room: Any,
     *,
-    use_full_cad: bool = True,
     verify_area: bool = True,
 ) -> SceneGeometryPacket:
     """Build a deduplicated `SceneGeometryPacket` from an `EnvironmentScene` or `pra.Room`."""
@@ -237,7 +229,7 @@ def pack_scene_geometry(
         mic_dir_meta = None
 
     has_cad_robot = bool(
-        use_full_cad and robot_spec is not None and getattr(robot_spec, "asset", None) is not None
+        robot_spec is not None and getattr(robot_spec, "asset", None) is not None
     )
     n_bands, band_centers = _detect_n_bands(room)
     tag_by_idx = {int(t.wall_index): t for t in wall_tags}
@@ -266,14 +258,13 @@ def pack_scene_geometry(
         mat_lookup[key] = mid
         return mid
 
-    # 1. Static room shell + architectural obstacles (excluding robot proxy walls if use_full_cad)
+    # 1. Static room shell + architectural obstacles
     verts_chunks: list[np.ndarray] = []
     idx_chunks: list[np.ndarray] = []
     norm_chunks: list[np.ndarray] = []
     mat_chunks: list[np.ndarray] = []
     flag_chunks: list[np.ndarray] = []
     wall_id_chunks: list[np.ndarray] = []
-    excluded_wall_indices: list[int] = []
     v_offset = 0
 
     wp_wall_ids: list[int] = []
@@ -287,9 +278,6 @@ def pack_scene_geometry(
     for wi, wall in enumerate(room.walls):
         tag = tag_by_idx.get(wi)
         role = tag.role if tag is not None else ""
-        if has_cad_robot and role in ("robot_chassis", "robot_turret"):
-            excluded_wall_indices.append(wi)
-            continue
 
         corners = np.asarray(wall.corners, dtype=np.float64).T  # (K, 3)
         w_normal = np.asarray(wall.normal, dtype=np.float64).reshape(3)
@@ -367,7 +355,6 @@ def pack_scene_geometry(
             tri_mat_ids=np.ascontiguousarray(np.concatenate(mat_chunks), dtype=np.int32),
             tri_flags=np.ascontiguousarray(np.concatenate(flag_chunks), dtype=np.uint32),
             tri_wall_ids=np.ascontiguousarray(np.concatenate(wall_id_chunks), dtype=np.int32),
-            excluded_wall_indices=excluded_wall_indices,
         )
     else:
         room_mesh = RoomMeshPacket(
@@ -377,7 +364,6 @@ def pack_scene_geometry(
             tri_mat_ids=np.zeros((0,), dtype=np.int32),
             tri_flags=np.zeros((0,), dtype=np.uint32),
             tri_wall_ids=np.zeros((0,), dtype=np.int32),
-            excluded_wall_indices=excluded_wall_indices,
         )
 
     # 2. Cached full CAD robot STL mesh (local frame + rigid pose)
@@ -396,7 +382,6 @@ def pack_scene_geometry(
         )
 
         # Resolve exact per-group robot materials from RobotMeshSpec.part_materials
-        # (falling back to excluded proxy walls if constructed by an older caller)
         pm = getattr(robot_spec, "part_materials", None) or {}
         if "metal" in pm and "dark" in pm:
             metal_abs = np.asarray(pm["metal"]["absorption"], dtype=np.float32)
@@ -408,15 +393,6 @@ def pack_scene_geometry(
             metal_scat = np.full((n_bands,), 0.25, dtype=np.float32)
             dark_abs = np.full((n_bands,), 0.09, dtype=np.float32)
             dark_scat = np.full((n_bands,), 0.30, dtype=np.float32)
-            for wi in excluded_wall_indices:
-                t = tag_by_idx.get(wi)
-                w = room.walls[wi]
-                if t is not None and "rubber" in t.material_name:
-                    dark_abs = np.atleast_1d(np.asarray(w.absorption, dtype=np.float32))
-                    dark_scat = np.atleast_1d(np.asarray(w.scatter, dtype=np.float32))
-                else:
-                    metal_abs = np.atleast_1d(np.asarray(w.absorption, dtype=np.float32))
-                    metal_scat = np.atleast_1d(np.asarray(w.scatter, dtype=np.float32))
 
         mat_metal_id = _intern_material(
             metal_abs, metal_scat, FLAG_ROBOT_CAD, "robot_chassis_metal"
@@ -522,6 +498,5 @@ def pack_scene_geometry(
         max_order=int(room.max_order),
         is_semi_outdoor=is_semi_outdoor,
         rt_args=dict(getattr(room, "rt_args", {})),
-        use_full_cad=bool(use_full_cad),
         pack_time_ms=pack_ms,
     )

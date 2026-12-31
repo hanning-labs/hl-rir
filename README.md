@@ -8,10 +8,10 @@ RIR banks over **full CAD STL robot meshes** (393,270 triangles for the bundled
 Unitree G1) and visualizing or animating acoustic wave propagation in arbitrary
 2D/3D architectural environments.
 
-Powered by **NVIDIA Warp (`warp-lang`)** BVH acoustic ray tracing (`warp-gpu` on
-CUDA GPUs and `warp-cpu` on CPU/macOS) + standalone exact analytical Image Source
-Method (orders 0–2), alongside `pyroomacoustics`, `numpy`, `scipy`, `matplotlib`,
-and `pillow` (`requires-python >= 3.11`).
+Powered by **NVIDIA Warp (`warp-lang`)** BVH acoustic ray tracing (`cuda` GPU
+and `cpu` via `--device auto`) + standalone exact analytical Image Source Method
+(orders 0–2), alongside `pyroomacoustics`, `numpy`, `scipy`, `matplotlib`, and
+`pillow` (`requires-python >= 3.11`).
 
 ---
 
@@ -31,8 +31,8 @@ uv sync
 
 ## Acoustic Engine (NVIDIA Warp BVH + Exact ISM)
 
-`hl-rir` defaults to `--backend auto` (`warp-gpu` on CUDA GPUs, falling back to
-`warp-cpu` on CPU-only hosts):
+`hl-rir` defaults to `--device auto` (`cuda` on NVIDIA GPUs, falling back to
+`cpu` on CPU-only hosts):
 
 - **Full CAD STL Robot Ray Tracing**: All **393,270** triangles of the bundled
   Unitree G1 (or any user-supplied `.stl`, `.obj`, or MuJoCo Menagerie `.xml`
@@ -47,7 +47,7 @@ uv sync
 - **Analytic `CardioidFamily` Directivity**: Continuous exact $g(\theta)$ in ISM
   and $g(\theta)^2$ in RT (`omni`, `subcardioid`, `cardioid`, `hypercardioid`,
   `figure8`), plus 64-direction Fibonacci mode for measured/HRTF patterns.
-- **GPU Producer-Consumer Bank Pipeline**: `hl-rir gen-robot --backend warp-gpu`
+- **GPU Producer-Consumer Bank Pipeline**: `hl-rir gen-robot --device cuda`
   holds one persistent CUDA context and cached 393k-triangle robot BVH on the GPU
   while overlapping housing DSP and `.npz` compression on background CPU threads.
 
@@ -91,7 +91,7 @@ import hlrir
 print(hlrir.list_envs())                  # all 17 realistic environments
 print(hlrir.list_envs("cluttered"))
 
-# Build a 6-mic Unitree G1 robot scene (defaults to --backend auto: warp-gpu -> warp-cpu)
+# Build a 6-mic Unitree G1 robot scene (defaults to device="auto": cuda -> cpu)
 scene = hlrir.build_robot_scene(
     "warehouse_aisles",
     seed=42,
@@ -121,7 +121,7 @@ event_rir = hlrir.process_n_ch_rir(
 
 ```bash
 # Generate an N-channel Unitree G1 robot RIR bank on GPU (or auto-fallback to CPU)
-hl-rir gen-robot --out-dir data/rir_robot_v2 --rooms 200 --backend auto --n-rays 100000
+hl-rir gen-robot --out-dir data/rir_robot_v2 --rooms 200 --device auto --n-rays 100000
 
 # Render a dark-theme architectural + acoustic diagnostic sheet (PNG)
 hl-rir viz l_shaped_apartment --robot --n-mics 6 --layout head_and_chest \
@@ -131,11 +131,11 @@ hl-rir viz l_shaped_apartment --robot --n-mics 6 --layout head_and_chest \
 hl-rir html domestic_kitchen --robot -o kitchen_viewer.html
 ```
 
-### 3. Profiling & RTX 3090 Benchmarks (`scripts/profile_backends.py`)
+### 3. Profiling & RTX 3090 Benchmarks (`scripts/profile_sim.py`)
 
 Measured on **AMD Ryzen 5 9600X + NVIDIA GeForce RTX 3090 (24 GB)** at 32 kHz, tracing all **393,270** Unitree G1 CAD STL triangles:
 
-| Case | `warp-cpu` (393k CAD tris) | `warp-gpu` (393k CAD tris) | `warp-gpu` RT | Peak VRAM |
+| Case | `cpu` (393k CAD tris) | `cuda` (393k CAD tris) | `cuda` RT | Peak VRAM |
 |---|---:|---:|---:|---:|
 | `shoebox_parity` (50k rays) | 582.9 ms | **6.4 ms** | **4.2 ms** (12.0 M rays/s) | 0.8 MB |
 | `kitchen_g1` | 6,329.0 ms | **1,069.8 ms** | 784.5 ms | 78.1 MB |
@@ -146,10 +146,10 @@ Measured on **AMD Ryzen 5 9600X + NVIDIA GeForce RTX 3090 (24 GB)** at 32 kHz, t
 | 50-room `gen-robot` bank (6-mic, 17 envs) | — | **57.2 s** (**0.87 rooms/s**) | 525.5 ms median | 312.2 MB |
 
 ```bash
-# Single-scene 6-case suite (warp-cpu vs warp-gpu)
-python scripts/profile_backends.py --step rtx3090 --backends warp-cpu,warp-gpu --out-dir benchmarks
+# Single-scene 6-case suite (cpu vs cuda)
+python scripts/profile_sim.py --step rtx3090 --devices cpu,cuda --out-dir benchmarks
 
 # End-to-end 50-room gen-robot throughput benchmark
-python scripts/profile_backends.py --step rtx3090_bank --backends warp-gpu \
+python scripts/profile_sim.py --step rtx3090_bank --devices cuda \
   --bank-rooms 50 --out-dir benchmarks
 ```

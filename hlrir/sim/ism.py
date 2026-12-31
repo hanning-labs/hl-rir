@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 from pyroomacoustics.directivities import CardioidFamily
 
-from hlrir.backends.geometry_pack import WallPlaneTable
+from hlrir.sim.geometry import WallPlaneTable
 
 
 @dataclass

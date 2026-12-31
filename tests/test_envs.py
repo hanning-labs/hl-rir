@@ -339,7 +339,7 @@ class TestRirEnvs(unittest.TestCase):
             assert_scene_geometry_valid(self, sc)
             self.assertEqual(sc.robot_mesh.name, "custom_bot")
             self.assertEqual(sc.robot_mesh.total_cad_triangles, 12)
-            self.assertEqual(sc.spec.extra["backend"]["n_cad_triangles"], 12)
+            self.assertEqual(sc.spec.extra["sim"]["n_cad_triangles"], 12)
             self.assertEqual(sc.mic_array.n_mics, 4)
 
     def test_rotated_chassis_all_layouts_and_tight_corridor_clearance(self):
@@ -406,7 +406,7 @@ class TestRirEnvs(unittest.TestCase):
 
         r_front = np.asarray(sc.room.rir[0][0], dtype=float)
         r_rear = np.asarray(sc.room.rir[2][0], dtype=float)
-        self.assertEqual(sc.spec.extra["backend"]["n_cad_triangles"], 393_270)
+        self.assertEqual(sc.spec.extra["sim"]["n_cad_triangles"], 393_270)
         pk_ild_db = 20.0 * np.log10(
             (float(np.max(np.abs(r_front))) + 1e-12) / (float(np.max(np.abs(r_rear))) + 1e-12)
         )
@@ -497,7 +497,7 @@ class TestRirEnvs(unittest.TestCase):
 
     def test_semi_outdoor_true_anechoic_diffraction_floor_and_rt60_guard(self):
         """H6 + optical-shadow diffraction floor & sparse RT60 guard on `urban_street_canyon`."""
-        from hlrir.backends import FLAG_OPEN_SKY, pack_scene_geometry
+        from hlrir.sim import FLAG_OPEN_SKY, pack_scene_geometry
 
         sc = build_scene("urban_street_canyon", seed=77, fs=16000, robot=False, compute_rir=True)
         open_wall_indices = {t.wall_index for t in sc.wall_tags if t.is_open}
@@ -529,7 +529,7 @@ class TestRirEnvs(unittest.TestCase):
         self.assertGreater(float(np.max(np.abs(sc_f.room.rir[2][0]))), 1e-6)
 
     def test_non_convex_and_obstacle_direct_occlusion(self):
-        from hlrir.backends import BackendConfig
+        from hlrir.sim import SimConfig
 
         sc = build_scene(
             "l_shaped_apartment",
@@ -546,9 +546,9 @@ class TestRirEnvs(unittest.TestCase):
         self.assertTrue(sc.is_inside_air(mic))
         sc.room.add_source(src)
         sc.room.add_microphone(mic)
-        sc.compute_rir(backend_config=BackendConfig(max_order=0, n_rays=1, energy_thres=2.0, time_thres=0.001))
+        sc.compute_rir(sim_config=SimConfig(max_order=0, n_rays=1, energy_thres=2.0, time_thres=0.001))
         # Direct order-0 path around the L-corner must be occluded in Warp BVH
-        self.assertEqual(sc.spec.extra["backend"]["ism_valid_paths"], 0)
+        self.assertEqual(sc.spec.extra["sim"]["ism_valid_paths"], 0)
 
         # Full hybrid Warp simulation still receives reverberant/diffracted energy around the corner
         sc.compute_rir(force=True)
