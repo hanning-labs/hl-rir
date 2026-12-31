@@ -1447,13 +1447,12 @@ def _from_compiled_usd_scene(compiled: Any) -> VizScene:
         box_role = "open_boundary" if o.portal_state in ("open", "semi_open") else o.role
         w_start = len(walls)
         for face_v, face_n in box_mesh_faces(
-            0.5 * (o_min[0] + o_max[0]),
-            0.5 * (o_min[1] + o_max[1]),
+            (0.5 * (o_min[0] + o_max[0]), 0.5 * (o_min[1] + o_max[1])),
             o_sz[0],
             o_sz[1],
             o_min[2],
             o_max[2],
-            yaw_rad=0.0,
+            yaw_deg=0.0,
         ):
             walls.append(
                 WallMesh(
