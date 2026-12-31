@@ -731,6 +731,11 @@ def build_mesh_scene_packet(
         from hlrir.envs.materials import make_octave_bands
 
         octave_bands = make_octave_bands(int(fs))
+    if octave_bands is not None and n_bands > 1 and int(len(octave_bands.centers)) != n_bands:
+        raise ValueError(
+            f"MaterialTable has {n_bands} bands but fs={fs} Hz octave filter bank has "
+            f"{len(octave_bands.centers)} bands"
+        )
     band_centers = (
         np.asarray(octave_bands.centers, dtype=np.float32)
         if octave_bands is not None
