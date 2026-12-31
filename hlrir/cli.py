@@ -4,6 +4,7 @@ Subcommands:
     hl-rir list       [--category ...] [--json]
     hl-rir gen-mono   [bank generation flags]
     hl-rir gen-robot  [robot bank generation flags]
+    hl-rir gen-usd    <usd_or_dir>... --out-dir <dir> [USD bank flags]
     hl-rir viz        <env> --out <png> [--seed ...] [--robot] [--n-mics ...] [--layout ...]
     hl-rir animate    <env> --out <mp4|gif> [--mode wavefront|orbit] [--seed ...] [--robot] ...
     hl-rir html       <env> --out <html> [--seed ...] [--robot] [--n-mics ...] [--layout ...]
@@ -359,7 +360,58 @@ def build_parser() -> argparse.ArgumentParser:
     p_html.add_argument("--out", "-o", required=True, help="Output HTML path (e.g. viewer.html)")
     p_html.set_defaults(func=_cmd_html)
 
+    # gen-usd
+    p_usd = sub.add_parser(
+        "gen-usd",
+        help="Generate a multi-pose robot RIR bank & clean injection manifest from OpenUSD scenes",
+    )
+    p_usd.add_argument("inputs", nargs="+", help="One or more .usd/.usdc/.usda files, folders, or compiled caches")
+    p_usd.add_argument("--out-dir", "--out_dir", dest="out_dir", required=True, help="Output bank directory")
+    p_usd.add_argument("--cache-dir", "--cache_dir", dest="cache_dir", default=None, help="Optional compiled scene cache dir")
+    p_usd.add_argument("--poses-per-scene", dest="poses_per_scene", type=int, default=8, help="Robot poses per apartment (default 8)")
+    p_usd.add_argument("--fs", type=int, default=32000, help="Sample rate in Hz (default 32000)")
+    p_usd.add_argument("--n-mics", dest="n_mics", type=int, default=6, help="Robot mic count (default 6)")
+    p_usd.add_argument("--layout", default="head_and_chest", help="Robot mic layout (default head_and_chest)")
+    p_usd.add_argument("--directivity", choices=list(DIRECTIVITY_PATTERNS), default="subcardioid", help="Mic directivity (default subcardioid)")
+    p_usd.add_argument("--form-factor", dest="form_factor", default="unitree_g1", help="Robot model or STL/MJCF path (default unitree_g1)")
+    p_usd.add_argument("--housing-filter", dest="housing_filter", default="metal_cavity", help="Housing DSP preset (default metal_cavity)")
+    p_usd.add_argument("--door-policy", dest="door_policy", choices=["keep_as_modeled", "open_interior_doors", "randomize_open_angle"], default="open_interior_doors")
+    p_usd.add_argument("--semi-open-prob", dest="semi_open_prob", type=float, default=0.35, help="Probability of semi-open window portals (default 0.35)")
+    p_usd.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default 42)")
+    p_usd.add_argument("--no-resume", dest="resume", action="store_false", help="Overwrite existing pose NPZs instead of resuming")
+    add_sim_args(p_usd)
+    p_usd.set_defaults(func=_cmd_gen_usd)
+
     return parser
+
+
+def _cmd_gen_usd(args: argparse.Namespace) -> None:
+    from hlrir.usd import DoorConfig, PortalConfig, USDBankConfig, USDCompileConfig, generate_usd_robot_bank
+
+    compile_cfg = USDCompileConfig(
+        fs=args.fs,
+        seed=args.seed,
+        door=DoorConfig(policy=args.door_policy, seed=args.seed),
+        portal=PortalConfig(semi_open_prob=args.semi_open_prob, seed=args.seed),
+    )
+    bank_cfg = USDBankConfig(
+        out_dir=args.out_dir,
+        poses_per_scene=args.poses_per_scene,
+        fs=args.fs,
+        n_mics=args.n_mics,
+        layout=args.layout,
+        directivity=args.directivity,
+        form_factor=args.form_factor,
+        housing_filter=args.housing_filter,
+        device=args.device,
+        sim_config=sim_config_from_args(args),
+        compile_config=compile_cfg,
+        cache_dir=args.cache_dir,
+        seed=args.seed,
+        resume=args.resume,
+    )
+    rows = generate_usd_robot_bank(args.inputs, bank_cfg)
+    print(f"[gen-usd] total manifest rows: {len(rows)} -> {args.out_dir}/manifest.jsonl")
 
 
 def main(argv: Sequence[str] | None = None) -> None:
