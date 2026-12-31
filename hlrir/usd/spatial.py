@@ -11,6 +11,7 @@ from scipy.ndimage import distance_transform_edt, label as cc_label
 
 from hlrir.sim.geometry import (
     FLAG_ANECHOIC_PORTAL,
+    FLAG_OBSTACLE,
     FLAG_OPEN_SKY,
     MaterialTable,
     RoomMeshPacket,
@@ -48,6 +49,7 @@ def _get_spatial_kernels():
     @wp.kernel
     def probe_walkable_grid_kernel(
         mesh_id: wp.uint64,
+        tri_flags: wp.array(dtype=wp.uint32),
         origin_x: float,
         origin_y: float,
         cell_size: float,
@@ -69,17 +71,17 @@ def _get_spatial_kernels():
         x = origin_x + (float(col) + 0.5) * cell_size
         y = origin_y + (float(row) + 0.5) * cell_size
 
-        # 1. Downward probe verifies floor support right beneath cell
+        # 1. Downward probe verifies structural floor support (not inside an obstacle box)
         q_dn = wp.mesh_query_ray(
             mesh_id, wp.vec3(x, y, floor_z + probe_up_z), wp.vec3(0.0, 0.0, -1.0), down_dist
         )
-        if not q_dn.result:
+        if not q_dn.result or (tri_flags[q_dn.face] & wp.uint32(FLAG_OBSTACLE)) != wp.uint32(0):
             out_free[tid] = 0
             out_ceil_h[tid] = 0.0
             return
 
         hit_floor_z = (floor_z + probe_up_z) - q_dn.t
-        # 2. Upward probe verifies full robot vertical headroom + ceiling enclosure
+        # 2. Upward probe verifies full robot vertical headroom + ceiling enclosure (not hollow fridge/cabinet)
         q_up = wp.mesh_query_ray(
             mesh_id, wp.vec3(x, y, hit_floor_z + 0.06), wp.vec3(0.0, 0.0, 1.0), max_ceil_h
         )
@@ -90,6 +92,10 @@ def _get_spatial_kernels():
 
         ceil_h = 0.06 + q_up.t
         out_ceil_h[tid] = ceil_h
+        up_is_obs = (tri_flags[q_up.face] & wp.uint32(FLAG_OBSTACLE)) != wp.uint32(0)
+        if up_is_obs and ceil_h < 2.25:
+            out_free[tid] = 0
+            return
         out_free[tid] = 1 if ceil_h >= robot_height else 0
 
     @wp.kernel
@@ -273,11 +279,13 @@ def extract_walkable_levels_and_qa(
 
     out_free_wp = wp.zeros(n_rows * n_cols, dtype=wp.int32, device=device)
     out_ceil_wp = wp.zeros(n_rows * n_cols, dtype=wp.float32, device=device)
+    tri_flags_wp = wp.array(room_mesh.tri_flags, dtype=wp.uint32, device=device)
     wp.launch(
         walk_kernel,
         dim=n_rows * n_cols,
         inputs=[
             mesh_wp.id,
+            tri_flags_wp,
             float(x0),
             float(y0),
             float(cs),
