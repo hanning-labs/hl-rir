@@ -150,6 +150,7 @@ def _trace_and_export_scene(
     if not emitters:
         return []
 
+    em_pos = np.asarray([e.position for e in emitters], dtype=np.float32)
     poses = sample_robot_poses(
         compiled,
         n_poses=cfg.poses_per_scene,
@@ -159,6 +160,7 @@ def _trace_and_export_scene(
         directivity=cfg.directivity,
         rng=rng_sc,
         min_pose_sep_m=cfg.min_pose_sep_m,
+        emitter_positions=em_pos,
     )
     if not poses:
         return []
@@ -190,7 +192,6 @@ def _trace_and_export_scene(
         device=cfg.device,
     )
 
-    em_pos = np.asarray([e.position for e in emitters], dtype=np.float32)
     em_objs = np.asarray([e.source_obj_id for e in emitters], dtype=np.int32)
     n_em = len(emitters)
     npz_dir = out_dir / "npz"

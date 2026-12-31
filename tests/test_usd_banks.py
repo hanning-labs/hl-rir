@@ -162,15 +162,20 @@ class TestUSDBanks(unittest.TestCase):
 
             # Pose sampling & Warp visibility ground truth
             g1 = load_robot_mesh("unitree_g1")
+            em_pos = np.asarray([e.position for e in emitters], dtype=np.float32)
             poses = sample_robot_poses(
                 compiled, n_poses=3, robot_asset=g1, n_mics=4, layout="head_and_chest",
                 directivity="subcardioid", rng=np.random.default_rng(11), min_pose_sep_m=0.8,
+                emitter_positions=em_pos, min_emitter_dist_m=0.65,
             )
             self.assertEqual(len(poses), 3)
             for i in range(len(poses)):
                 for j in range(i + 1, len(poses)):
                     d = float(np.hypot(poses[i].center_xy[0] - poses[j].center_xy[0], poses[i].center_xy[1] - poses[j].center_xy[1]))
                     self.assertGreaterEqual(d, 0.79)
+                # Robot stays well clear of emitter anchors
+                d_em = float(np.min(np.linalg.norm(em_pos[:, :2] - np.array(poses[i].center_xy)[None, :], axis=1)))
+                self.assertGreaterEqual(d_em, 0.64)
 
             # Check exact visibility classes from living room mic (6.0, 2.5, 1.2):
             #   - LOS to (6.0, 3.8, 1.2)

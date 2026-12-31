@@ -80,8 +80,12 @@ def sample_robot_poses(
     rng: np.random.Generator | None = None,
     min_pose_sep_m: float = 0.80,
     mic_offset_m: float = 0.015,
+    preferred_clearance_m: float = 0.55,
+    emitter_positions: np.ndarray | None = None,
+    min_emitter_dist_m: float = 0.65,
+    yaw_policy: str = "open_space",  # "open_space" | "uniform"
 ) -> list[RobotPoseSample]:
-    """Sample spatially diverse, room-stratified robot poses across walkable floor levels."""
+    """Sample spatially diverse, interior-weighted robot poses with wall-aware headings."""
     rng = rng if rng is not None else np.random.default_rng(42)
     if n_poses <= 0 or not compiled.levels:
         return []
@@ -117,7 +121,16 @@ def sample_robot_poses(
     pts_room = [r for grp in cand_room for r in grp]
     n_cands = len(pts_xy)
 
-    # Round-robin across rooms with farthest-point spacing (preferring higher clearance)
+    # Emitter clearance filter: keep robot away from emitter anchors when possible
+    if emitter_positions is not None and len(emitter_positions) > 0:
+        em_xy = np.asarray(emitter_positions, dtype=np.float64).reshape(-1, 3)[:, :2]
+        em_d2 = np.min(np.sum((pts_xy[:, None, :] - em_xy[None, :, :]) ** 2, axis=-1), axis=1)
+        em_clear = em_d2 >= float(min_emitter_dist_m) ** 2
+    else:
+        em_clear = np.ones(n_cands, dtype=bool)
+    pref_clr = pts_clr >= float(preferred_clearance_m)
+
+    # Round-robin across rooms with clearance-weighted interior spacing (avoids dead-end corners)
     by_room: dict[str, np.ndarray] = {}
     for idx, rm in enumerate(pts_room):
         by_room.setdefault(rm, []).append(idx)  # type: ignore[arg-type]
@@ -128,24 +141,31 @@ def sample_robot_poses(
     min_sep2 = float(min_pose_sep_m) ** 2
     d2_all = np.full(n_cands, np.inf, dtype=np.float64)
 
+    def _filter_pool(pool: np.ndarray, require_sep: bool) -> np.ndarray:
+        sep_ok = (d2_all[pool] >= min_sep2) if require_sep else np.ones(len(pool), dtype=bool)
+        for extra in (em_clear[pool] & pref_clr[pool], em_clear[pool], pref_clr[pool], np.ones(len(pool), dtype=bool)):
+            sub = pool[sep_ok & extra]
+            if sub.size > 0:
+                return sub
+        return np.zeros((0,), dtype=np.int64)
+
     for step in range(n_poses):
         rkey = room_keys[step % len(room_keys)]
         pool = room_arrays[rkey]
         if not chosen_idx:
-            # Start at a high-clearance random point in the first room
-            top_k = pool[np.argsort(-pts_clr[pool])[: max(1, len(pool) // 4)]]
+            valid = _filter_pool(pool, require_sep=False)
+            top_k = valid[np.argsort(-pts_clr[valid])[: max(1, min(64, len(valid) // 3))]]
             pick = int(rng.choice(top_k))
         else:
-            valid = pool[d2_all[pool] >= min_sep2]
+            valid = _filter_pool(pool, require_sep=True)
             if valid.size == 0:
-                # Fall back to global cells meeting separation, else farthest overall
-                g_valid = np.where(d2_all >= min_sep2)[0]
-                pool_use = g_valid if g_valid.size > 0 else np.arange(n_cands)
-                pick = int(pool_use[int(np.argmax(d2_all[pool_use]))])
+                valid = _filter_pool(np.arange(n_cands, dtype=np.int64), require_sep=True)
+            if valid.size == 0:
+                pick = int(np.argmax(d2_all))
             else:
-                # Weighted toward far + open points with mild jitter
-                scores = d2_all[valid] * (0.5 + pts_clr[valid])
-                top_n = min(16, valid.size)
+                # Cap distance reward at 3.0 m & weight by clearance^1.5 to stay in open interiors
+                scores = np.minimum(np.sqrt(d2_all[valid]), 3.0) * (pts_clr[valid] ** 1.5)
+                top_n = min(12, valid.size)
                 top_pool = valid[np.argsort(-scores)[:top_n]]
                 pick = int(rng.choice(top_pool))
         chosen_idx.append(pick)
@@ -159,12 +179,33 @@ def sample_robot_poses(
     ego_labels = [lbl for lbl, _ in ego_local]
     ego_local_xyz = np.asarray([pos for _, pos in ego_local], dtype=np.float64)
 
+    # Subsample walkable points once for fast local open-sightline yaw estimation
+    stride = max(1, n_cands // 1500)
+    ref_xy = pts_xy[::stride]
+    ref_clr = pts_clr[::stride]
+
     poses: list[RobotPoseSample] = []
     for pid, ci in enumerate(chosen_idx):
         cx, cy = float(pts_xy[ci, 0]), float(pts_xy[ci, 1])
         fz = float(pts_z[ci])
         z0 = fz + 0.003
-        yaw = float(rng.uniform(-math.pi, math.pi))
+        if yaw_policy == "open_space":
+            diffs = ref_xy - np.array([cx, cy])
+            d2_ref = np.einsum("ij,ij->i", diffs, diffs)
+            near = (d2_ref > 0.04) & (d2_ref <= 6.25)  # 0.2..2.5 m neighborhood
+            if np.any(near):
+                w_near = ref_clr[near]
+                open_vec = np.sum(diffs[near] * w_near[:, None], axis=0) / max(float(np.sum(w_near)), 1e-9)
+                if float(np.linalg.norm(open_vec)) >= 0.18:
+                    base_yaw = math.atan2(float(open_vec[1]), float(open_vec[0]))
+                    yaw = base_yaw + float(rng.uniform(-math.radians(70.0), math.radians(70.0)))
+                    yaw = math.atan2(math.sin(yaw), math.cos(yaw))
+                else:
+                    yaw = float(rng.uniform(-math.pi, math.pi))
+            else:
+                yaw = float(rng.uniform(-math.pi, math.pi))
+        else:
+            yaw = float(rng.uniform(-math.pi, math.pi))
         R = rot2d(yaw)
 
         m_xy = local_mics[:, :2] @ R.T + np.array([cx, cy])
