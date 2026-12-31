@@ -89,14 +89,12 @@ class TestBackendsGeometry(unittest.TestCase):
             )
             pkt = pack_scene_geometry(sc, use_full_cad=True, verify_area=True)
 
-            # Robot proxy walls excluded from room_mesh -> zero double-counting
+            # No robot proxy walls live in room.walls; full 393,270-tri G1 CAD lives on robot_mesh
             robot_wall_ids = {
                 t.wall_index for t in sc.wall_tags if t.role in ("robot_chassis", "robot_turret")
             }
-            self.assertGreater(len(robot_wall_ids), 100)
-            self.assertEqual(set(pkt.room_mesh.excluded_wall_indices), robot_wall_ids)
-            packed_wall_ids = set(pkt.room_mesh.tri_wall_ids.tolist())
-            self.assertTrue(packed_wall_ids.isdisjoint(robot_wall_ids))
+            self.assertEqual(len(robot_wall_ids), 0)
+            self.assertEqual(pkt.room_mesh.excluded_wall_indices, [])
 
             # Full 393,270-triangle Unitree G1 CAD mesh attached
             self.assertIsNotNone(pkt.robot_mesh)
@@ -109,45 +107,33 @@ class TestBackendsGeometry(unittest.TestCase):
             self.assertEqual(pkt.robot_mesh.local_indices.dtype, np.int32)
             self.assertEqual(pkt.total_triangles, pkt.room_mesh.n_triangles + 393_270)
 
-            # Both G1 material groups (metal & dark) present and bit-matched to room.walls
+            # Both G1 material groups (metal & dark) present and matched to RobotMeshSpec.part_materials
             robot_mat_ids = set(np.unique(pkt.robot_mesh.tri_mat_ids).tolist())
             self.assertEqual(len(robot_mat_ids), 2)
             for mid in robot_mat_ids:
                 self.assertEqual(int(pkt.materials.flags[mid]), FLAG_ROBOT_CAD)
 
-            metal_wall = next(
-                sc.room.walls[t.wall_index]
-                for t in sc.wall_tags
-                if t.role in ("robot_chassis", "robot_turret")
-                and t.material_name == "robot_chassis_metal"
-            )
-            dark_wall = next(
-                sc.room.walls[t.wall_index]
-                for t in sc.wall_tags
-                if t.role in ("robot_chassis", "robot_turret")
-                and t.material_name == "robot_rubber_tire"
-            )
+            assert sc.robot_mesh is not None
             by_name = {pkt.materials.names[m]: m for m in robot_mat_ids}
             self.assertTrue(
                 np.allclose(
                     pkt.materials.absorption[by_name["robot_chassis_metal"]],
-                    metal_wall.absorption,
+                    sc.robot_mesh.part_materials["metal"]["absorption"],
                     atol=1e-6,
                 )
             )
             self.assertTrue(
                 np.allclose(
                     pkt.materials.absorption[by_name["robot_rubber_tire"]],
-                    dark_wall.absorption,
+                    sc.robot_mesh.part_materials["dark"]["absorption"],
                     atol=1e-6,
                 )
             )
 
-            # Matched-proxy parity mode (`use_full_cad=False`) keeps all walls in room_mesh
-            pkt_proxy = pack_scene_geometry(sc, use_full_cad=False, verify_area=True)
-            self.assertIsNone(pkt_proxy.robot_mesh)
-            self.assertEqual(pkt_proxy.room_mesh.excluded_wall_indices, [])
-            self.assertTrue(robot_wall_ids.issubset(set(pkt_proxy.room_mesh.tri_wall_ids.tolist())))
+            # Geometry-only room pack (`use_full_cad=False`) omits CAD robot mesh cleanly
+            pkt_room_only = pack_scene_geometry(sc, use_full_cad=False, verify_area=True)
+            self.assertIsNone(pkt_room_only.robot_mesh)
+            self.assertEqual(pkt_room_only.room_mesh.excluded_wall_indices, [])
 
     def test_world_triangles_with_parts_matches_world_triangles(self):
         sc = build_scene(
@@ -202,7 +188,7 @@ class TestBackendsGeometry(unittest.TestCase):
             pkt = pack_scene_geometry(sc, use_full_cad=True, verify_area=True)
             assert pkt.robot_mesh is not None
             self.assertEqual(pkt.robot_mesh.n_triangles, 12)
-            self.assertGreater(len(pkt.room_mesh.excluded_wall_indices), 0)
+            self.assertEqual(len(pkt.room_mesh.excluded_wall_indices), 0)
 
     def test_raw_shoebox_pack_and_bit_exact_synthesis_parity(self):
         # 1. Pack raw ShoeBox (single-band)
@@ -245,15 +231,18 @@ class TestBackendsGeometry(unittest.TestCase):
 
     def test_backend_registry_and_scene_metadata(self):
         sc = build_scene(
-            "domestic_kitchen", seed=12, fs=16000, robot=True, n_mics=4, backend="libroom"
+            "domestic_kitchen", seed=12, fs=16000, robot=True, n_mics=4, backend="auto"
         )
         self.assertTrue(sc.rirs_computed)
         self.assertIn("backend", sc.spec.extra)
-        self.assertEqual(sc.spec.extra["backend"]["backend"], "libroom")
+        self.assertIn(sc.spec.extra["backend"]["backend"], ("warp-cpu", "warp-gpu"))
+        self.assertEqual(sc.spec.extra["backend"]["n_cad_triangles"], 393_270)
         self.assertIn("timings", sc.spec.extra["backend"])
 
         self.assertEqual(get_backend("warp-cpu").name, "warp-cpu")
         self.assertEqual(get_backend("warp-gpu").name, "warp-gpu")
+        with self.assertRaises(ValueError):
+            get_backend("libroom")
         with self.assertRaises(ValueError):
             get_backend("does-not-exist")
 

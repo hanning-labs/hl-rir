@@ -390,7 +390,12 @@ def run_tests() -> None:
             p_e = tmp / f"env_{env_name}.png"
             visualize_env(sc_env, p_e, dpi=90)
             w, h, std = assert_non_blank_png(p_e)
-            check(f"hlrir.envs `{env_name}` sheet + metadata", w > 500 and std > 5.0 and len(vs.walls) == len(sc_env.room.walls), f"walls={len(vs.walls)} obs={len(vs.obstacles)}")
+            walls_ok = (
+                (len(vs.walls) > len(sc_env.room.walls) and any(wl.role in ("robot_chassis", "robot_turret") for wl in vs.walls))
+                if robot
+                else (len(vs.walls) == len(sc_env.room.walls))
+            )
+            check(f"hlrir.envs `{env_name}` sheet + metadata", w > 500 and std > 5.0 and walls_ok, f"walls={len(vs.walls)} obs={len(vs.obstacles)}")
 
         h_env = tmp / "env_apt.html"
         export_interactive_html(

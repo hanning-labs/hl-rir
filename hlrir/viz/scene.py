@@ -845,6 +845,75 @@ def _first_not_none(*vals: Any) -> Any:
     return None
 
 
+def _build_robot_display_walls(robot_mesh: Any, max_tris: int = 900) -> list[WallMesh]:
+    """Build lightweight display-decimated `WallMesh` triangles from full CAD `robot_mesh`.
+
+    Decouples `hlrir.viz` (3D cutaway, HTML viewer, orbit animation) from legacy
+    `room.walls` proxy meshes while preserving crisp Unitree G1 CAD rendering.
+    """
+    if robot_mesh is None or getattr(robot_mesh, "asset", None) is None:
+        return []
+    tris, part_ids, part_hints = robot_mesh.world_triangles_with_parts(dtype=np.float64)
+    n_total = len(tris)
+    if n_total == 0:
+        return []
+
+    part_names = list(getattr(robot_mesh, "part_names", []) or [])
+    part_mats = getattr(robot_mesh, "part_materials", {}) or {}
+    metal_abs = np.asarray(
+        (part_mats.get("metal") or {}).get("absorption", [0.06] * len(DEFAULT_OCTAVE_FREQS)),
+        dtype=float,
+    )
+    dark_abs = np.asarray(
+        (part_mats.get("dark") or {}).get("absorption", [0.12] * len(DEFAULT_OCTAVE_FREQS)),
+        dtype=float,
+    )
+    metal_scat = np.asarray(
+        (part_mats.get("metal") or {}).get("scattering", [0.25] * len(DEFAULT_OCTAVE_FREQS)),
+        dtype=float,
+    )
+    dark_scat = np.asarray(
+        (part_mats.get("dark") or {}).get("scattering", [0.30] * len(DEFAULT_OCTAVE_FREQS)),
+        dtype=float,
+    )
+
+    step = max(1, n_total // max(1, int(max_tris)))
+    sub_tris = tris[::step]
+    sub_pids = part_ids[::step]
+
+    e1 = sub_tris[:, 1] - sub_tris[:, 0]
+    e2 = sub_tris[:, 2] - sub_tris[:, 0]
+    normals = np.cross(e1, e2)
+    norms = np.linalg.norm(normals, axis=1)
+
+    walls_out: list[WallMesh] = []
+    for k in range(len(sub_tris)):
+        nl = float(norms[k])
+        if nl < 1e-10:
+            continue
+        pid = int(sub_pids[k])
+        hint = str(part_hints[pid]).lower() if 0 <= pid < len(part_hints) else "metal"
+        pname = str(part_names[pid]) if 0 <= pid < len(part_names) else f"part_{pid}"
+        is_dark = hint in ("black", "rubber", "dark")
+        is_head = "head" in pname.lower() or "turret" in pname.lower()
+        role = "robot_turret" if is_head else "robot_chassis"
+        mtag = "robot_rubber_tire" if is_dark else "robot_chassis_metal"
+        walls_out.append(
+            WallMesh(
+                name=f"robot_cad_{k}",
+                vertices=sub_tris[k],
+                normal=normals[k] / nl,
+                absorption=dark_abs if is_dark else metal_abs,
+                scattering=dark_scat if is_dark else metal_scat,
+                role=role,
+                material_tag=mtag,
+                group_id=f"robot_{pname}",
+                triangles=np.array([[0, 1, 2]], dtype=int),
+            )
+        )
+    return walls_out
+
+
 def _from_env_scene(obj: Any) -> VizScene:
     """Normalize an EnvironmentScene / SceneSpec object from `hlrir.envs`."""
     room = getattr(obj, "room", None)
@@ -1101,6 +1170,12 @@ def _from_env_scene(obj: Any) -> VizScene:
                 scene.volume_m3 = float(ac.volume_m3)
             if scene.rirs is not None and scene.rirs.rt60_reported is None and getattr(ac, "rt60_s", None):
                 scene.rirs.rt60_reported = float(ac.rt60_s)
+
+        # Decouple 3D robot rendering from room.walls proxy meshes: source directly from `robot_mesh`
+        rob_mesh = getattr(spec, "robot_mesh", None) or getattr(obj, "robot_mesh", None)
+        has_robot_walls = any(w.role in ("robot_chassis", "robot_turret") for w in scene.walls)
+        if rob_mesh is not None and not has_robot_walls:
+            scene.walls.extend(_build_robot_display_walls(rob_mesh, max_tris=900))
         return scene
 
     raise TypeError(f"Unsupported EnvironmentScene object without .room: {type(obj)}")

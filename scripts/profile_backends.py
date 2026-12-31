@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Standardized multi-backend acoustic profiler (`libroom` -> `warp-cpu` -> `warp-gpu`).
+"""Standardized multi-backend acoustic profiler (`warp-cpu` / `warp-gpu` vs archived `libroom` baseline).
 
 Benchmarks wall-clock stage timings, peak host/GPU memory, ray throughput, and
 physical acoustic metrics across a fixed deterministic suite of scenes so every
-implementation step can be compared apples-to-apples against the `libroom`
-baseline (and across machines, e.g. local macOS dev vs. homelab RTX 3090).
+implementation step can be compared apples-to-apples against the archived Step 0
+`libroom` baseline (`--baseline benchmarks/step0_m4_profile.json`) and across
+machines (local macOS dev vs. homelab RTX 3090).
 
 Usage:
-    .venv/bin/python scripts/profile_backends.py --step step0 --backends libroom
-    .venv/bin/python scripts/profile_backends.py --step step2 --backends libroom,warp-cpu,warp-gpu
+    .venv/bin/python scripts/profile_backends.py --step step5_m4 --backends warp-cpu --baseline benchmarks/step0_m4_profile.json
+    .venv/bin/python scripts/profile_backends.py --step step5_3090 --backends warp-cpu,warp-gpu --baseline benchmarks/step0_3090_profile.json
 """
 
 from __future__ import annotations
@@ -216,8 +217,7 @@ def _build_case_scene(case_id: str, fs: int) -> tuple[Any, dict[str, Any]]:
     if case_id == "shoebox_parity":
         import pyroomacoustics.random as pra_random
 
-        pra_random.seed(numpy=42, libroom=42)
-        pra.constants.set("num_threads", 1)
+        pra_random.seed(numpy=42)
         room = pra.ShoeBox(
             [6.0, 5.0, 3.0],
             fs=fs,
@@ -334,7 +334,7 @@ def _run_once_backend(
     r_recv_override: float | None = None,
     directivity_mode: str = "analytic",
 ) -> dict[str, Any]:
-    """Run one full iteration for `libroom`, `warp-cpu`, or `warp-gpu` with stage timings."""
+    """Run one full iteration for `warp-cpu`, `warp-gpu`, or `auto` with stage timings."""
     t0 = time.perf_counter()
     obj, meta = _build_case_scene(case_id, fs)
     t_build = (time.perf_counter() - t0) * 1000.0
@@ -349,15 +349,9 @@ def _run_once_backend(
         directivity_mode=directivity_mode,
     )
     be = get_backend(backend)
-    if backend == "libroom":
-        pkt = pack_scene_geometry(obj, use_full_cad=True)
-        t_pack = float(pkt.pack_time_ms)
-        res = be.compute_rir(obj, config=cfg)
-        t_bvh = 0.0
-    else:
-        res = be.compute_rir(obj, config=cfg)
-        t_pack = float(res.timings.geom_pack_ms)
-        t_bvh = float(res.timings.bvh_build_ms)
+    res = be.compute_rir(obj, config=cfg)
+    t_pack = float(res.timings.geom_pack_ms)
+    t_bvh = float(res.timings.bvh_build_ms)
 
     t_ism = float(res.timings.ism_ms)
     t_rt = float(res.timings.ray_trace_ms)
@@ -426,17 +420,9 @@ def _run_once_backend(
     )
     edc_t, edc_db = _compute_edc_snapshot(r0, fs)
 
-    total_ms = (
-        t_build + t_ism + t_rt + t_syn
-        if backend == "libroom"
-        else t_build + t_pack + t_bvh + t_ism + t_rt + t_syn
-    )
+    total_ms = t_build + t_pack + t_bvh + t_ism + t_rt + t_syn
     return {
-        "n_room_walls": (
-            int(res.metadata.get("n_room_triangles", len(room.walls)))
-            if backend != "libroom"
-            else len(room.walls)
-        ),
+        "n_room_walls": int(res.metadata.get("n_room_triangles", len(room.walls))),
         "n_cad_tris": n_cad_tris,
         "n_mics": n_mics,
         "n_srcs": n_srcs,
@@ -476,7 +462,7 @@ def _run_once(
     r_recv_override: float | None = None,
     directivity_mode: str = "analytic",
 ) -> dict[str, Any]:
-    if backend in ("libroom", "warp-cpu", "warp-gpu"):
+    if backend in ("warp-cpu", "warp-gpu", "auto"):
         return _run_once_backend(
             case_id,
             backend,
@@ -891,8 +877,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--backends",
         type=str,
-        default="libroom",
-        help="Comma-separated backends: libroom,warp-cpu,warp-gpu",
+        default="auto",
+        help="Comma-separated backends: warp-cpu,warp-gpu,auto",
     )
     parser.add_argument(
         "--cases",

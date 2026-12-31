@@ -123,8 +123,8 @@ def assert_scene_geometry_valid(
                 f"{spec.env_name}: H3 zero-absorption band on {tag.wall_name} ({tag.material_name})",
             )
 
-    # 3. Every obstacle box/prism/mesh has INWARD (= air-outward) normals,
-    #    and solid box/prism interiors are rejected by `room.is_inside` (C1, C2)
+    # 3. Every obstacle box/prism has INWARD (= air-outward) normals,
+    #    and solid box/prism interiors are rejected by `scene.is_inside_air` (C1, C2)
     boxes = []
     for obs in spec.obstacles:
         box = OrientedBox(obs.name, obs.kind, obs.center, obs.size, obs.yaw_rad, obs.material_name)
@@ -132,7 +132,7 @@ def assert_scene_geometry_valid(
         is_stl_mesh = obs.volume_m3 is not None
         if not is_stl_mesh:
             tc.assertFalse(
-                room.is_inside(obs.center),
+                sc.is_inside_air(obs.center),
                 f"{spec.env_name}: solid obstacle center {obs.name} reported inside air!",
             )
             expected_verts = box.vertices_3d
@@ -148,17 +148,15 @@ def assert_scene_geometry_valid(
                 if len(obs.wall_indices) == 6:
                     for corner in w.corners.T:
                         d_min = float(np.min(np.linalg.norm(expected_verts - corner[None, :], axis=1)))
-                        # libroom stores Wall.corners in C++ float32 (~2e-6 at 45 m coordinates)
                         tc.assertLess(
                             d_min,
                             1e-5,
                             f"{spec.env_name}: obstacle {obs.name} corner mismatch d={d_min}",
                         )
 
-    # 4. All microphones strictly inside room polygon, room.is_inside, and outside all obstacles
+    # 4. All microphones strictly inside room polygon, free air, and outside all obstacles
     def _obs_contains(obs, box: OrientedBox, pt: np.ndarray) -> bool:
         if obs.volume_m3 is not None:
-            # Arbitrary STL mesh containment is verified exactly via libroom `room.is_inside`
             return False
         if len(obs.wall_indices) == 10:
             loc = box.world_to_local(pt)
@@ -176,14 +174,14 @@ def assert_scene_geometry_valid(
             f"{spec.env_name}: mic {m_i} outside polygon",
         )
         tc.assertTrue(0.0 < mp[2] < spec.height)
-        tc.assertTrue(room.is_inside(mp), f"{spec.env_name}: mic {m_i} failed room.is_inside")
+        tc.assertTrue(sc.is_inside_air(mp), f"{spec.env_name}: mic {m_i} failed is_inside_air")
         for obs, b in zip(spec.obstacles, boxes):
             tc.assertFalse(
                 _obs_contains(obs, b, mp),
                 f"{spec.env_name}: mic {m_i} inside obstacle {b.name}",
             )
 
-    # 5. All sources strictly inside room polygon, room.is_inside, outside obstacles,
+    # 5. All sources strictly inside room polygon, free air, outside obstacles,
     #    and event/noise maintain minimum separation from every mic (H5)
     for src in spec.sources:
         sp = np.asarray(src.position, dtype=float)
@@ -193,7 +191,7 @@ def assert_scene_geometry_valid(
             f"{spec.env_name}: source {src.role} outside polygon",
         )
         tc.assertTrue(0.0 < sp[2] < spec.height)
-        tc.assertTrue(room.is_inside(sp), f"{spec.env_name}: source {src.role} failed room.is_inside")
+        tc.assertTrue(sc.is_inside_air(sp), f"{spec.env_name}: source {src.role} failed is_inside_air")
         for obs, b in zip(spec.obstacles, boxes):
             tc.assertFalse(
                 _obs_contains(obs, b, sp),
@@ -334,7 +332,6 @@ class TestRirEnvs(unittest.TestCase):
                 fs=16000,
                 robot=True,
                 robot_stl=str(stl_path),
-                acoustic_mesh_mode="raw_stl",
                 n_mics=4,
                 layout="head_and_chest",
                 compute_rir=True,
@@ -342,7 +339,7 @@ class TestRirEnvs(unittest.TestCase):
             assert_scene_geometry_valid(self, sc)
             self.assertEqual(sc.robot_mesh.name, "custom_bot")
             self.assertEqual(sc.robot_mesh.total_cad_triangles, 12)
-            self.assertEqual(sc.robot_mesh.acoustic_triangles, 12)
+            self.assertEqual(sc.spec.extra["backend"]["n_cad_triangles"], 12)
             self.assertEqual(sc.mic_array.n_mics, 4)
 
     def test_rotated_chassis_all_layouts_and_tight_corridor_clearance(self):
@@ -367,9 +364,14 @@ class TestRirEnvs(unittest.TestCase):
                 )
                 sc.compute_rir()
                 assert_scene_geometry_valid(self, sc)
-                chassis = [o for o in sc.obstacles if o.kind == "robot_chassis"][0]
+                assert sc.robot_mesh is not None
+                cx, cy = sc.robot_mesh.center_xy
+                L, W, H = sc.robot_mesh.size_lwh
+                rob_box = OrientedBox(
+                    "robot", "robot_chassis", (cx, cy, 0.5 * H), (L, W, H), sc.robot_mesh.yaw_rad
+                )
                 self.assertTrue(
-                    rect_inside_polygon_2d(chassis.footprint_xy, sc.footprint_xy, margin=0.05)
+                    rect_inside_polygon_2d(rob_box.footprint_xy, sc.footprint_xy, margin=0.05)
                 )
 
     def test_rotated_robot_chassis_produces_real_shadowing_ild(self):
@@ -400,14 +402,15 @@ class TestRirEnvs(unittest.TestCase):
         mic_z = float(sc.mic_array.positions[0, 2])
         src_xy = np.array([cx, cy]) + 1.6 * np.array([np.cos(yaw), np.sin(yaw)])
         sc.room.add_source([float(src_xy[0]), float(src_xy[1]), mic_z])
-        sc.room.compute_rir()
+        sc.compute_rir()
 
         r_front = np.asarray(sc.room.rir[0][0], dtype=float)
         r_rear = np.asarray(sc.room.rir[2][0], dtype=float)
-        o0 = np.where(sc.room.sources[0].orders == 0)[0]
-        self.assertGreater(len(o0), 0)
-        self.assertTrue(bool(sc.room.visibility[0][0, o0[0]]))
-        self.assertFalse(bool(sc.room.visibility[0][2, o0[0]]))
+        self.assertEqual(sc.spec.extra["backend"]["n_cad_triangles"], 393_270)
+        pk_ild_db = 20.0 * np.log10(
+            (float(np.max(np.abs(r_front))) + 1e-12) / (float(np.max(np.abs(r_rear))) + 1e-12)
+        )
+        self.assertGreaterEqual(pk_ild_db, 3.5, f"Expected direct shadowing peak ILD >= 3.5 dB, got {pk_ild_db:.2f} dB")
 
         ild_total_db = 20.0 * np.log10(
             (np.linalg.norm(r_front) + 1e-12) / (np.linalg.norm(r_rear) + 1e-12)
@@ -494,15 +497,16 @@ class TestRirEnvs(unittest.TestCase):
 
     def test_semi_outdoor_true_anechoic_diffraction_floor_and_rt60_guard(self):
         """H6 + optical-shadow diffraction floor & sparse RT60 guard on `urban_street_canyon`."""
+        from hlrir.backends import FLAG_OPEN_SKY, pack_scene_geometry
+
         sc = build_scene("urban_street_canyon", seed=77, fs=16000, robot=False, compute_rir=True)
         open_wall_indices = {t.wall_index for t in sc.wall_tags if t.is_open}
         self.assertGreater(len(open_wall_indices), 0)
+        pkt = pack_scene_geometry(sc)
         for wi in open_wall_indices:
             self.assertTrue(np.allclose(sc.room.walls[wi].absorption, 1.0))
-        src0 = sc.room.sources[0]
-        for j, gen_w in enumerate(src0.walls):
-            if int(gen_w) in open_wall_indices and bool(sc.room.visibility[0][0, j]):
-                self.assertAlmostEqual(float(np.max(np.abs(src0.damping[:, j]))), 0.0, places=6)
+            self.assertTrue(bool(pkt.wall_planes.is_open_sky[wi]))
+        self.assertTrue(any(int(f) & FLAG_OPEN_SKY for f in pkt.materials.flags))
 
         for seed in (6900, 6903, 6906, 6907, 6912, 6918):
             sc_r = build_scene("urban_street_canyon", seed=seed, fs=32000, robot=True, compute_rir=True)
@@ -525,6 +529,8 @@ class TestRirEnvs(unittest.TestCase):
         self.assertGreater(float(np.max(np.abs(sc_f.room.rir[2][0]))), 1e-6)
 
     def test_non_convex_and_obstacle_direct_occlusion(self):
+        from hlrir.backends import BackendConfig
+
         sc = build_scene(
             "l_shaped_apartment",
             seed=42,
@@ -536,15 +542,16 @@ class TestRirEnvs(unittest.TestCase):
         xmax, ymax = sc.spec.bounds_max[0], sc.spec.bounds_max[1]
         src = [xmax - 0.6, 0.8, 1.4]
         mic = [0.8, ymax - 0.8, 1.4]
-        self.assertTrue(sc.room.is_inside(src))
-        self.assertTrue(sc.room.is_inside(mic))
+        self.assertTrue(sc.is_inside_air(src))
+        self.assertTrue(sc.is_inside_air(mic))
         sc.room.add_source(src)
         sc.room.add_microphone(mic)
-        sc.room.compute_rir()
+        sc.compute_rir(backend_config=BackendConfig(max_order=0, n_rays=1, energy_thres=2.0, time_thres=0.001))
+        # Direct order-0 path around the L-corner must be occluded in Warp BVH
+        self.assertEqual(sc.spec.extra["backend"]["ism_valid_paths"], 0)
 
-        o0 = np.where(sc.room.sources[0].orders == 0)[0]
-        if len(o0) > 0:
-            self.assertFalse(bool(sc.room.visibility[0][0, o0[0]]))
+        # Full hybrid Warp simulation still receives reverberant/diffracted energy around the corner
+        sc.compute_rir(force=True)
         self.assertGreater(float(np.max(np.abs(sc.room.rir[0][0]))), 0.0)
 
     def test_acoustic_regime_ordering_and_realistic_bounds(self):
@@ -817,7 +824,8 @@ class TestRirEnvs(unittest.TestCase):
                         self.assertIsNotNone(sc_rob.mic_array)
                         self.assertTrue(2 <= sc_rob.mic_array.n_mics <= 8)
                         self.assertLessEqual(float(sc_rob.room.rt_args["receiver_radius"]), 0.20 + 1e-9)
-                        self.assertTrue(any(o.kind == "robot_chassis" for o in sc_rob.obstacles))
+                        self.assertIsNotNone(sc_rob.robot_mesh)
+                        self.assertEqual(sc_rob.robot_mesh.total_cad_triangles, 393270)
                         self.assertTrue(any(s.role == "ego" for s in sc_rob.sources))
 
             ray_warns = [w for w in ws if "100000" in str(w.message)]
@@ -1029,7 +1037,7 @@ class TestRirEnvs(unittest.TestCase):
             build_extruded_room,
             build_object_primitives,
             make_material,
-            rebuild_room_engine,
+            point_in_room_air,
         )
 
         self.assertGreaterEqual(len(ALL_OBJECT_TYPES), 20)
@@ -1062,13 +1070,15 @@ class TestRirEnvs(unittest.TestCase):
                 room, obj_type, rng, wtags, obstacles, objects,
                 name=obj_type, center_xy=(5.0, 5.0), yaw_rad=0.45,
             )
-            rebuild_room_engine(room)
             self.assertEqual(len(objects), 1)
             self.assertEqual(len(obj_spec.part_names), len(obstacles))
             obs_vol = 0.0
             for o in obstacles:
                 self.assertEqual(o.object_id, obj_type)
-                self.assertFalse(room.is_inside(o.center), f"{obj_type}: {o.name} center inside air")
+                self.assertFalse(
+                    point_in_room_air(o.center, poly, H, obstacles),
+                    f"{obj_type}: {o.name} center inside air",
+                )
                 if len(o.wall_indices) == 10:
                     r = 0.5 * o.size[0]
                     obs_vol += 0.5 * 8 * (r ** 2) * np.sin(2.0 * np.pi / 8.0) * o.size[2]

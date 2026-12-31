@@ -86,11 +86,10 @@ def add_backend_args(parser: argparse.ArgumentParser, *, ray_flag_conflict: bool
     parser.add_argument(
         "--backend",
         choices=list(BACKEND_NAMES),
-        default="libroom",
+        default="auto",
         help=(
-            "Acoustic ray-tracing backend: 'libroom' (CPU reference), 'warp-cpu' "
-            "(NVIDIA Warp BVH on CPU), 'warp-gpu' (NVIDIA Warp BVH on CUDA GPU), "
-            "or 'auto' (prefers warp-gpu -> warp-cpu -> libroom). Default: libroom."
+            "Acoustic ray-tracing backend: 'auto' (default: prefers warp-gpu -> warp-cpu), "
+            "'warp-cpu' (NVIDIA Warp BVH on CPU), or 'warp-gpu' (NVIDIA Warp BVH on CUDA GPU)."
         ),
     )
     ray_flags = ("--rt-n-rays", "--rt_n_rays") if ray_flag_conflict else ("--n-rays", "--n_rays", "--rt-n-rays", "--rt_n_rays")
@@ -160,7 +159,7 @@ def _unpack_synth_task(task) -> tuple[str, str, int, int, str, int, str, Backend
         be_cfg = None
     else:
         rid, env_type, idx, fs, out_dir, base_seed = task
-        backend = "libroom"
+        backend = "auto"
         be_cfg = None
     return rid, env_type, int(idx), int(fs), str(out_dir), int(base_seed), str(backend), be_cfg
 
@@ -489,7 +488,7 @@ def run_synth(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
 
     _check_synth_design_version(args.out_dir)
 
-    backend_req = getattr(args, "backend", "libroom")
+    backend_req = getattr(args, "backend", "auto")
     resolved_backend = resolve_backend_name(backend_req)
     be_cfg = backend_config_from_args(args)
 
@@ -678,7 +677,7 @@ def parse_n_mics_spec(spec: str | int | Sequence[int] | None) -> tuple[int, ...]
 
 def _unpack_robot_task(task):
     """Unpack 6..12-element robot task tuples cleanly (backward compatible)."""
-    backend = "libroom"
+    backend = "auto"
     be_cfg = None
     if len(task) == 12:
         rid, idx, fs, out_dir, base_seed, envs, form_factors, n_mics_choices, n_events, layout, backend, be_cfg = task
@@ -1067,7 +1066,7 @@ def write_robot_readme(rows, out_dir, seed, fs):
         else "n/a"
     )
     backends_used = Counter(
-        (r.get("backend") or {}).get("name", "libroom") for r in rows
+        (r.get("backend") or {}).get("name", "warp-cpu") for r in rows
     )
     backend_str = ", ".join(f"{k}: {v}" for k, v in sorted(backends_used.items()))
     lines = [
@@ -1242,7 +1241,7 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
     _check_robot_design_version(args.out_dir)
     os.makedirs(os.path.join(args.out_dir, "npz"), exist_ok=True)
 
-    backend_req = getattr(args, "backend", "libroom")
+    backend_req = getattr(args, "backend", "auto")
     resolved_backend = resolve_backend_name(backend_req)
     be_cfg = backend_config_from_args(args)
 

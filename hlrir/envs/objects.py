@@ -23,7 +23,6 @@ from hlrir.envs.geometry import (
     OrientedPrism,
     append_obstacle_to_room,
     append_prism_to_room,
-    rebuild_room_engine,
     rect_inside_polygon_2d,
     sample_free_box_pose,
 )
@@ -780,7 +779,10 @@ def add_object(
         scale=sc,
     )
     if rebuild:
-        rebuild_room_engine(scene.room)
+        scene.room._wall_mapping()
+        scene.room.simulator_state["ism_done"] = False
+        scene.room.simulator_state["rt_done"] = False
+        scene.room.simulator_state["rir_done"] = False
         scene.populate_geometry_acoustics()
     return obj_spec
 
@@ -829,6 +831,9 @@ def populate_objects(
             continue
 
     if added and rebuild:
-        rebuild_room_engine(scene.room)
+        scene.room._wall_mapping()
+        scene.room.simulator_state["ism_done"] = False
+        scene.room.simulator_state["rt_done"] = False
+        scene.room.simulator_state["rir_done"] = False
         scene.populate_geometry_acoustics()
     return added

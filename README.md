@@ -4,28 +4,59 @@ https://github.com/user-attachments/assets/38d3dd18-8f7f-4ab1-8e97-41af5b79b644
 
 Standalone Hanning Labs Room Impulse Response (`hlrir`) library for generating
 physically coherent mono and spatially coherent N-channel robot microphone-array
-RIR banks and visualizing or animating acoustic wave propagation in arbitrary 2D/3D environments.
+RIR banks over **full CAD STL robot meshes** (393,270 triangles for the bundled
+Unitree G1) and visualizing or animating acoustic wave propagation in arbitrary
+2D/3D architectural environments.
 
-Built on `pyroomacoustics` (>=0.11.0), `numpy`, `scipy`, `matplotlib`, and
-`pillow` (`requires-python >= 3.12`).
+Powered by **NVIDIA Warp (`warp-lang`)** BVH acoustic ray tracing (`warp-gpu` on
+CUDA GPUs and `warp-cpu` on CPU/macOS) + standalone exact analytical Image Source
+Method (orders 0–2), alongside `pyroomacoustics`, `numpy`, `scipy`, `matplotlib`,
+and `pillow` (`requires-python >= 3.11`).
 
 ---
 
 ## Quickstart
 
 ```bash
-# You can pip install: 
+# Install from PyPI:
 uv pip install hl-rir
 
-# Or git clone and sync from source:
-gh repo clone hanning-labs/hl-rir (or however else you clone)
+# Or clone and sync from source:
+gh repo clone hanning-labs/hl-rir
 cd hl-rir
 uv sync
 ```
 
 ---
 
-## About Environments (`hlrir.envs`)
+## Acoustic Engine (NVIDIA Warp BVH + Exact ISM)
+
+`hl-rir` defaults to `--backend auto` (`warp-gpu` on CUDA GPUs, falling back to
+`warp-cpu` on CPU-only hosts):
+
+- **Full CAD STL Robot Ray Tracing**: All **393,270** triangles of the bundled
+  Unitree G1 (or any user-supplied `.stl`, `.obj`, or MuJoCo Menagerie `.xml`
+  robot) are traced directly in a cached local-frame `wp.Mesh` BVH — zero convex-hull
+  or voxel-decimation proxy approximations.
+- **Standalone Exact ISM (Orders 0–2)**: Analytical `float64` image-source
+  enumeration with Warp BVH shadow/reflection validation against every room wall,
+  obstacle, and robot CAD triangle, synthesized with sub-sample Hann-windowed sinc.
+- **Simultaneous 8-Band Ray Tracing + Diffuse Rain**: All 8 octave bands
+  (`125 Hz – 16 kHz`) traced in one pass per ray with frequency-dependent
+  absorption, $O(1)$-variance scattering, and true anechoic open-sky termination.
+- **Analytic `CardioidFamily` Directivity**: Continuous exact $g(\theta)$ in ISM
+  and $g(\theta)^2$ in RT (`omni`, `subcardioid`, `cardioid`, `hypercardioid`,
+  `figure8`), plus 64-direction Fibonacci mode for measured/HRTF patterns.
+- **GPU Producer-Consumer Bank Pipeline**: `hl-rir gen-robot --backend warp-gpu`
+  holds one persistent CUDA context and cached 393k-triangle robot BVH on the GPU
+  while overlapping housing DSP and `.npz` compression on background CPU threads.
+
+---
+
+## Environments (`hlrir.envs`)
+
+All 17 realistic architectural environments span 4 categories (`non_convex`,
+`cluttered`, `acoustic_regime`, `semi_outdoor`):
 
 | Environment | Category | Geometry & Acoustic Character |
 |---|---|---|
@@ -38,20 +69,18 @@ uv sync
 | `parking_deck_pillars` | `cluttered` | Concrete parking deck with floor-to-ceiling structural pillar grid and parked vehicle obstacles. |
 | `transit_concourse` | `acoustic_regime` | Long hard subterranean platform hall with central column colonnade, ticket kiosk, and open track tunnel portal. |
 | `stairwell_atrium` | `acoustic_regime` | Tall multi-story concrete/masonry shaft with staggered horizontal landing slabs (vertical acoustic chimney). |
-| `urban_street_canyon` | `semi_outdoor` | Ray-traced street canyon with reflective facades, true anechoic sky (`α=1.0`), loading canopy, and delivery truck (robot-compatible). |
-
-### Key Physics & Robot-Array Guarantees
-
-Every scene and robot-array overlay enforces:
-
-- Oriented 3D obstacles with `libroom`-correct normals
-- The robot chassis sits on realistic wheel clearance (`z0 ~ U(0.06, 0.10) m`, closed bottom face) with `ego_src` in air gap so `ego_rir` couples naturally to room acoustics.
-- Physically coherent per-robot cavity/mesh DSP
-- Calibrated materials & ray tracing
+| `urban_street_canyon` | `semi_outdoor` | Ray-traced street canyon with reflective facades, true anechoic sky (`α=1.0`), loading canopy, and delivery truck. |
+| `suburban_campus_courtyard` | `semi_outdoor` | Semi-outdoor courtyard enclosed by low facades, benches, trees, and anechoic open sky. |
+| `loading_bay_threshold` | `semi_outdoor` | Coupled indoor loading bay opening through a wide portal onto an outdoor concrete apron. |
+| `bedroom_ensuite_coupled` | `non_convex` | Soft-furnished bedroom coupled through an open doorway to a hard-tiled en-suite bathroom. |
+| `cafe_restaurant_dining` | `cluttered` | Lively dining room with tables, chairs, counter bar, and occupant sound-absorption obstacles. |
+| `cnc_manufacturing_floor` | `cluttered` | Hard industrial shop floor with heavy machine enclosures, workbenches, and overhead baffling. |
+| `vehicle_cabin_interior` | `acoustic_regime` | Micro-volume (4–8 m³) ultra-dry cabin with carpeted floor, glass windows, and seat blocks. |
+| `vaulted_gym_hangar` | `acoustic_regime` | Large open-span high-ceiling (10–15 m) reverberant hall with bleachers and hanging baffles. |
 
 ---
 
-## Python API Examples
+## Python API & CLI Examples
 
 ### 1. Build a Mono or Robot N-Mic Scene (`hlrir.envs`)
 
@@ -59,55 +88,57 @@ Every scene and robot-array overlay enforces:
 import hlrir
 
 # List available environments (optionally by category)
-print(hlrir.list_envs())                  # all 10 realistic environments
-print(hlrir.list_envs("cluttered"))       # 4 cluttered environments
+print(hlrir.list_envs())                  # all 17 realistic environments
+print(hlrir.list_envs("cluttered"))
 
-# Build a 6-mic robot scene (top_ring_turret / perimeter_faces / front_linear_bar)
+# Build a 6-mic Unitree G1 robot scene (defaults to --backend auto: warp-gpu -> warp-cpu)
 scene = hlrir.build_robot_scene(
     "warehouse_aisles",
     seed=42,
     fs=32000,
     n_mics=6,
-    layout="top_ring_turret",
+    layout="head_and_chest",
+    directivity="subcardioid",
 )
 
 print(scene.acoustics)                    # RT60, Sabine/Eyring, DRR, distances
+print(scene.robot_mesh.total_cad_triangles)  # 393,270 full CAD triangles
 print(scene.room.rir[0][0].shape)         # raw RIR: mic 0, event source 0
 
-# Apply one shared per-robot cavity/mesh filter across event, noise, and ego paths
+# Apply one shared per-robot housing filter across event, noise, and ego paths
 import numpy as np
 rng = np.random.default_rng(42)
-cavity = hlrir.sample_cavity_filter(n_mics=6, fs=32000, rng=rng)
+housing = hlrir.sample_housing_filter(n_mics=6, fs=32000, rng=rng)
 event_rir = hlrir.process_n_ch_rir(
     [scene.room.rir[m][0] for m in range(6)],
     fs=32000,
-    cavity_spec=cavity,
-    t_min_s=scene.acoustics.event_dist_min_m / scene.room.c,
+    cavity_spec=housing,
+    t_min_s=scene.min_propagation_time_s(0),
 )
 ```
 
-### 2. Visualize, Animate & Export Offline 3D HTML (`hlrir.viz`)
+### 2. CLI Bank Generation & Visualization (`hl-rir`)
 
-`hlrir.viz` accepts **any** `hlrir.EnvironmentScene`, **any** raw
-`pyroomacoustics.Room` / `ShoeBox` (2D or 3D, convex or non-convex, with or
-without computed RIRs), or a saved bank manifest/`.npz`:
+```bash
+# Generate an N-channel Unitree G1 robot RIR bank on GPU (or auto-fallback to CPU)
+hl-rir gen-robot --out-dir data/rir_robot_v2 --rooms 200 --backend auto --n-rays 100000
 
-```python
-import hlrir
+# Render a dark-theme architectural + acoustic diagnostic sheet (PNG)
+hl-rir viz l_shaped_apartment --robot --n-mics 6 --layout head_and_chest \
+  --directivity subcardioid --theme hanning_dark -o apartment_sheet.png
 
-scene = hlrir.build_robot_scene("l_shaped_apartment", seed=42, n_mics=6)
-
-# 1. Multi-panel architectural + acoustic diagnostic sheet (PNG)
-hlrir.visualize_env(scene, out="apartment_sheet.png")
-
-# 2. Synchronized wavefront propagation + RIR/EDC cursor animation (MP4 or GIF)
-hlrir.animate_wavefront(scene, out="apartment_wavefront.mp4")
-
-# 3. 360-degree 3D cutaway architectural turntable orbit (MP4 or GIF)
-hlrir.animate_orbit(scene, out="apartment_orbit.mp4")
-
-# 4. Self-contained zero-CDN offline interactive 3D HTML viewer
-hlrir.export_interactive_html(scene, out="apartment_viewer.html")
+# Export a self-contained offline 3D interactive HTML viewer
+hl-rir html domestic_kitchen --robot -o kitchen_viewer.html
 ```
 
----
+### 3. Profiling (`scripts/profile_backends.py`)
+
+```bash
+# Single-scene 6-case suite (compare against archived Step 0 libroom baseline)
+python scripts/profile_backends.py --step step5_3090 --backends warp-cpu,warp-gpu \
+  --baseline benchmarks/step0_m4_profile.json --out-dir benchmarks
+
+# End-to-end 50-room gen-robot throughput benchmark
+python scripts/profile_backends.py --step step5_3090_bank --backends warp-gpu \
+  --bank-rooms 50 --out-dir benchmarks
+```
