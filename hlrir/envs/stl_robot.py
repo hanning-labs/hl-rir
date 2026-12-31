@@ -488,13 +488,19 @@ def load_mjcf_robot(
 
 
 def _resolve_robot_source(source: str | Path) -> tuple[str, Path]:
-    """Resolve a built-in robot name, `.stl`/`.obj` file, `.xml` MJCF, or directory."""
+    """Resolve a built-in robot name, `menagerie:<name>`, `.stl`/`.obj`, `.xml` MJCF, or directory."""
     s = str(source).strip()
     if s in BUILTIN_ROBOT_ASSETS:
         p = ASSETS_ROBOTS_DIR / BUILTIN_ROBOT_ASSETS[s]
         if not p.exists():
             raise FileNotFoundError(f"Built-in robot asset {s!r} missing at {p}")
         return s, p
+
+    if s.startswith("menagerie:"):
+        from hlrir.envs.menagerie import fetch_menagerie_robot
+
+        model_key = s.split(":", 1)[1].strip()
+        return model_key, fetch_menagerie_robot(model_key)
 
     p = Path(s).expanduser().resolve()
     if p.is_dir():
