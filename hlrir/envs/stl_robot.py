@@ -518,9 +518,16 @@ def _resolve_robot_source(source: str | Path) -> tuple[str, Path]:
 
     raise FileNotFoundError(
         f"Unknown robot model or missing path {source!r}. "
-        f"Built-in models: {sorted(BUILTIN_ROBOT_ASSETS.keys())}; "
-        "or pass any .stl, .obj, MuJoCo .xml, or mujoco_menagerie directory path."
+        f"Built-in models: {list_builtin_robots()}; "
+        "or pass any .stl, .obj, MuJoCo .xml, mujoco_menagerie path, or 'menagerie:<name>'."
     )
+
+
+@lru_cache(maxsize=32)
+def _load_parametric_cached(name: str, scale: float) -> RobotMeshAsset:
+    from hlrir.envs.robot_meshes import PARAMETRIC_ROBOT_BUILDERS
+
+    return PARAMETRIC_ROBOT_BUILDERS[name](float(scale))
 
 
 @lru_cache(maxsize=16)
@@ -556,11 +563,18 @@ def load_robot_mesh(
     keyframe: str = "stand",
     scale: float = 1.0,
 ) -> RobotMeshAsset:
-    """Load any built-in robot, standalone `.stl`/`.obj`, or MuJoCo Menagerie `.xml`/folder."""
+    """Load any built-in robot, parametric CAD model, `.stl`/`.obj`, or MuJoCo Menagerie `.xml`."""
+    from hlrir.envs.robot_meshes import PARAMETRIC_ROBOT_BUILDERS
+
+    s = str(source).strip()
+    if s in PARAMETRIC_ROBOT_BUILDERS:
+        return _load_parametric_cached(s, float(scale))
     r_name, r_path = _resolve_robot_source(source)
     return _load_robot_mesh_cached(r_name, str(r_path), str(keyframe), float(scale))
 
 
 def list_builtin_robots() -> list[str]:
-    """Return sorted names of bundled STL/MJCF robot models."""
-    return sorted(BUILTIN_ROBOT_ASSETS.keys())
+    """Return sorted names of all built-in STL/MJCF and parametric CAD robot models."""
+    from hlrir.envs.robot_meshes import PARAMETRIC_ROBOT_BUILDERS
+
+    return sorted(set(BUILTIN_ROBOT_ASSETS.keys()) | set(PARAMETRIC_ROBOT_BUILDERS.keys()))
