@@ -18,7 +18,9 @@ import numpy as np
 
 from hlrir.envs.robot import (
     DEFAULT_ROBOT_MODEL,
+    ROBOT_FORM_FACTORS,
     process_n_ch_rir,
+    resolve_robot_profile,
     sample_housing_filter,
 )
 from hlrir.envs.schema import (
@@ -48,10 +50,11 @@ class USDBankConfig:
     poses_per_scene: int = 8
     fs: int = 32000
     n_mics: int = 6
-    layout: str = "head_and_chest"
-    directivity: str = "subcardioid"
+    layout: str = "auto"
+    directivity: str = "auto"
     form_factor: str | Path = DEFAULT_ROBOT_MODEL
-    housing_filter: str = "metal_cavity"
+    form_factors: Sequence[str | Path] | None = None  # optional mixed-fleet list or ("all",)
+    housing_filter: str = "auto"
     device: str = "auto"
     sim_config: SimConfig | None = None
     compile_config: USDCompileConfig | None = None
@@ -134,15 +137,30 @@ def _stack_rirs(rirs: list[np.ndarray], n_mics: int) -> tuple[np.ndarray, np.nda
     return out, lens
 
 
+def _resolve_fleet_sources(cfg: USDBankConfig) -> list[str | Path]:
+    if not cfg.form_factors:
+        return [cfg.form_factor]
+    out: list[str | Path] = []
+    for item in cfg.form_factors:
+        s = str(item).strip()
+        if s.lower() == "all":
+            out.extend(ROBOT_FORM_FACTORS)
+        elif "," in s:
+            out.extend(tok.strip() for tok in s.split(",") if tok.strip())
+        elif s:
+            out.append(item)
+    return out or [cfg.form_factor]
+
+
 def _trace_and_export_scene(
     compiled: CompiledAcousticScene,
     cfg: USDBankConfig,
-    robot_asset: Any,
+    fleet_assets: list[tuple[str, Any, Any]],
     out_dir: Path,
     existing_ids: set[str],
     scene_seed: int,
 ) -> list[dict[str, Any]]:
-    """Run one resident `SceneTraceSession` across all poses & emitters of `compiled`."""
+    """Run one resident `SceneTraceSession` across all poses, form factors & emitters of `compiled`."""
     rng_sc = np.random.default_rng(scene_seed)
     emitters: list[EmitterSpec] = extract_scene_emitters(
         compiled,
@@ -152,32 +170,49 @@ def _trace_and_export_scene(
         include_outdoor_portals=cfg.include_outdoor_portals,
         max_object_emitters=cfg.max_object_emitters,
     )
-    if not emitters:
+    if not emitters or not fleet_assets:
         return []
 
     em_pos = np.asarray([e.position for e in emitters], dtype=np.float32)
-    poses = sample_robot_poses(
-        compiled,
-        n_poses=cfg.poses_per_scene,
-        robot_asset=robot_asset,
-        n_mics=cfg.n_mics,
-        layout=cfg.layout,
-        directivity=cfg.directivity,
-        rng=rng_sc,
-        min_pose_sep_m=cfg.min_pose_sep_m,
-        emitter_positions=em_pos,
-    )
-    if not poses:
+
+    # Distribute `poses_per_scene` cleanly across the robot fleet (round-robin counts)
+    n_fleet = len(fleet_assets)
+    counts = [cfg.poses_per_scene // n_fleet + (1 if i < (cfg.poses_per_scene % n_fleet) else 0) for i in range(n_fleet)]
+
+    # Pack every robot asset onto the SAME extended MaterialTable so ONE SceneTraceSession serves all
+    mats_shared = compiled.materials
+    rob_templates: dict[str, Any] = {}
+    pose_jobs: list[tuple[int, str, Any, Any]] = []  # (global_pose_id, ff_label, profile, pose)
+    g_pid = 0
+    for (ff_label, asset, prof), n_p in zip(fleet_assets, counts):
+        if n_p <= 0:
+            continue
+        tpl, mats_shared = pack_robot_asset_packet(
+            asset,
+            center_xy=(0.0, 0.0),
+            yaw_rad=0.0,
+            z_offset=0.0,
+            materials=mats_shared,
+        )
+        rob_templates[ff_label] = tpl
+        poses_ff = sample_robot_poses(
+            compiled,
+            n_poses=n_p,
+            robot_asset=asset,
+            n_mics=cfg.n_mics,
+            layout=cfg.layout,
+            directivity=cfg.directivity,
+            rng=rng_sc,
+            min_pose_sep_m=cfg.min_pose_sep_m,
+            emitter_positions=em_pos,
+        )
+        for p in poses_ff:
+            pose_jobs.append((g_pid, ff_label, prof, p))
+            g_pid += 1
+
+    if not pose_jobs:
         return []
 
-    # Attach robot materials once & build ONE resident Warp BVH session for the apartment
-    rob_template, mats_with_rob = pack_robot_asset_packet(
-        robot_asset,
-        center_xy=(0.0, 0.0),
-        yaw_rad=0.0,
-        z_offset=0.0,
-        materials=compiled.materials,
-    )
     default_rt_args = {
         "n_rays": 20000,
         "receiver_radius": 0.08,
@@ -188,7 +223,7 @@ def _trace_and_export_scene(
     session = SceneTraceSession(
         room_mesh=compiled.room_mesh,
         wall_planes=compiled.wall_planes,
-        materials=mats_with_rob,
+        materials=mats_shared,
         volume_m3=compiled.volume_m3,
         fs=compiled.fs,
         c=compiled.c,
@@ -203,14 +238,14 @@ def _trace_and_export_scene(
     npz_dir.mkdir(parents=True, exist_ok=True)
     rows: list[dict[str, Any]] = []
 
-    for pose in poses:
-        rid = f"{compiled.scene_id}_p{pose.pose_id:03d}"
+    for g_id, ff_label, prof, pose in pose_jobs:
+        rid = f"{compiled.scene_id}_p{g_id:03d}"
         npz_rel = f"npz/{rid}.npz"
         if cfg.resume and rid in existing_ids and (out_dir / npz_rel).is_file():
             continue
 
         rob_p = replace(
-            rob_template,
+            rob_templates[ff_label],
             center_xy=pose.center_xy,
             yaw_rad=pose.yaw_rad,
             z_offset=pose.z_offset,
@@ -223,7 +258,7 @@ def _trace_and_export_scene(
             else em_objs
         )
 
-        pose_seed = int((scene_seed * 1009 + pose.pose_id * 97 + 13) & 0x7FFFFFFF)
+        pose_seed = int((scene_seed * 1009 + g_id * 97 + 13) & 0x7FFFFFFF)
         tr = session.trace(
             pose.mic_positions,
             all_src_pos,
@@ -243,7 +278,12 @@ def _trace_and_export_scene(
         # Shared per-pose robot housing filter (C4/C5) across all emitters + egos
         rng_pose = np.random.default_rng(pose_seed)
         n_mics = int(pose.mic_positions.shape[0])
-        housing = sample_housing_filter(n_mics, compiled.fs, rng_pose, preset=cfg.housing_filter)
+        eff_housing = (
+            prof.housing_filter
+            if (cfg.housing_filter == "auto" and prof is not None)
+            else ("metal_cavity" if cfg.housing_filter == "auto" else cfg.housing_filter)
+        )
+        housing = sample_housing_filter(n_mics, compiled.fs, rng_pose, preset=eff_housing)
         diffs_m = pose.mic_positions[:, None, :] - pose.mic_positions[None, :, :]
         ap_m = float(np.max(np.linalg.norm(diffs_m, axis=-1))) if n_mics > 1 else 0.0
 
@@ -339,8 +379,9 @@ def _trace_and_export_scene(
             ego_labels=np.array(pose.ego_labels),
             mic_coords=pose.mic_positions,
             mic_centroid=pose.mic_centroid,
-            robot_center=np.array([pose.center_xy[0], pose.center_xy[1], pose.floor_z], dtype=np.float32),
+            robot_center=np.array([pose.center_xy[0], pose.center_xy[1], pose.z_offset], dtype=np.float32),
             yaw_rad=np.float32(pose.yaw_rad),
+            form_factor=np.array(ff_label),
         )
 
         row = {
@@ -355,11 +396,11 @@ def _trace_and_export_scene(
             "n_sources": n_em,
             "array_layout": pose.layout,
             "directivity": pose.directivity_pattern,
-            "housing_filter": cfg.housing_filter,
-            "form_factor": str(cfg.form_factor),
+            "housing_filter": eff_housing,
+            "form_factor": ff_label,
             "level_id": int(pose.level_id),
             "robot_room": pose.room,
-            "robot_center": [round(pose.center_xy[0], 4), round(pose.center_xy[1], 4), round(pose.floor_z, 4)],
+            "robot_center": [round(pose.center_xy[0], 4), round(pose.center_xy[1], 4), round(pose.z_offset, 4)],
             "yaw_deg": round(float(np.degrees(pose.yaw_rad)), 2),
             "mic_coords": [[round(float(v), 4) for v in m] for m in pose.mic_positions],
             "rt60_s": round(float(np.median(rt60_vals)), 3) if rt60_vals else None,
@@ -407,7 +448,12 @@ def generate_usd_robot_bank(
                     existing_ids.add(str(row["id"]))
 
     inputs = _discover_inputs(usd_paths)
-    robot_asset = load_robot_mesh(config.form_factor)
+    fleet_assets: list[tuple[str, Any, Any]] = []
+    for src in _resolve_fleet_sources(config):
+        prof = resolve_robot_profile(src)
+        kf = prof.keyframe if prof is not None else "stand"
+        asset = load_robot_mesh(src, keyframe=kf)
+        fleet_assets.append((asset.name, asset, prof))
     new_rows: list[dict[str, Any]] = []
 
     with open(manifest_path, "a", encoding="utf-8") as mf:
@@ -417,7 +463,7 @@ def generate_usd_robot_bank(
                 continue
             scene_seed = int((config.seed * 7919 + s_idx * 131 + 7) & 0x7FFFFFFF)
             rows = _trace_and_export_scene(
-                compiled, config, robot_asset, out_dir, existing_ids, scene_seed
+                compiled, config, fleet_assets, out_dir, existing_ids, scene_seed
             )
             for row in rows:
                 mf.write(json.dumps(row) + "\n")

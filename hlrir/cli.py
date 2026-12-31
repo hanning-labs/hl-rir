@@ -1,8 +1,9 @@
 """Command-line interface for `hl-rir` (`hlrir`).
 
 Subcommands:
-    hl-rir list       [--category ...] [--json]
-    hl-rir gen-mono   [bank generation flags]
+    hl-rir list             [--category ...] [--json]
+    hl-rir list-robots      [--json]
+    hl-rir gen-mono         [bank generation flags]
     hl-rir gen-robot  [robot bank generation flags]
     hl-rir gen-usd          <usd_or_dir>... --out-dir <dir> [USD bank flags]
     hl-rir gen-infinirooms  --domain industrial|domestic|both --out-dir <dir> [flags]
@@ -30,7 +31,9 @@ from hlrir.envs import (
     ALL_ENVS,
     DIRECTIVITY_PATTERNS,
     ENV_CATEGORIES,
+    MENAGERIE_CATALOG,
     ROBOT_FORM_FACTORS,
+    ROBOT_PROFILES,
     build_scene,
     get_env_info,
     list_envs,
@@ -114,6 +117,47 @@ def _cmd_list(args: argparse.Namespace) -> None:
     for name in envs:
         info = get_env_info(name)
         print(f"{info.name:22s}  [{info.category:15s}]  {info.title}")
+
+
+def _cmd_list_robots(args: argparse.Namespace) -> None:
+    if args.json:
+        payload = {
+            "builtin": [
+                {
+                    "name": p.name,
+                    "title": p.title,
+                    "category": p.category,
+                    "placement_mode": p.placement_mode,
+                    "default_layout": p.default_3d_layout,
+                    "default_directivity": p.default_directivity,
+                    "housing_filter": p.housing_filter,
+                    "z_clearance_range": list(p.z_clearance_range),
+                    "description": p.description,
+                }
+                for p in ROBOT_PROFILES.values()
+            ],
+            "menagerie": [
+                {
+                    "spec": f"menagerie:{m.name}",
+                    "profile_archetype": m.profile_archetype,
+                    "keyframe": m.keyframe,
+                    "description": m.description,
+                }
+                for m in MENAGERIE_CATALOG.values()
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+        return
+    print("Built-in Robot Form Factors:")
+    for p in ROBOT_PROFILES.values():
+        print(
+            f"  {p.name:22s} [{p.category:11s} | {p.placement_mode:8s}]  "
+            f"layout={p.default_3d_layout:14s} dir={p.default_directivity:11s} "
+            f"filter={p.housing_filter:14s}  {p.title}"
+        )
+    print("\nOptional MuJoCo Menagerie Real-CAD Models (auto-downloaded on use):")
+    for m in MENAGERIE_CATALOG.values():
+        print(f"  menagerie:{m.name:22s} -> {m.profile_archetype:20s}  {m.description}")
 
 
 def _cmd_viz(args: argparse.Namespace) -> None:
@@ -226,6 +270,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_list.add_argument("--json", action="store_true", help="Output JSON array")
     p_list.set_defaults(func=_cmd_list)
+
+    # list-robots
+    p_lrob = sub.add_parser("list-robots", help="List built-in robot form factors & MuJoCo Menagerie CAD catalog")
+    p_lrob.add_argument("--json", action="store_true", help="Output JSON payload")
+    p_lrob.set_defaults(func=_cmd_list_robots)
 
     # gen-mono
     p_mono = sub.add_parser(
@@ -372,10 +421,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_usd.add_argument("--poses-per-scene", dest="poses_per_scene", type=int, default=8, help="Robot poses per apartment (default 8)")
     p_usd.add_argument("--fs", type=int, default=32000, help="Sample rate in Hz (default 32000)")
     p_usd.add_argument("--n-mics", dest="n_mics", type=int, default=6, help="Robot mic count (default 6)")
-    p_usd.add_argument("--layout", default="head_and_chest", help="Robot mic layout (default head_and_chest)")
-    p_usd.add_argument("--directivity", choices=list(DIRECTIVITY_PATTERNS), default="subcardioid", help="Mic directivity (default subcardioid)")
-    p_usd.add_argument("--form-factor", dest="form_factor", default="unitree_g1", help="Robot model or STL/MJCF path (default unitree_g1)")
-    p_usd.add_argument("--housing-filter", dest="housing_filter", default="metal_cavity", help="Housing DSP preset (default metal_cavity)")
+    p_usd.add_argument("--layout", default="auto", help="Robot mic layout or 'auto' per form factor (default auto)")
+    p_usd.add_argument("--directivity", choices=["auto", *DIRECTIVITY_PATTERNS], default="auto", help="Mic directivity or 'auto' per form factor (default auto)")
+    p_usd.add_argument("--form-factor", dest="form_factor", default="unitree_g1", help="Single robot model or STL/MJCF/menagerie:<name> (default unitree_g1)")
+    p_usd.add_argument("--form-factors", "--form_factors", dest="form_factors", nargs="+", default=None, help="Optional mixed-fleet list of form factors or 'all'")
+    p_usd.add_argument("--housing-filter", dest="housing_filter", default="auto", help="Housing DSP preset or 'auto' per form factor (default auto)")
     p_usd.add_argument("--door-policy", dest="door_policy", choices=["keep_as_modeled", "open_interior_doors", "randomize_open_angle"], default="open_interior_doors")
     p_usd.add_argument("--semi-open-prob", dest="semi_open_prob", type=float, default=0.35, help="Probability of semi-open window portals (default 0.35)")
     p_usd.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default 42)")
@@ -411,10 +461,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_inf.add_argument("--bank-out", dest="bank_out", default=None, help="Output bank directory when --build-bank is set (default <out-dir>/bank)")
     p_inf.add_argument("--poses-per-scene", dest="poses_per_scene", type=int, default=6, help="Robot poses per scene/variant when --build-bank is set (default 6)")
     p_inf.add_argument("--n-mics", dest="n_mics", type=int, default=6, help="Robot mic count (default 6)")
-    p_inf.add_argument("--layout", default="head_and_chest", help="Robot mic layout (default head_and_chest)")
-    p_inf.add_argument("--directivity", choices=list(DIRECTIVITY_PATTERNS), default="subcardioid", help="Mic directivity (default subcardioid)")
-    p_inf.add_argument("--form-factor", dest="form_factor", default="unitree_g1", help="Robot model or STL/MJCF path (default unitree_g1)")
-    p_inf.add_argument("--housing-filter", dest="housing_filter", default="metal_cavity", help="Housing DSP preset (default metal_cavity)")
+    p_inf.add_argument("--layout", default="auto", help="Robot mic layout or 'auto' per form factor (default auto)")
+    p_inf.add_argument("--directivity", choices=["auto", *DIRECTIVITY_PATTERNS], default="auto", help="Mic directivity or 'auto' per form factor (default auto)")
+    p_inf.add_argument("--form-factor", dest="form_factor", default="unitree_g1", help="Single robot model or STL/MJCF/menagerie:<name> (default unitree_g1)")
+    p_inf.add_argument("--form-factors", "--form_factors", dest="form_factors", nargs="+", default=None, help="Optional mixed-fleet list of form factors or 'all'")
+    p_inf.add_argument("--housing-filter", dest="housing_filter", default="auto", help="Housing DSP preset or 'auto' per form factor (default auto)")
     add_sim_args(p_inf)
     p_inf.set_defaults(func=_cmd_gen_infinirooms)
 
@@ -438,6 +489,7 @@ def _cmd_gen_usd(args: argparse.Namespace) -> None:
         layout=args.layout,
         directivity=args.directivity,
         form_factor=args.form_factor,
+        form_factors=args.form_factors,
         housing_filter=args.housing_filter,
         device=args.device,
         sim_config=sim_config_from_args(args),
@@ -524,6 +576,7 @@ def _cmd_gen_infinirooms(args: argparse.Namespace) -> None:
             layout=args.layout,
             directivity=args.directivity,
             form_factor=args.form_factor,
+            form_factors=args.form_factors,
             housing_filter=args.housing_filter,
             device=args.device,
             sim_config=sim_config_from_args(args),
