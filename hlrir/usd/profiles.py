@@ -206,8 +206,8 @@ def classify_object(
             return "cabinet", "furniture"
         return "clutter", "clutter"
 
-    # 5. Geometry-guarded Window vs. Drinking Glass
-    if any(k in raw_joined for k in ("window", "glazing", "glass", "pane")):
+    # 5. Geometry-guarded Window vs. Drinking Glass (avoid matching 'panel' on 'pane')
+    if any(k in raw_joined for k in ("window", "glazing", "glass", "glass_pane", "window_pane")):
         if dz >= 0.35 and horiz_max >= 0.35 and horiz_min <= 0.55:
             return "window", "portal_window"
         return "clutter", "clutter"
