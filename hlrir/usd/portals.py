@@ -111,11 +111,15 @@ def split_semi_open_portal(
     *,
     open_frac: float,
     interior_centroid: np.ndarray,
+    split_axis: str = "horizontal",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Split a portal mesh into `(closed_v, closed_f, open_v, open_f)` along its horizontal span.
+    """Split a portal mesh into `(closed_v, closed_f, open_v, open_f)`.
+
+    - `split_axis="horizontal"` (windows/sliders): splits along major XY span (`<=` closed, `>=` open).
+    - `split_axis="vertical"` (roll-up dock shutters): splits along Z (`<=` bottom open bay, `>=` top shutter).
 
     Open-aperture triangles are wound so their geometric normal points OUTWARD away from
-    `interior_centroid` (required by PR 1's one-way `FLAG_ANECHOIC_PORTAL` escape/entry rule).
+    `interior_centroid` (required by one-way `FLAG_ANECHOIC_PORTAL` escape/entry physics).
     """
     v = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
     f = np.asarray(indices, dtype=np.int32).reshape(-1, 3)
@@ -125,16 +129,24 @@ def split_semi_open_portal(
         z_f = np.zeros((0, 3), dtype=np.int32)
         return z_v, z_f, z_v, z_f
 
-    # Primary horizontal span axis in XY
-    xy = v[:, :2]
-    rel_xy = xy - np.mean(xy, axis=0, keepdims=True)
-    _, _, vh = np.linalg.svd(rel_xy, full_matrices=False)
-    u_axis = np.array([vh[0, 0], vh[0, 1], 0.0], dtype=np.float64)
-    u_axis /= max(float(np.linalg.norm(u_axis)), 1e-12)
-
-    proj = v @ u_axis
-    u_min, u_max = float(np.min(proj)), float(np.max(proj))
-    u_split = u_min + (1.0 - frac) * (u_max - u_min)
+    if split_axis == "vertical":
+        u_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        proj = v @ u_axis
+        u_min, u_max = float(np.min(proj)), float(np.max(proj))
+        u_split = u_min + frac * (u_max - u_min)
+        closed_keep_le = False  # top half (>= u_split) stays closed shutter
+        open_keep_le = True     # bottom half (<= u_split) is open dock aperture
+    else:
+        xy = v[:, :2]
+        rel_xy = xy - np.mean(xy, axis=0, keepdims=True)
+        _, _, vh = np.linalg.svd(rel_xy, full_matrices=False)
+        u_axis = np.array([vh[0, 0], vh[0, 1], 0.0], dtype=np.float64)
+        u_axis /= max(float(np.linalg.norm(u_axis)), 1e-12)
+        proj = v @ u_axis
+        u_min, u_max = float(np.min(proj)), float(np.max(proj))
+        u_split = u_min + (1.0 - frac) * (u_max - u_min)
+        closed_keep_le = True
+        open_keep_le = False
 
     closed_tris: list[np.ndarray] = []
     open_tris: list[np.ndarray] = []
@@ -143,10 +155,10 @@ def split_semi_open_portal(
     for tri_idx in f:
         tri = v[tri_idx]
         if frac < 1.0:
-            closed_tris.extend(_clip_tri_by_plane(tri, u_axis, u_split, keep_le=True))
+            closed_tris.extend(_clip_tri_by_plane(tri, u_axis, u_split, keep_le=closed_keep_le))
         if frac > 0.0:
-            for ot in _clip_tri_by_plane(tri, u_axis, u_split, keep_le=False):
-                # Enforce outward normal away from apartment interior for one-way escape
+            for ot in _clip_tri_by_plane(tri, u_axis, u_split, keep_le=open_keep_le):
+                # Enforce outward normal away from room interior for one-way escape
                 n = np.cross(ot[1] - ot[0], ot[2] - ot[0])
                 out_dir = np.mean(ot, axis=0) - ctr
                 if float(np.dot(n, out_dir)) < 0.0:

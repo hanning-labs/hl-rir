@@ -31,6 +31,17 @@ _OBJECT_EMITTER_TABLE: dict[str, tuple[str, str, float]] = {
     "sink": ("fixture", "intermittent", 0.85),
     "toilet": ("fixture", "intermittent", 0.65),
     "door": ("structure", "intermittent", 0.45),
+    # Industrial emitters
+    "cnc_machine": ("machinery", "continuous", 0.50),
+    "conveyor": ("machinery", "continuous", 0.55),
+    "forklift": ("vehicle", "intermittent", 0.45),
+    "compressor": ("machinery", "continuous", 0.50),
+    "hvac_industrial": ("machinery", "continuous", 0.50),
+    "server_rack": ("machinery", "continuous", 0.55),
+    "machinery": ("machinery", "continuous", 0.50),
+    "rollup_door": ("structure", "intermittent", 0.35),
+    "pa_speaker": ("appliance", "speech", 0.50),
+    "alarm": ("appliance", "intermittent", 0.50),
 }
 
 
@@ -222,14 +233,16 @@ def extract_scene_emitters(
     faucet_ctrs = [0.5 * (bmin + bmax) for o, bmin, bmax in clusters if o.label == "faucet"]
     filtered_clusters = []
     door_count = 0
-    # Prioritize appliances & fixtures before doors
-    clusters.sort(key=lambda c: (1 if c[0].label == "door" else 0, c[0].label, c[0].obj_id))
+    # Prioritize appliances, machinery & fixtures before doors
+    clusters.sort(
+        key=lambda c: (1 if c[0].label in ("door", "rollup_door") else 0, c[0].label, c[0].obj_id)
+    )
     for primary, bmin, bmax in clusters:
         if primary.label == "sink" and faucet_ctrs:
             ctr = 0.5 * (bmin + bmax)
             if any(float(np.linalg.norm(ctr - fc)) < 0.65 for fc in faucet_ctrs):
                 continue
-        if primary.label == "door":
+        if primary.label in ("door", "rollup_door"):
             if door_count >= max_doors:
                 continue
             door_count += 1
@@ -321,10 +334,12 @@ def extract_scene_emitters(
                 )
             )
 
-    # 4. Exterior / window portal ambient emitters (placed 0.60 m outside each window pane)
+    # 4. Exterior / window & roll-up dock portal ambient emitters (0.60 m outside each portal)
     if include_outdoor_portals:
-        windows = [o for o in compiled.objects if o.role == "portal_window"]
-        win_clusters = _cluster_same_label_objects(windows, merge_dist_m=1.2)
+        portals = [
+            o for o in compiled.objects if o.role == "portal_window" or o.label == "rollup_door"
+        ]
+        win_clusters = _cluster_same_label_objects(portals, merge_dist_m=1.2)
         for primary, bmin, bmax in win_clusters[:3]:
             ctr_xy = 0.5 * (bmin[:2] + bmax[:2])
             u_in, _ = _nearest_walkable_dir(ctr_xy, walk_xy)
