@@ -29,18 +29,23 @@ FLAG_OBSTACLE: int = 1 << 1
 FLAG_OPEN_SKY: int = 1 << 2
 FLAG_OPEN_PORTAL: int = 1 << 3
 FLAG_ROBOT_CAD: int = 1 << 4
+FLAG_TRANSMISSIVE_PORTAL: int = 1 << 5
+FLAG_DOUBLE_SIDED: int = 1 << 6
+FLAG_NO_ISM: int = 1 << 7
+FLAG_ANECHOIC_PORTAL: int = 1 << 8
 
 _DARK_HINTS: frozenset[str] = frozenset({"black", "rubber", "dark"})
 
 
 @dataclass
 class MaterialTable:
-    """Compact `(M, B)` float32 acoustic surface absorption & scattering table."""
+    """Compact `(M, B)` float32 acoustic surface absorption, scattering & transmission table."""
 
     absorption: np.ndarray  # (M, B) float32 in [0, 1]
     scattering: np.ndarray  # (M, B) float32 in [0, 1]
     flags: np.ndarray  # (M,) uint32
     names: list[str] = field(default_factory=list)
+    transmission: np.ndarray | None = None  # optional (M, B) float32 energy transmission in [0, 1 - alpha]
 
     @property
     def n_materials(self) -> int:
@@ -49,6 +54,19 @@ class MaterialTable:
     @property
     def n_bands(self) -> int:
         return int(self.absorption.shape[1]) if self.absorption.ndim == 2 else 0
+
+    def effective_transmission(self) -> np.ndarray:
+        """Return contiguous `(M, B)` float32 energy transmission clipped to `[0, 1 - alpha]`."""
+        if self.transmission is None:
+            return np.zeros_like(self.absorption, dtype=np.float32)
+        t = np.asarray(self.transmission, dtype=np.float32)
+        if t.shape != self.absorption.shape:
+            raise ValueError(
+                f"MaterialTable.transmission shape {t.shape} != absorption shape {self.absorption.shape}"
+            )
+        return np.ascontiguousarray(
+            np.clip(t, 0.0, np.maximum(0.0, 1.0 - self.absorption)), dtype=np.float32
+        )
 
 
 @dataclass
@@ -60,11 +78,17 @@ class RoomMeshPacket:
     normals: np.ndarray  # (T, 3) float32 (air-outward convention)
     tri_mat_ids: np.ndarray  # (T,) int32 -> MaterialTable row
     tri_flags: np.ndarray  # (T,) uint32
-    tri_wall_ids: np.ndarray  # (T,) int32 -> original room.walls index
+    tri_wall_ids: np.ndarray  # (T,) int32 -> ISM plane/wall patch id (-1 for non-ISM clutter)
+    tri_obj_ids: np.ndarray | None = None  # optional (T,) int32 semantic object id (-1 untagged)
 
     @property
     def n_triangles(self) -> int:
         return int(self.indices.shape[0])
+
+    @property
+    def tri_plane_ids(self) -> np.ndarray:
+        """Alias for `tri_wall_ids` (ISM planar patch id per triangle, -1 if excluded)."""
+        return self.tri_wall_ids
 
 
 @dataclass
@@ -127,6 +151,8 @@ class SceneGeometryPacket:
     is_semi_outdoor: bool
     rt_args: dict[str, Any]
     pack_time_ms: float = 0.0
+    source_obj_ids: np.ndarray | None = None  # optional (N_s,) int32 for bounce-0 self-exclusion
+    octave_bands: Any | None = None  # AntoniOctaveFilterBank when n_bands > 1
 
     @property
     def total_triangles(self) -> int:
@@ -147,6 +173,11 @@ class SceneGeometryPacket:
     ) -> "SceneGeometryPacket":
         """Extract a deduplicated `SceneGeometryPacket` from `EnvironmentScene` or `pra.Room`."""
         return pack_scene_geometry(scene_or_room, verify_area=verify_area)
+
+    @classmethod
+    def from_mesh(cls, **kwargs: Any) -> "SceneGeometryPacket":
+        """Build a mesh-first `SceneGeometryPacket` directly from triangles and materials."""
+        return build_mesh_scene_packet(**kwargs)
 
 
 _LOCAL_ROBOT_BUFFER_CACHE: dict[
@@ -499,4 +530,258 @@ def pack_scene_geometry(
         is_semi_outdoor=is_semi_outdoor,
         rt_args=dict(getattr(room, "rt_args", {})),
         pack_time_ms=pack_ms,
+        octave_bands=getattr(room, "octave_bands", None),
+    )
+
+
+def pack_robot_asset_packet(
+    asset: Any,
+    *,
+    center_xy: tuple[float, float],
+    yaw_rad: float,
+    z_offset: float,
+    materials: MaterialTable,
+    part_materials: dict[str, dict[str, Any]] | None = None,
+    name: str | None = None,
+) -> tuple[RobotMeshPacket, MaterialTable]:
+    """Attach a cached local-frame CAD `RobotMeshAsset` to an existing `MaterialTable`."""
+    n_bands = max(1, materials.n_bands)
+    cache_key = (
+        str(asset.source_path),
+        str(asset.keyframe),
+        int(asset.total_triangles),
+        tuple(round(float(v), 6) for v in asset.bounds_min),
+        tuple(round(float(v), 6) for v in asset.bounds_max),
+    )
+    local_verts, local_indices, is_dark_tri, aabb_min, aabb_max = _cached_local_robot_buffers(
+        cache_key, asset
+    )
+    pm = part_materials or {}
+    if "metal" in pm and "dark" in pm:
+        metal_abs = _pad_or_tile_coeffs(pm["metal"]["absorption"], n_bands)
+        metal_scat = _pad_or_tile_coeffs(pm["metal"]["scattering"], n_bands)
+        dark_abs = _pad_or_tile_coeffs(pm["dark"]["absorption"], n_bands)
+        dark_scat = _pad_or_tile_coeffs(pm["dark"]["scattering"], n_bands)
+    else:
+        metal_abs = np.full((n_bands,), 0.06, dtype=np.float32)
+        metal_scat = np.full((n_bands,), 0.25, dtype=np.float32)
+        dark_abs = np.full((n_bands,), 0.09, dtype=np.float32)
+        dark_scat = np.full((n_bands,), 0.30, dtype=np.float32)
+
+    base_m = materials.n_materials
+    mat_metal_id = base_m
+    mat_dark_id = base_m + 1
+    new_abs = np.vstack([materials.absorption, metal_abs[None, :], dark_abs[None, :]]).astype(np.float32)
+    new_scat = np.vstack([materials.scattering, metal_scat[None, :], dark_scat[None, :]]).astype(np.float32)
+    new_flags = np.concatenate(
+        [materials.flags, np.array([FLAG_ROBOT_CAD, FLAG_ROBOT_CAD], dtype=np.uint32)]
+    )
+    new_names = list(materials.names) + ["robot_chassis_metal", "robot_rubber_tire"]
+    new_trans = (
+        np.vstack([materials.effective_transmission(), np.zeros((2, n_bands), dtype=np.float32)])
+        if materials.transmission is not None
+        else None
+    )
+    out_materials = MaterialTable(
+        absorption=np.ascontiguousarray(new_abs, dtype=np.float32),
+        scattering=np.ascontiguousarray(new_scat, dtype=np.float32),
+        flags=np.ascontiguousarray(new_flags, dtype=np.uint32),
+        names=new_names,
+        transmission=np.ascontiguousarray(new_trans, dtype=np.float32) if new_trans is not None else None,
+    )
+    tri_mat_ids = np.where(is_dark_tri, mat_dark_id, mat_metal_id).astype(np.int32)
+    part_names = [str(p.name) for p in getattr(asset, "parts", ())]
+    robot_pkt = RobotMeshPacket(
+        name=str(name or getattr(asset, "name", "robot")),
+        cache_key=cache_key,
+        local_vertices=local_verts,
+        local_indices=local_indices,
+        tri_mat_ids=tri_mat_ids,
+        center_xy=(float(center_xy[0]), float(center_xy[1])),
+        yaw_rad=float(yaw_rad),
+        z_offset=float(z_offset),
+        local_aabb_min=aabb_min,
+        local_aabb_max=aabb_max,
+        part_names=part_names,
+    )
+    return robot_pkt, out_materials
+
+
+def build_mesh_scene_packet(
+    *,
+    vertices: np.ndarray,
+    indices: np.ndarray,
+    tri_mat_ids: np.ndarray,
+    materials: MaterialTable,
+    mic_positions: np.ndarray,
+    source_positions: np.ndarray,
+    tri_flags: np.ndarray | None = None,
+    tri_obj_ids: np.ndarray | None = None,
+    tri_plane_ids: np.ndarray | None = None,
+    wall_planes: WallPlaneTable | None = None,
+    extract_planes: bool = True,
+    plane_config: Any | None = None,
+    robot_mesh: RobotMeshPacket | None = None,
+    robot_asset: Any | None = None,
+    robot_pose: tuple[float, float, float, float] | None = None,  # (cx, cy, yaw_rad, z_offset)
+    robot_part_materials: dict[str, dict[str, Any]] | None = None,
+    mic_directivities: list[Any] | None = None,
+    mic_directivity_meta: list[dict[str, Any]] | None = None,
+    source_directivities: list[Any] | None = None,
+    source_obj_ids: np.ndarray | None = None,
+    fs: int = 32000,
+    c: float = 343.0,
+    max_order: int = 2,
+    volume_m3: float | None = None,
+    is_semi_outdoor: bool = False,
+    air_abs_coeffs: np.ndarray | None = None,
+    octave_bands: Any | None = None,
+    rt_args: dict[str, Any] | None = None,
+) -> SceneGeometryPacket:
+    """Build a solver-ready `SceneGeometryPacket` directly from a triangle mesh (no `pra.Room`)."""
+    t0 = time.perf_counter()
+
+    verts_f32 = np.ascontiguousarray(vertices, dtype=np.float32).reshape(-1, 3)
+    idx_i32 = np.ascontiguousarray(indices, dtype=np.int32).reshape(-1, 3)
+    n_tris = int(idx_i32.shape[0])
+    mat_ids_i32 = np.ascontiguousarray(tri_mat_ids, dtype=np.int32).reshape(n_tris)
+
+    if tri_flags is None:
+        flags_u32 = np.ascontiguousarray(materials.flags[mat_ids_i32], dtype=np.uint32)
+    else:
+        flags_u32 = np.ascontiguousarray(tri_flags, dtype=np.uint32).reshape(n_tris)
+
+    obj_ids_i32 = (
+        np.ascontiguousarray(tri_obj_ids, dtype=np.int32).reshape(n_tris)
+        if tri_obj_ids is not None
+        else None
+    )
+
+    # Geometric unit normals (float32) from triangle winding
+    if n_tris > 0:
+        v64 = verts_f32.astype(np.float64)
+        cross = np.cross(v64[idx_i32[:, 1]] - v64[idx_i32[:, 0]], v64[idx_i32[:, 2]] - v64[idx_i32[:, 0]])
+        lens = np.linalg.norm(cross, axis=1, keepdims=True)
+        normals_f32 = np.ascontiguousarray(
+            np.where(lens > 1e-12, cross / np.maximum(lens, 1e-12), np.array([[0.0, 0.0, 1.0]])),
+            dtype=np.float32,
+        )
+    else:
+        normals_f32 = np.zeros((0, 3), dtype=np.float32)
+
+    n_bands = max(1, materials.n_bands)
+    if wall_planes is None:
+        if extract_planes and max_order >= 1 and n_tris > 0:
+            from hlrir.sim.planes import extract_major_planes
+
+            res = extract_major_planes(
+                verts_f32, idx_i32, mat_ids_i32, materials, tri_flags=flags_u32, config=plane_config
+            )
+            wall_planes = res.wall_planes
+            plane_ids_i32 = res.tri_plane_ids
+        else:
+            wall_planes = WallPlaneTable(
+                wall_ids=np.zeros((0,), dtype=np.int32),
+                origins=np.zeros((0, 3), dtype=np.float64),
+                normals=np.zeros((0, 3), dtype=np.float64),
+                aabb_min=np.zeros((0, 3), dtype=np.float64),
+                aabb_max=np.zeros((0, 3), dtype=np.float64),
+                damping_amp=np.zeros((0, n_bands), dtype=np.float64),
+                is_open_sky=np.zeros((0,), dtype=bool),
+            )
+            plane_ids_i32 = (
+                np.ascontiguousarray(tri_plane_ids, dtype=np.int32).reshape(n_tris)
+                if tri_plane_ids is not None
+                else np.full((n_tris,), -1, dtype=np.int32)
+            )
+    else:
+        plane_ids_i32 = (
+            np.ascontiguousarray(tri_plane_ids, dtype=np.int32).reshape(n_tris)
+            if tri_plane_ids is not None
+            else np.full((n_tris,), -1, dtype=np.int32)
+        )
+
+    out_materials = materials
+    out_robot = robot_mesh
+    if out_robot is None and robot_asset is not None:
+        cx, cy, yaw_r, z0 = robot_pose if robot_pose is not None else (0.0, 0.0, 0.0, 0.003)
+        out_robot, out_materials = pack_robot_asset_packet(
+            robot_asset,
+            center_xy=(cx, cy),
+            yaw_rad=yaw_r,
+            z_offset=z0,
+            materials=out_materials,
+            part_materials=robot_part_materials,
+        )
+
+    mics_f32 = np.ascontiguousarray(mic_positions, dtype=np.float32).reshape(-1, 3)
+    srcs_f32 = np.ascontiguousarray(source_positions, dtype=np.float32).reshape(-1, 3)
+    n_mics = int(mics_f32.shape[0])
+    n_srcs = int(srcs_f32.shape[0])
+
+    mic_dirs = list(mic_directivities) if mic_directivities is not None else [None] * n_mics
+    src_dirs = list(source_directivities) if source_directivities is not None else [None] * n_srcs
+    src_objs = (
+        np.ascontiguousarray(source_obj_ids, dtype=np.int32).reshape(n_srcs)
+        if source_obj_ids is not None
+        else None
+    )
+
+    if octave_bands is None and n_bands > 1:
+        from hlrir.envs.materials import make_octave_bands
+
+        octave_bands = make_octave_bands(int(fs))
+    if octave_bands is not None and n_bands > 1 and int(len(octave_bands.centers)) != n_bands:
+        raise ValueError(
+            f"MaterialTable has {n_bands} bands but fs={fs} Hz octave filter bank has "
+            f"{len(octave_bands.centers)} bands"
+        )
+    band_centers = (
+        np.asarray(octave_bands.centers, dtype=np.float32)
+        if octave_bands is not None
+        else np.zeros((n_bands,), dtype=np.float32)
+    )
+
+    if volume_m3 is None:
+        if verts_f32.size > 0:
+            span = np.max(verts_f32, axis=0) - np.min(verts_f32, axis=0)
+            volume_m3 = max(10.0, float(span[0] * span[1] * span[2]))
+        else:
+            volume_m3 = 100.0
+
+    room_mesh = RoomMeshPacket(
+        vertices=verts_f32,
+        indices=idx_i32,
+        normals=normals_f32,
+        tri_mat_ids=mat_ids_i32,
+        tri_flags=flags_u32,
+        tri_wall_ids=plane_ids_i32,
+        tri_obj_ids=obj_ids_i32,
+    )
+
+    return SceneGeometryPacket(
+        room_mesh=room_mesh,
+        robot_mesh=out_robot,
+        wall_planes=wall_planes,
+        materials=out_materials,
+        mic_positions=mics_f32,
+        mic_directivities=mic_dirs,
+        mic_directivity_meta=mic_directivity_meta,
+        source_positions=srcs_f32,
+        source_directivities=src_dirs,
+        octave_band_centers=band_centers,
+        air_abs_coeffs=(
+            np.ascontiguousarray(air_abs_coeffs, dtype=np.float32)
+            if air_abs_coeffs is not None
+            else None
+        ),
+        volume_m3=float(volume_m3),
+        c=float(c),
+        fs=int(fs),
+        max_order=int(max_order),
+        is_semi_outdoor=bool(is_semi_outdoor),
+        rt_args=dict(rt_args or {}),
+        pack_time_ms=(time.perf_counter() - t0) * 1000.0,
+        source_obj_ids=src_objs,
+        octave_bands=octave_bands,
     )

@@ -218,8 +218,13 @@ def enumerate_ism_candidates(
                 # Signed distance of img1[j1] to every wall w2: (W1, W)
                 sd_img1_w2 = img1_all @ normals.T - plane_d[None, :]
 
-                # Valid (j1, w2) pairs: w2 != facing1[j1], img1 on air side of w2, w1 has part on air side of w2
-                valid_pair = (sd_img1_w2 < -1e-6) & (min_dot_12 < 1e-4)
+                # Valid (j1, w2) pairs: w2 != facing1[j1] (and distinct wall_id for double-sided sheets),
+                # img1 on air side of w2, w1 has part on air side of w2
+                valid_pair = (
+                    (sd_img1_w2 < -1e-6)
+                    & (min_dot_12 < 1e-4)
+                    & (wids[facing1][:, None] != wids[None, :])
+                )
                 valid_pair[np.arange(len(facing1)), facing1] = False
 
                 j1_p, w2_p = np.where(valid_pair)
@@ -375,6 +380,7 @@ def synthesize_ism_rirs_for_source(
     fdl: int,
     octave_bands: Any | None,
     air_abs_coeffs: np.ndarray | None = None,
+    trans_amp: np.ndarray | None = None,
 ) -> list[np.ndarray]:
     """Synthesize exact sub-sample fractional-delay ISM RIRs for all mics of one source.
 
@@ -396,6 +402,8 @@ def synthesize_ism_rirs_for_source(
 
         dists = batch.dist_m[sel]  # (K,)
         amps = batch.damping_amp[sel].T / dists[None, :]  # (B, K)
+        if trans_amp is not None:
+            amps = amps * np.asarray(trans_amp[sel], dtype=np.float64).T
         doa = batch.doa_at_mic[sel]  # (K, 3)
 
         if air_abs_coeffs is not None:
