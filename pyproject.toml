@@ -44,6 +44,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+usd = [
+    "usd-core>=24.11",
+]
 dev = [
     "pytest>=8",
     "build>=1.2",
