@@ -80,9 +80,17 @@ from hlrir.envs.robot import (
     make_mic_directivity,
     process_mono_rir,
     process_n_ch_rir,
+    resolve_robot_profile,
     sample_cavity_filter,
     sample_housing_filter,
     sample_perimeter_points,
+)
+from hlrir.envs.menagerie import (
+    MENAGERIE_CATALOG,
+    MenagerieSpec,
+    fetch_menagerie_robot,
+    infer_menagerie_archetype,
+    list_menagerie_robots,
 )
 from hlrir.envs.stl_robot import (
     BUILTIN_ROBOT_ASSETS,
@@ -187,6 +195,8 @@ __all__ = [
     # Robot & STL / DSP
     "BUILTIN_ROBOT_ASSETS",
     "DEFAULT_ROBOT_MODEL",
+    "MENAGERIE_CATALOG",
+    "MenagerieSpec",
     "ROBOT_FORM_FACTORS",
     "ROBOT_LAYOUTS",
     "ROBOT_PROFILES",
@@ -197,7 +207,10 @@ __all__ = [
     "RobotMeshSpec",
     "RobotProfile",
     "attach_robot_array",
+    "fetch_menagerie_robot",
+    "infer_menagerie_archetype",
     "list_builtin_robots",
+    "list_menagerie_robots",
     "load_mesh_file",
     "load_mjcf_robot",
     "load_obj",
@@ -205,6 +218,7 @@ __all__ = [
     "load_stl",
     "process_mono_rir",
     "process_n_ch_rir",
+    "resolve_robot_profile",
     "sample_cavity_filter",
     "sample_perimeter_points",
 ]
