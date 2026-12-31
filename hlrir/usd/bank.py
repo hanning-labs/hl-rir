@@ -78,10 +78,15 @@ def _discover_inputs(paths: Sequence[str | Path]) -> list[Path]:
             if (p / "scene.json").is_file() and (p / "scene.npz").is_file():
                 out.append(p)
             else:
-                found = sorted(
+                cached = sorted(
+                    d.parent
+                    for d in p.rglob("scene.json")
+                    if (d.parent / "scene.npz").is_file()
+                )
+                usd_files = sorted(
                     f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in _USD_EXTS
                 )
-                out.extend(found)
+                out.extend(cached if cached else usd_files)
         else:
             raise FileNotFoundError(f"USD input path not found or unsupported: {p}")
     return out

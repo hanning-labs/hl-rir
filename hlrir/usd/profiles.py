@@ -17,6 +17,10 @@ import numpy as np
 _PREFIX_STRIP_RE = re.compile(r"^(r\d+i\d+_|tex_|sm_|mi_|obj_|mesh_)", re.IGNORECASE)
 _SUFFIX_STRIP_RE = re.compile(r"(factory|_\d+|_part_\d+|_body|_mesh)$", re.IGNORECASE)
 _INTERNSCENES_RE = re.compile(r"(kujiale_|grscenes|internscenes|/r\d+i\d+_)", re.IGNORECASE)
+_INDUSTRIAL_RE = re.compile(
+    r"(industrial|simready|warehouse|factory|loading_dock|plant_room|parking_garage|cleanroom)",
+    re.IGNORECASE,
+)
 
 _ROOM_TOKENS: tuple[tuple[str, str], ...] = (
     ("living_room", "living_room"),
@@ -25,6 +29,16 @@ _ROOM_TOKENS: tuple[tuple[str, str], ...] = (
     ("diningroom", "dining_room"),
     ("study_room", "study_room"),
     ("studyroom", "study_room"),
+    ("loading_dock", "loading_dock"),
+    ("dock_bay", "loading_dock"),
+    ("plant_room", "plant_room"),
+    ("parking_garage", "parking_garage"),
+    ("parking", "parking_garage"),
+    ("warehouse", "warehouse"),
+    ("factory", "factory"),
+    ("cleanroom", "lab"),
+    ("mechanical", "plant_room"),
+    ("lab", "lab"),
     ("kitchen", "kitchen"),
     ("bedroom", "bedroom"),
     ("bathroom", "bathroom"),
@@ -94,24 +108,40 @@ _CLUTTER_EXCLUSIONS: tuple[str, ...] = (
 )
 
 # (keywords, canonical_label, role, min_max_extent_m)
+# First 17 entries are high-priority appliances/industrial emitters checked before generic doors.
+_PRIORITY_RULE_COUNT = 17
 _SEMANTIC_RULES: tuple[tuple[tuple[str, ...], str, str, float], ...] = (
     (("refrigerator", "fridge", "fresh_door", "freezer_door"), "fridge", "appliance", 0.35),
     (("dishwasher",), "dishwasher", "appliance", 0.35),
     (("washing_machine", "washer", "dryer"), "washer", "appliance", 0.35),
     (("microwave",), "microwave", "appliance", 0.22),
+    (("hvac_industrial", "air_handler", "ductwork", "ahu"), "hvac_industrial", "appliance", 0.40),
     (("range_hood", "hood", "hvac", "air_conditioner", "vent"), "hvac", "appliance", 0.20),
     (("oven", "stove", "cooker", "cooktop"), "oven", "appliance", 0.25),
     (("toaster", "kettle", "coffee", "electric_appliance"), "small_appliance", "appliance", 0.12),
     (("television", "tv", "monitor", "screen"), "tv", "appliance", 0.28),
+    (("cnc", "lathe", "milling", "press_machine", "robot_cell"), "cnc_machine", "appliance", 0.60),
+    (("conveyor",), "conveyor", "appliance", 0.80),
+    (("forklift", "pallet_jack"), "forklift", "appliance", 0.80),
+    (("compressor", "chiller", "pump_skid", "boiler", "generator"), "compressor", "appliance", 0.45),
+    (("server_rack", "server_cabinet"), "server_rack", "appliance", 0.80),
+    (("machinery", "machine", "equipment_skid"), "machinery", "appliance", 0.50),
+    (("pa_speaker", "loudspeaker", "intercom", "horn_speaker"), "pa_speaker", "appliance", 0.14),
+    (("alarm", "siren", "strobe", "beacon"), "alarm", "appliance", 0.12),
     (("faucet", "tap"), "faucet", "fixture", 0.05),
     (("sink", "basin"), "sink", "fixture", 0.22),
     (("toilet", "closestool"), "toilet", "fixture", 0.25),
     (("bathtub", "shower"), "bathtub", "fixture", 0.50),
+    (("baffle", "acoustic_baffle"), "baffle", "furniture", 0.35),
+    (("pallet_rack", "storage_rack", "warehouse_rack", "steel_rack"), "rack", "furniture", 0.80),
+    (("pallet", "crate", "cargo_stack"), "pallet", "furniture", 0.45),
+    (("vehicle", "sedan", "suv", "truck", "van", "car"), "vehicle", "furniture", 1.50),
+    (("cart", "trolley", "gurney"), "cart", "furniture", 0.45),
     (("sofa", "couch", "loveseat"), "sofa", "furniture", 0.70),
     (("bedding", "mattress", "bed"), "bed", "furniture", 0.80),
     (("curtain", "drape", "blind"), "curtain", "furniture", 0.40),
     (("carpet", "rug"), "rug", "furniture", 0.40),
-    (("dining_table", "coffee_table", "side_table", "table"), "table", "furniture", 0.30),
+    (("dining_table", "coffee_table", "side_table", "workbench", "table"), "table", "furniture", 0.30),
     (("desk",), "desk", "furniture", 0.50),
     (("chair", "armchair", "stool", "bench"), "chair", "furniture", 0.25),
     (("countertop", "counter", "island"), "counter", "furniture", 0.40),
@@ -125,12 +155,14 @@ _SEMANTIC_RULES: tuple[tuple[tuple[str, ...], str, str, float], ...] = (
 
 
 def detect_profile(prim_paths: Sequence[str], stage_doc: str = "") -> str:
-    """Auto-detect USD dataset profile (`infinigen`, `internscenes`, or `generic`)."""
+    """Auto-detect USD dataset profile (`infinigen`, `internscenes`, `industrial`, or `generic`)."""
     sample = " ".join(prim_paths[:400])
     if "Factory" in sample or "infinigen" in stage_doc.lower():
         return "infinigen"
     if _INTERNSCENES_RE.search(sample) or "internscenes" in stage_doc.lower():
         return "internscenes"
+    if _INDUSTRIAL_RE.search(sample) or _INDUSTRIAL_RE.search(stage_doc):
+        return "industrial"
     return "generic"
 
 
@@ -188,16 +220,23 @@ def classify_object(
     ):
         return "wall", "shell"
 
-    # 2. Clutter exclusions before door/window/appliance matching (stops fridge_top_item, glass_spoon, door_handle)
-    if any(ex in raw_joined for ex in _CLUTTER_EXCLUSIONS):
+    # 2. Geometry-guarded Perimeter Vent Portal & Industrial Roll-up / Dock Door
+    if "vent_portal" in raw_joined and dz >= 0.35 and horiz_max >= 0.35 and horiz_min <= 0.65:
+        return "window", "portal_window"
+    if any(k in raw_joined for k in ("rollup", "roll_up", "dock_door", "shutter", "bay_door")):
+        if dz >= 2.0 and horiz_max >= 2.0 and horiz_min <= 0.65:
+            return "rollup_door", "portal_door"
+
+    # 3. Clutter exclusions before door/window/appliance matching (stops fridge_top_item, glass_spoon, door_handle)
+    if any(ex in raw_joined for ex in _CLUTTER_EXCLUSIONS) and "forklift" not in raw_joined:
         return "clutter", "clutter"
 
-    # 3. Appliance/fixture overrides that contain 'door' (fridge door, oven door)
-    for kws, label, role, min_sz in _SEMANTIC_RULES[:8]:
+    # 4. Priority appliance & industrial machinery overrides
+    for kws, label, role, min_sz in _SEMANTIC_RULES[:_PRIORITY_RULE_COUNT]:
         if any(k in raw_joined for k in kws) and max_ext >= min_sz:
             return label, role
 
-    # 4. Geometry-guarded Room Door vs. Cabinet Door
+    # 5. Geometry-guarded Room Door vs. Cabinet Door
     if any(k in raw_joined for k in ("door", "leaf")):
         # Room door leaf: tall vertical panel (~1.5..2.8 m) with narrow thickness
         if dz >= 1.50 and horiz_max >= 0.45 and horiz_min <= 0.55:
@@ -206,14 +245,14 @@ def classify_object(
             return "cabinet", "furniture"
         return "clutter", "clutter"
 
-    # 5. Geometry-guarded Window vs. Drinking Glass (avoid matching 'panel' on 'pane')
-    if any(k in raw_joined for k in ("window", "glazing", "glass", "glass_pane", "window_pane")):
+    # 6. Geometry-guarded Window / Perimeter Vent Portal vs. Drinking Glass
+    if any(k in raw_joined for k in ("window", "glazing", "glass", "glass_pane", "window_pane", "vent_portal")):
         if dz >= 0.35 and horiz_max >= 0.35 and horiz_min <= 0.55:
             return "window", "portal_window"
         return "clutter", "clutter"
 
-    # 6. Remaining furniture & fixture rules with size guards
-    for kws, label, role, min_sz in _SEMANTIC_RULES[8:]:
+    # 7. Remaining furniture & fixture rules with size guards
+    for kws, label, role, min_sz in _SEMANTIC_RULES[_PRIORITY_RULE_COUNT:]:
         if any(k in raw_joined for k in kws) and max_ext >= min_sz:
             return label, role
 

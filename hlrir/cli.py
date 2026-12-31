@@ -4,8 +4,9 @@ Subcommands:
     hl-rir list       [--category ...] [--json]
     hl-rir gen-mono   [bank generation flags]
     hl-rir gen-robot  [robot bank generation flags]
-    hl-rir gen-usd    <usd_or_dir>... --out-dir <dir> [USD bank flags]
-    hl-rir viz        <env> --out <png> [--seed ...] [--robot] [--n-mics ...] [--layout ...]
+    hl-rir gen-usd          <usd_or_dir>... --out-dir <dir> [USD bank flags]
+    hl-rir gen-infinirooms  --domain industrial|domestic|both --out-dir <dir> [flags]
+    hl-rir viz              <env> --out <png> [--seed ...] [--robot] [--n-mics ...] [--layout ...]
     hl-rir animate    <env> --out <mp4|gif> [--mode wavefront|orbit] [--seed ...] [--robot] ...
     hl-rir html       <env> --out <html> [--seed ...] [--robot] [--n-mics ...] [--layout ...]
 """
@@ -382,6 +383,41 @@ def build_parser() -> argparse.ArgumentParser:
     add_sim_args(p_usd)
     p_usd.set_defaults(func=_cmd_gen_usd)
 
+    # gen-infinirooms
+    p_inf = sub.add_parser(
+        "gen-infinirooms",
+        help="Generate domestic (Infinigen Indoors) and/or industrial (pure-OpenUSD) USD scenes & optional robot RIR banks",
+    )
+    p_inf.add_argument(
+        "--domain",
+        choices=["industrial", "domestic", "both"],
+        default="industrial",
+        help="Scene domain to generate (default industrial)",
+    )
+    p_inf.add_argument("--out-dir", "--out_dir", dest="out_dir", required=True, help="Output scene directory")
+    p_inf.add_argument("--count", type=int, default=2, help="Scenes per archetype/recipe (default 2)")
+    p_inf.add_argument("--archetypes", nargs="+", default=None, help="Subset of industrial archetypes to generate")
+    p_inf.add_argument("--recipes", nargs="+", default=None, help="Subset of domestic Infinigen recipes to generate")
+    p_inf.add_argument("--variants", type=int, default=0, help="Expand each scene into K cached acoustic variants (default 0 = disabled)")
+    p_inf.add_argument("--infinigen-python", dest="infinigen_python", default="python", help="Python executable for Infinigen Indoors (default python)")
+    p_inf.add_argument("--infinigen-dir", dest="infinigen_dir", default=None, help="Working directory of Infinigen repo on homelab")
+    p_inf.add_argument("--export-resolution", dest="export_resolution", type=int, default=256, help="Infinigen texture export resolution (default 256)")
+    p_inf.add_argument("--dry-run", dest="dry_run", action="store_true", help="Plan domestic Infinigen commands & write homelab script without running Blender")
+    p_inf.add_argument("--no-verify-qa", dest="verify_qa", action="store_false", help="Skip compile-time Warp Acoustic QA validation")
+    p_inf.add_argument("--no-resume", dest="resume", action="store_false", help="Overwrite existing scenes/variants/NPZs")
+    p_inf.add_argument("--fs", type=int, default=32000, help="Sample rate in Hz (default 32000)")
+    p_inf.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default 42)")
+    p_inf.add_argument("--build-bank", dest="build_bank", action="store_true", help="Immediately trace & export a multi-pose robot RIR bank from generated scenes")
+    p_inf.add_argument("--bank-out", dest="bank_out", default=None, help="Output bank directory when --build-bank is set (default <out-dir>/bank)")
+    p_inf.add_argument("--poses-per-scene", dest="poses_per_scene", type=int, default=6, help="Robot poses per scene/variant when --build-bank is set (default 6)")
+    p_inf.add_argument("--n-mics", dest="n_mics", type=int, default=6, help="Robot mic count (default 6)")
+    p_inf.add_argument("--layout", default="head_and_chest", help="Robot mic layout (default head_and_chest)")
+    p_inf.add_argument("--directivity", choices=list(DIRECTIVITY_PATTERNS), default="subcardioid", help="Mic directivity (default subcardioid)")
+    p_inf.add_argument("--form-factor", dest="form_factor", default="unitree_g1", help="Robot model or STL/MJCF path (default unitree_g1)")
+    p_inf.add_argument("--housing-filter", dest="housing_filter", default="metal_cavity", help="Housing DSP preset (default metal_cavity)")
+    add_sim_args(p_inf)
+    p_inf.set_defaults(func=_cmd_gen_infinirooms)
+
     return parser
 
 
@@ -412,6 +448,91 @@ def _cmd_gen_usd(args: argparse.Namespace) -> None:
     )
     rows = generate_usd_robot_bank(args.inputs, bank_cfg)
     print(f"[gen-usd] total manifest rows: {len(rows)} -> {args.out_dir}/manifest.jsonl")
+
+
+def _cmd_gen_infinirooms(args: argparse.Namespace) -> None:
+    from pathlib import Path
+
+    from hlrir.infinirooms import (
+        expand_batch_variants,
+        generate_industrial_batch,
+        generate_infinigen_batch,
+    )
+
+    out_root = Path(args.out_dir).resolve()
+    usd_paths: list[Path] = []
+
+    if args.domain in ("industrial", "both"):
+        ind_dir = out_root / "industrial" if args.domain == "both" else out_root
+        ind_recs = generate_industrial_batch(
+            ind_dir,
+            archetypes=args.archetypes,
+            count_per_archetype=args.count,
+            seed=args.seed,
+            verify_qa=args.verify_qa,
+            fs=args.fs,
+            resume=args.resume,
+        )
+        passed = [r for r in ind_recs if r.get("qa_passed", True)]
+        usd_paths.extend(Path(r["usd_path"]) for r in passed if Path(r["usd_path"]).is_file())
+        print(f"[gen-infinirooms:industrial] generated {len(ind_recs)} scenes ({len(passed)} QA passed) -> {ind_dir}")
+
+    if args.domain in ("domestic", "both"):
+        dom_dir = out_root / "domestic" if args.domain == "both" else out_root
+        dom_recs = generate_infinigen_batch(
+            dom_dir,
+            recipes=args.recipes,
+            count_per_recipe=args.count,
+            seed=args.seed,
+            infinigen_python=args.infinigen_python,
+            infinigen_dir=args.infinigen_dir,
+            export_resolution=args.export_resolution,
+            verify_qa=args.verify_qa,
+            fs=args.fs,
+            dry_run=args.dry_run,
+            resume=args.resume,
+        )
+        if args.dry_run:
+            print(f"[gen-infinirooms:domestic] planned {len(dom_recs)} scenes -> {dom_dir}/run_infinigen_homelab.sh")
+        else:
+            passed = [r for r in dom_recs if r.get("qa_passed", True)]
+            usd_paths.extend(Path(r["usd_path"]) for r in passed if Path(r["usd_path"]).is_file())
+            print(f"[gen-infinirooms:domestic] generated {len(dom_recs)} scenes ({len(passed)} QA passed) -> {dom_dir}")
+
+    bank_inputs: list[Path] = usd_paths
+    if args.variants > 0 and usd_paths:
+        var_dir = out_root / "variants"
+        bank_inputs = expand_batch_variants(
+            usd_paths,
+            var_dir,
+            n_variants=args.variants,
+            seed=args.seed,
+            fs=args.fs,
+            resume=args.resume,
+        )
+        print(f"[gen-infinirooms:variants] expanded {len(usd_paths)} scenes -> {len(bank_inputs)} cached variants in {var_dir}")
+
+    if args.build_bank and bank_inputs:
+        from hlrir.usd import USDBankConfig, USDCompileConfig, generate_usd_robot_bank
+
+        bank_out = Path(args.bank_out).resolve() if args.bank_out else (out_root / "bank")
+        bank_cfg = USDBankConfig(
+            out_dir=bank_out,
+            poses_per_scene=args.poses_per_scene,
+            fs=args.fs,
+            n_mics=args.n_mics,
+            layout=args.layout,
+            directivity=args.directivity,
+            form_factor=args.form_factor,
+            housing_filter=args.housing_filter,
+            device=args.device,
+            sim_config=sim_config_from_args(args),
+            compile_config=USDCompileConfig(fs=args.fs, seed=args.seed),
+            seed=args.seed,
+            resume=args.resume,
+        )
+        rows = generate_usd_robot_bank(bank_inputs, bank_cfg)
+        print(f"[gen-infinirooms:bank] total manifest rows: {len(rows)} -> {bank_out}/manifest.jsonl")
 
 
 def main(argv: Sequence[str] | None = None) -> None:

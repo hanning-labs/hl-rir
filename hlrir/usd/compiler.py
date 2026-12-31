@@ -357,8 +357,8 @@ def compile_usd_scene(
 
         portal_state = "none"
 
-        # Door articulation policy
-        if role == "portal_door":
+        # Door articulation policy (hinged interior doors only; roll-up dock doors split vertically below)
+        if role == "portal_door" and label != "rollup_door":
             hinge = _match_hinge_from_sidecar(obj_path, e["name"], moving_parts)
             h_anc, h_ax, h_sgn = hinge if hinge is not None else (None, (0.0, 0.0, 1.0), 1.0)
             if cfg.door.policy == "open_interior_doors":
@@ -376,25 +376,41 @@ def compile_usd_scene(
                 portal_state = "closed"
                 base_flag |= FLAG_TRANSMISSIVE_PORTAL
 
-        # Window / semi-open portal splitting policy
-        if role == "portal_window":
-            make_semi = (
-                not cfg.portal.force_all_closed
-                and cfg.portal.semi_open_prob > 0.0
-                and float(rng_portal.random()) < cfg.portal.semi_open_prob
-            )
+        # Window, roll-up shutter, or explicitly open perimeter vent portal policy
+        if role == "portal_window" or label == "rollup_door":
+            is_rollup = label == "rollup_door"
+            is_always_open = preset == "anechoic_sky_open"
+            trans_key = "closed_metal_shutter" if is_rollup else "closed_glass_window"
+            split_ax = "vertical" if is_rollup else "horizontal"
             tx_flag = base_flag | FLAG_TRANSMISSIVE_PORTAL
-            mid_closed = mat_builder.intern(
-                preset, role=role, flag=tx_flag, trans_preset="closed_glass_window"
-            )
-            if make_semi and cfg.portal.open_aperture_frac > 0.0:
-                portal_state = "semi_open"
+
+            if is_always_open:
+                make_split = True
+                open_frac = 1.0
+            else:
+                make_split = (
+                    not cfg.portal.force_all_closed
+                    and cfg.portal.semi_open_prob > 0.0
+                    and float(rng_portal.random()) < cfg.portal.semi_open_prob
+                    and cfg.portal.open_aperture_frac > 0.0
+                )
+                open_frac = float(cfg.portal.open_aperture_frac) if make_split else 0.0
+
+            if make_split:
+                portal_state = "open" if open_frac >= 0.99 else "semi_open"
                 cv, cf, open_v, open_f = split_semi_open_portal(
-                    ov, of, open_frac=cfg.portal.open_aperture_frac, interior_centroid=interior_centroid
+                    ov,
+                    of,
+                    open_frac=open_frac,
+                    interior_centroid=interior_centroid,
+                    split_axis=split_ax,
                 )
                 mid_open = mat_builder.intern("anechoic_sky_open", role=role, flag=FLAG_ANECHOIC_PORTAL)
                 n_tris_obj = 0
                 if len(cf) > 0:
+                    mid_closed = mat_builder.intern(
+                        preset, role=role, flag=tx_flag, trans_preset=trans_key
+                    )
                     v_chunks.append(cv)
                     f_chunks.append(cf + v_total)
                     m_chunks.append(np.full(len(cf), mid_closed, dtype=np.int32))
@@ -412,6 +428,9 @@ def compile_usd_scene(
                     n_tris_obj += len(open_f)
             else:
                 portal_state = "closed"
+                mid_closed = mat_builder.intern(
+                    preset, role=role, flag=tx_flag, trans_preset=trans_key
+                )
                 v_chunks.append(ov)
                 f_chunks.append(of + v_total)
                 m_chunks.append(np.full(len(of), mid_closed, dtype=np.int32))

@@ -30,7 +30,7 @@ class WalkableConfig:
     robot_height_m: float = 1.40
     floor_probe_offset_m: float = 0.12
     floor_probe_depth_m: float = 0.28
-    max_ceiling_height_m: float = 8.0
+    max_ceiling_height_m: float = 20.0
     require_ceiling_overhead: bool = True
 
 
