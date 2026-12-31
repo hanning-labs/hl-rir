@@ -1,11 +1,11 @@
 """General-purpose STL / MuJoCo Menagerie robot placement, N-mic arrays, and RIR DSP.
 
 Loads any CAD `.stl` / `.obj` mesh or MuJoCo Menagerie `.xml` robot directory
-(defaulting to the bundled Unitree G1 full CAD STLs), places it collision-free
-inside any `EnvironmentScene`, attaches its full CAD STL metadata (`RobotMeshSpec`)
-for visualization and GPU BVH backends, appends watertight inward-normal STL
-triangle walls to `libroom`, and synthesizes physically coherent N-channel RIRs
-with shared housing filters (C4) and deterministic geometric onset slicing (C5).
+(defaulting to the bundled Unitree G1 full 393,270-triangle CAD STLs), places it
+collision-free inside any `EnvironmentScene`, attaches its full CAD STL metadata
+(`RobotMeshSpec`) for native NVIDIA Warp BVH ray tracing and visualization, and
+synthesizes physically coherent N-channel RIRs with shared housing filters (C4)
+and deterministic geometric onset slicing (C5).
 """
 
 from __future__ import annotations
@@ -18,16 +18,15 @@ import numpy as np
 import pyroomacoustics as pra
 from scipy.signal import butter, iirpeak, sosfilt, tf2sos
 
+from hlrir.sim.config import populate_rt_args
 from hlrir.envs.geometry import (
     OrientedBox,
-    append_mesh_to_room,
-    configure_room_ray_tracing,
-    rebuild_room_engine,
+    point_in_room_air,
     rot2d,
     sample_free_box_pose,
     sample_free_point,
 )
-from hlrir.envs.materials import make_material
+from hlrir.envs.materials import make_material, safe_resample_material
 from hlrir.envs.schema import (
     EnvironmentScene,
     MicArraySpec,
@@ -35,11 +34,9 @@ from hlrir.envs.schema import (
     SourceSpec,
 )
 from hlrir.envs.stl_robot import (
-    ACOUSTIC_MESH_MODES,
     BUILTIN_ROBOT_ASSETS,
     RobotMeshAsset,
     load_robot_mesh,
-    transform_triangles,
 )
 
 ROBOT_LAYOUTS: tuple[str, ...] = (
@@ -72,8 +69,8 @@ def make_mic_directivity(
 ):
     """Build a `pra.directivities.CardioidFamily` or `None` for fast omni path.
 
-    Passing `None` instead of `Omnidirectional()` keeps `libroom`'s fast
-    omnidirectional histogram (~5x faster in hybrid RT+ISM).
+    Passing `None` instead of `Omnidirectional()` keeps the fast omnidirectional
+    histogram path in hybrid RT+ISM.
     """
     if pattern is None or pattern == "omni":
         return None
@@ -492,22 +489,60 @@ def _compute_stl_ego_local_sources(asset: RobotMeshAsset) -> list[tuple[str, lis
     ]
 
 
+def _build_robot_link_boxes(
+    asset: RobotMeshAsset,
+    center_xy: tuple[float, float],
+    yaw_rad: float,
+    z_offset: float,
+) -> list[OrientedBox]:
+    """Compute tight per-link world `OrientedBox` bounds directly from full CAD parts."""
+    R = rot2d(yaw_rad)
+    cxy = np.asarray(center_xy, dtype=float)
+    boxes: list[OrientedBox] = []
+    for part in asset.parts:
+        lo = part.bounds_min
+        hi = part.bounds_max
+        ctr_loc = 0.5 * (lo + hi)
+        sz = np.maximum(hi - lo, 1e-4)
+        ctr_w_xy = ctr_loc[:2] @ R.T + cxy
+        is_head = "head" in part.name.lower() or "turret" in part.name.lower()
+        p_kind = "robot_turret" if is_head else "robot_chassis"
+        obs_name = f"robot_{part.name}" if not part.name.startswith("robot_") else part.name
+        boxes.append(
+            OrientedBox(
+                name=obs_name,
+                kind=p_kind,
+                center=(float(ctr_w_xy[0]), float(ctr_w_xy[1]), float(ctr_loc[2] + z_offset)),
+                size=(float(sz[0]), float(sz[1]), float(sz[2])),
+                yaw_rad=float(yaw_rad),
+                material_name="robot_rubber_tire" if part.material_hint in ("black", "rubber", "dark") else "robot_chassis_metal",
+            )
+        )
+    return boxes
+
+
 def _ensure_point_outside_robot(
     pt_world: np.ndarray,
     center_xy: np.ndarray,
-    room: pra.Room,
+    scene: EnvironmentScene,
     robot_boxes: Sequence[OrientedBox],
     step_m: float = 0.008,
     max_steps: int = 24,
 ) -> np.ndarray:
-    """Guarantee a mic or ego point lies strictly in free air outside all robot STL parts."""
+    """Guarantee a mic or ego point lies strictly in free air outside all robot STL links."""
     p = np.asarray(pt_world, dtype=float).copy()
     rad = p[:2] - center_xy
     r_norm = float(np.linalg.norm(rad))
     direction = (rad / r_norm) if r_norm > 1e-6 else np.array([1.0, 0.0], dtype=float)
     for _ in range(max_steps):
-        inside_any_box = any(b.contains_point(p, pad=0.004) for b in robot_boxes)
-        if not inside_any_box and room.is_inside(p):
+        if point_in_room_air(
+            p,
+            scene.spec.footprint_xy,
+            scene.spec.height,
+            scene.spec.obstacles,
+            pad=0.004,
+            robot_boxes=robot_boxes,
+        ):
             return p
         p[:2] += direction * step_m
     return p
@@ -535,24 +570,18 @@ def attach_robot_array(
     n_events: int = 1,
     keyframe: str = "stand",
     mesh_scale: float = 1.0,
-    acoustic_mesh_mode: str = "convex_links",
-    acoustic_voxel_m: float = 0.055,
     mic_local_positions: np.ndarray | Sequence[Sequence[float]] | None = None,
     ego_local_positions: Sequence[tuple[str, Sequence[float]]] | None = None,
 ) -> dict:
     """Load any CAD STL / MuJoCo Menagerie robot, place it collision-free, and attach N mics.
 
     Modifies `scene.room` and `scene.spec` in-place (before `compute_rir()`),
-    stores the full CAD STL mesh on `scene.spec.robot_mesh` (for visualization
-    and GPU BVH ray tracing), appends inward-normal STL triangle walls to
-    `libroom`, and rebuilds the C++ engine.
+    stores the full CAD STL mesh on `scene.spec.robot_mesh` for native NVIDIA Warp
+    BVH ray tracing and `hlrir.viz` rendering, and configures Warp ray-tracing
+    parameters without building any proxy hull walls.
     """
     if n_events < 1:
         raise ValueError(f"n_events must be >= 1, got {n_events}")
-    if acoustic_mesh_mode not in ACOUSTIC_MESH_MODES:
-        raise ValueError(
-            f"Unknown acoustic_mesh_mode {acoustic_mesh_mode!r}; expected {ACOUSTIC_MESH_MODES}"
-        )
 
     model_source = robot_stl if robot_stl is not None else form_factor
     profile = ROBOT_PROFILES.get(str(model_source))
@@ -632,50 +661,31 @@ def attach_robot_array(
         "robot_rubber_tire", rng, scattering=(0.22, 0.42), jitter=0.10
     )
 
-    # 1. Append STL triangle walls directly to `scene.room.walls`
-    acoustic_parts = asset.build_acoustic_parts(
-        mode=acoustic_mesh_mode, voxel_m=acoustic_voxel_m
-    )
-    body_parts: list[str] = []
-    robot_part_boxes: list[OrientedBox] = []
-    total_acoustic_tris = 0
+    # 1. Derive tight per-link bounds directly from full CAD parts (zero proxy walls in room.walls)
+    robot_part_boxes = _build_robot_link_boxes(asset, (cx, cy), yaw, floor_gap)
+    body_parts = [b.name for b in robot_part_boxes]
 
-    for idx, part in enumerate(acoustic_parts):
-        w_tris = transform_triangles(part.triangles, (cx, cy), yaw, z_offset=floor_gap)
-        is_dark = part.material_hint in ("black", "rubber", "dark")
-        mat_obj = dark_mat if is_dark else chassis_mat
-        mat_name = "robot_rubber_tire" if is_dark else "robot_chassis_metal"
-        is_head = "head" in part.name.lower() or "turret" in part.name.lower()
-        p_kind = "robot_turret" if is_head else "robot_chassis"
-        p_role = "robot_turret" if is_head else "robot_chassis"
-        obs_name = f"robot_{part.name}" if not part.name.startswith("robot_") else part.name
-        obs_spec = append_mesh_to_room(
-            scene.room,
-            obs_name,
-            w_tris,
-            mat_obj,
-            scene.spec.wall_tags,
-            scene.spec.obstacles,
-            kind=p_kind,
-            role=p_role,
-            material_name=mat_name,
-            yaw_rad=yaw,
-            object_id=asset.name,
-        )
-        body_parts.append(obs_name)
-        robot_part_boxes.append(
-            OrientedBox(
-                name=obs_spec.name,
-                kind=obs_spec.kind,
-                center=obs_spec.center,
-                size=obs_spec.size,
-                yaw_rad=obs_spec.yaw_rad,
-                material_name=obs_spec.material_name,
-            )
-        )
-        total_acoustic_tris += int(len(w_tris))
+    # Preserve exact sampled & resampled per-group materials on RobotMeshSpec for Warp BVH
+    if scene.room.is_multi_band:
+        n_bands = len(scene.room.octave_bands.centers)
+        for mat_obj in (chassis_mat, dark_mat):
+            if len(mat_obj.absorption_coeffs) != n_bands:
+                safe_resample_material(mat_obj, scene.room.octave_bands, is_open=False)
 
-    # Record full CAD STL asset metadata (including all raw CAD triangles for GPU backend)
+    part_materials = {
+        "metal": {
+            "name": "robot_chassis_metal",
+            "absorption": [float(v) for v in np.atleast_1d(chassis_mat.absorption_coeffs)],
+            "scattering": [float(v) for v in np.atleast_1d(chassis_mat.scattering_coeffs)],
+        },
+        "dark": {
+            "name": "robot_rubber_tire",
+            "absorption": [float(v) for v in np.atleast_1d(dark_mat.absorption_coeffs)],
+            "scattering": [float(v) for v in np.atleast_1d(dark_mat.scattering_coeffs)],
+        },
+    }
+
+    # Record full CAD STL asset metadata (traced directly on Warp BVH)
     scene.spec.robot_mesh = RobotMeshSpec(
         name=asset.name,
         source_path=asset.source_path,
@@ -684,10 +694,9 @@ def attach_robot_array(
         z_offset=floor_gap,
         size_lwh=(round(L, 4), round(W, 4), round(H, 4)),
         total_cad_triangles=asset.total_triangles,
-        acoustic_triangles=total_acoustic_tris,
-        acoustic_mode=acoustic_mesh_mode,
         keyframe=asset.keyframe,
         part_names=[p.name for p in asset.parts],
+        part_materials=part_materials,
         asset=asset,
     )
 
@@ -723,9 +732,9 @@ def attach_robot_array(
         else None
     )
 
-    # 3. Configure ray tracing & rebuild C++ libroom engine BEFORE adding mics/sources
+    # 3. Configure Warp ray-tracing parameters
     if adapt_ray_tracing:
-        configure_room_ray_tracing(
+        populate_rt_args(
             scene.room,
             is_semi_outdoor=scene.spec.is_semi_outdoor,
             is_robot=True,
@@ -735,17 +744,19 @@ def attach_robot_array(
             has_directional_mics=has_dir_mics,
             energy_thres=1e-6,
         )
-    rebuild_room_engine(scene.room)
+    scene.room.simulator_state["ism_done"] = False
+    scene.room.simulator_state["rt_done"] = False
+    scene.room.simulator_state["rir_done"] = False
 
     # 4. Guarantee every mic & ego point sits strictly in free air outside every STL link
     for m in range(n_mics):
         mic_coords[m] = _ensure_point_outside_robot(
-            mic_coords[m], center_xy, scene.room, robot_part_boxes
+            mic_coords[m], center_xy, scene, robot_part_boxes
         )
         mic_coords[m, 2] = float(np.clip(mic_coords[m, 2], 0.03, scene.spec.height - 0.05))
     for i, (lbl, ep) in enumerate(ego_sources):
         safe_ep = _ensure_point_outside_robot(
-            np.asarray(ep, dtype=float), center_xy, scene.room, robot_part_boxes
+            np.asarray(ep, dtype=float), center_xy, scene, robot_part_boxes
         )
         safe_ep[2] = float(np.clip(safe_ep[2], 0.03, scene.spec.height - 0.05))
         ego_sources[i] = (lbl, [float(v) for v in safe_ep])
@@ -801,6 +812,8 @@ def attach_robot_array(
     event_srcs: list[list[float]] = []
 
     if add_event_noise_sources:
+        all_avoid_obs = list(scene.spec.obstacles) + list(robot_part_boxes)
+
         def _pick_source(min_dist_to: list) -> list[float]:
             if support_surfaces:
                 for _ in range(len(support_surfaces) * 3):
@@ -816,7 +829,7 @@ def attach_robot_array(
                             sp,
                             scene.spec.height,
                             (zlo, zhi),
-                            scene.spec.obstacles,
+                            all_avoid_obs,
                             wall_margin=max(0.15, em),
                             obstacle_margin=0.18,
                             min_dist_to=min_dist_to,
@@ -829,7 +842,7 @@ def attach_robot_array(
                 scene.spec.footprint_xy,
                 scene.spec.height,
                 z_bounds,
-                scene.spec.obstacles,
+                all_avoid_obs,
                 wall_margin=wall_margin,
                 obstacle_margin=0.18,
                 min_dist_to=min_dist_to,
@@ -894,7 +907,6 @@ def attach_robot_array(
         "form_factor": asset.name,
         "robot_source": asset.source_path,
         "total_cad_triangles": asset.total_triangles,
-        "acoustic_triangles": total_acoustic_tris,
         "array_layout": layout,
         "chassis_lwh": [round(L, 4), round(W, 4), round(H, 4)],
         "chassis_z_clearance": round(floor_gap, 4),

@@ -1,26 +1,27 @@
-"""2D/3D architectural geometry, collision checks, and libroom wall helpers.
+"""2D/3D architectural geometry, collision checks, and wall helpers for Warp BVH.
 
-Key pyroomacoustics 0.11.0 physics invariant enforced here:
+Physics invariant enforced across all 17 architectural environments:
 - Outer room shell walls have normals pointing OUTWARD from the air volume
   (the convention used by `pra.ShoeBox` and `pra.Room.from_corners().extrude()`).
-- Internal solid 3D obstacles (partitions, racks, pillars, furniture, vehicles,
-  robot chassis/turret) are built as closed 6-face oriented boxes whose normals
+- Internal solid 3D obstacles (partitions, racks, pillars, furniture, vehicles)
+  are built as closed 6-face oriented boxes or n-sided prisms whose normals
   point INTO the solid (= OUTWARD from the air volume). This guarantees:
     1. `room.get_volume()` equals exact free air volume (outer minus solids),
-    2. `room.is_inside(pt)` returns True in air and False inside obstacles,
-    3. `libroom` ISM visibility occlusion and ray-tracing reflections/scattering
-       behave with physically accurate shadowing and ILDs.
+    2. `point_in_room_air(...)` and `scene.is_inside_air(pt)` return True in air
+       and False inside obstacles,
+    3. Exact ISM visibility/reflections and Warp BVH ray tracing behave with
+       physically accurate shadowing and ILDs.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Sequence
 
 import numpy as np
 import pyroomacoustics as pra
-import pyroomacoustics.libroom as libroom
-from pyroomacoustics.room import find_non_convex_walls
 
+from hlrir.sim.config import populate_rt_args
 from hlrir.envs.materials import (
     make_octave_bands,
     material_mean_absorption,
@@ -206,6 +207,154 @@ def rot2d(yaw_rad: float) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
+# 3D planar polygon triangulation (shared by backends & hlrir.viz)
+# ---------------------------------------------------------------------------
+
+def polygon_normal_newell(vertices: np.ndarray) -> np.ndarray:
+    """Robust unit normal of a 3D planar polygon `(M, 3)` via Newell's method."""
+    v = np.asarray(vertices, dtype=float)
+    if len(v) < 3:
+        return np.array([0.0, 0.0, 1.0], dtype=float)
+    v_next = np.roll(v, -1, axis=0)
+    n = np.array(
+        [
+            np.sum((v[:, 1] - v_next[:, 1]) * (v[:, 2] + v_next[:, 2])),
+            np.sum((v[:, 2] - v_next[:, 2]) * (v[:, 0] + v_next[:, 0])),
+            np.sum((v[:, 0] - v_next[:, 0]) * (v[:, 1] + v_next[:, 1])),
+        ],
+        dtype=float,
+    )
+    norm = float(np.linalg.norm(n))
+    if norm < 1e-12:
+        return np.array([0.0, 0.0, 1.0], dtype=float)
+    return n / norm
+
+
+def plane_basis(normal: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Construct right-handed orthonormal basis `(u, v, n)` for a plane normal."""
+    n = np.asarray(normal, dtype=float)
+    n_len = float(np.linalg.norm(n))
+    if n_len < 1e-12:
+        n = np.array([0.0, 0.0, 1.0], dtype=float)
+    else:
+        n = n / n_len
+    ref = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    u = np.cross(n, ref)
+    u /= max(float(np.linalg.norm(u)), 1e-12)
+    v = np.cross(n, u)
+    v /= max(float(np.linalg.norm(v)), 1e-12)
+    return u, v, n
+
+
+def _point_in_triangle_2d(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> bool:
+    """Check if 2D point `p` lies inside or on boundary of CCW triangle `(a, b, c)`."""
+    c1 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+    c2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0])
+    c3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0])
+    eps = -1e-10
+    return (c1 >= eps) and (c2 >= eps) and (c3 >= eps)
+
+
+def triangulate_polygon_3d(
+    vertices: np.ndarray, normal: np.ndarray | None = None
+) -> np.ndarray:
+    """Triangulate any simple 3D planar polygon (convex or concave) via ear clipping.
+
+    Returns integer index array of shape `(T, 3)` indexing into `vertices`.
+    """
+    v = np.asarray(vertices, dtype=float)
+    m = len(v)
+    if m < 3:
+        return np.zeros((0, 3), dtype=np.int32)
+    if m == 3:
+        return np.array([[0, 1, 2]], dtype=np.int32)
+
+    n = polygon_normal_newell(v) if normal is None else np.asarray(normal, dtype=float)
+    if float(np.linalg.norm(n)) < 1e-12:
+        n = polygon_normal_newell(v)
+    u, w, _ = plane_basis(n)
+    origin = v[0]
+    rel = v - origin
+    pts2d = np.column_stack([rel @ u, rel @ w])
+
+    # Remove consecutive near-duplicate vertices while keeping original indices
+    keep = [0]
+    for i in range(1, m):
+        if np.linalg.norm(pts2d[i] - pts2d[keep[-1]]) > 1e-9:
+            keep.append(i)
+    if len(keep) > 1 and np.linalg.norm(pts2d[keep[-1]] - pts2d[keep[0]]) < 1e-9:
+        keep.pop()
+    if len(keep) < 3:
+        return np.zeros((0, 3), dtype=np.int32)
+    if len(keep) == 3:
+        return np.array([[keep[0], keep[1], keep[2]]], dtype=np.int32)
+
+    # Signed area in 2D local frame; ensure CCW order for ear clipping
+    px = pts2d[keep, 0]
+    py = pts2d[keep, 1]
+    area = 0.5 * float(np.sum(px * np.roll(py, -1) - np.roll(px, -1) * py))
+    reversed_winding = False
+    if area < 0.0:
+        keep = keep[::-1]
+        reversed_winding = True
+
+    idx = list(keep)
+    tris: list[tuple[int, int, int]] = []
+    guard = 0
+    max_iters = len(idx) * len(idx) + 16
+
+    while len(idx) > 3 and guard < max_iters:
+        guard += 1
+        ear_found = False
+        k_len = len(idx)
+        for i in range(k_len):
+            i_prev = idx[(i - 1) % k_len]
+            i_curr = idx[i]
+            i_next = idx[(i + 1) % k_len]
+            a, b, c = pts2d[i_prev], pts2d[i_curr], pts2d[i_next]
+            cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            if cross <= 1e-11:
+                continue  # reflex or collinear vertex
+            has_inside = False
+            for j in idx:
+                if j in (i_prev, i_curr, i_next):
+                    continue
+                if _point_in_triangle_2d(pts2d[j], a, b, c):
+                    has_inside = True
+                    break
+            if not has_inside:
+                tris.append((i_prev, i_curr, i_next))
+                idx.pop(i)
+                ear_found = True
+                break
+        if not ear_found:
+            tris.append((idx[0], idx[1], idx[2]))
+            idx.pop(1)
+
+    if len(idx) == 3:
+        tris.append((idx[0], idx[1], idx[2]))
+
+    tri_arr = np.array(tris, dtype=np.int32)
+    if reversed_winding and len(tri_arr) > 0:
+        tri_arr = tri_arr[:, [0, 2, 1]]
+    return tri_arr
+
+
+def polygon_area_3d(vertices: np.ndarray, triangles: np.ndarray | None = None) -> float:
+    """Compute exact surface area of a 3D planar polygon."""
+    v = np.asarray(vertices, dtype=float)
+    if len(v) < 3:
+        return 0.0
+    tris = triangulate_polygon_3d(v) if triangles is None else triangles
+    if len(tris) == 0:
+        return 0.0
+    a = v[tris[:, 0]]
+    b = v[tris[:, 1]]
+    c = v[tris[:, 2]]
+    return float(0.5 * np.sum(np.linalg.norm(np.cross(b - a, c - a), axis=1)))
+
+
+# ---------------------------------------------------------------------------
 # Oriented 3D box obstacle
 # ---------------------------------------------------------------------------
 
@@ -305,7 +454,7 @@ class OrientedBox:
     ) -> list[pra.Wall]:
         """Build 6 quad `pra.Wall` faces (already resampled material expected).
 
-        When `inward=True` (default, required by libroom), face normals point INTO
+        When `inward=True` (default), face normals point INTO
         the box (away from the room air volume).
         """
         verts = self.vertices_3d
@@ -373,147 +522,8 @@ def make_oriented_box_walls(
 
 
 # ---------------------------------------------------------------------------
-# Room construction, dynamic ray-tracing config & engine rebuild
+# Room construction (pure geometry + Warp RT defaults)
 # ---------------------------------------------------------------------------
-
-def configure_room_ray_tracing(
-    room: pra.Room,
-    *,
-    is_semi_outdoor: bool = False,
-    is_robot: bool = False,
-    min_room_span: float | None = None,
-    min_chassis_dim: float | None = None,
-    min_mic_ego_dist: float | None = None,
-    has_directional_mics: bool = False,
-    hist_bin_size_override: float | None = None,
-    n_rays_override: int | None = None,
-    receiver_radius_override: float | None = None,
-    energy_thres: float = 1e-6,
-    time_thres_override: float | None = None,
-) -> None:
-    """Configure physically sound, dynamic ray-tracing parameters (H1, H2, L1 fixes).
-
-    - Caps `max_order <= 2` when `len(room.walls) > 10` to avoid O(N^3) polygonal ISM blowup.
-    - Sets dynamic `time_thres` off the slowest octave band (when available) indoors so
-      low-frequency tails never cliff-truncate, and `2.5 s` semi-outdoors.
-    - Caps `receiver_radius <= 0.20 m` AND `<= 0.70 * min_mic_ego_dist` (floor `0.045 m`)
-      for robot arrays to prevent both sphere-through-chassis leakage and near-field
-      source-swallowing spikes.
-    - Scales `hist_bin_size` (`8 ms` for `V > 1,200 m³` or semi-outdoor) and `n_rays`
-      (up to `25k–30k` for large/semi-outdoor robot rooms) to prevent tail starvation.
-    """
-    if len(room.walls) > 10 and room.max_order > 2:
-        room.max_order = 2
-
-    try:
-        vol = max(10.0, float(room.get_volume()))
-    except Exception:
-        vol = 200.0
-
-    rt60_est = 1.0
-    if not is_semi_outdoor:
-        for formula in ("eyring", "sabine"):
-            try:
-                v = room.rt60_theory(formula=formula)
-                if np.ndim(v) > 0:
-                    arr = np.asarray(v, dtype=float)
-                    finite = arr[np.isfinite(arr) & (arr > 0.0)]
-                    v_scalar = float(np.max(finite)) if finite.size > 0 else np.nan
-                else:
-                    v_scalar = float(v)
-                if np.isfinite(v_scalar) and v_scalar > 0.0:
-                    rt60_est = v_scalar
-                    break
-            except Exception:
-                continue
-
-    if time_thres_override is not None:
-        time_thres = float(time_thres_override)
-    elif is_semi_outdoor:
-        time_thres = 2.5
-    else:
-        # Dynamic time_thres prevents cliff truncation on long-RT halls while keeping short rooms fast
-        time_thres = float(np.clip(1.6 * rt60_est, 3.0, 16.0))
-
-    if receiver_radius_override is not None:
-        r_recv = float(receiver_radius_override)
-    elif is_robot:
-        # H2 + near-field guard: cap <= 0.20 m, <= 0.25*min_span, <= 0.42*min_chassis, <= 0.70*d_ego
-        r_cap = 0.20
-        if min_room_span is not None:
-            r_cap = min(r_cap, 0.25 * float(min_room_span))
-        if min_chassis_dim is not None:
-            r_cap = min(r_cap, max(0.05, 0.42 * float(min_chassis_dim)))
-        if min_mic_ego_dist is not None and np.isfinite(min_mic_ego_dist) and min_mic_ego_dist > 0.0:
-            r_cap = min(r_cap, 0.70 * float(min_mic_ego_dist))
-        r_recv = float(np.clip(r_cap, 0.045, 0.20))
-    else:
-        r_cap = 0.45 if vol > 1500.0 else (0.35 if vol > 250.0 else 0.25)
-        if min_room_span is not None:
-            r_cap = min(r_cap, 0.25 * float(min_room_span))
-        r_recv = float(np.clip(r_cap, 0.15, 0.45))
-
-    if hist_bin_size_override is not None:
-        hist_bin_size = float(hist_bin_size_override)
-    elif vol > 1200.0 or is_semi_outdoor:
-        hist_bin_size = 0.008
-    else:
-        hist_bin_size = 0.004
-
-    if n_rays_override is not None:
-        n_rays = int(n_rays_override)
-    else:
-        # Volume-aware Vorlaender sizing using actual hist_bin_size
-        k_hits = 4.0 if is_robot else 3.5
-        raw_rays = k_hits * vol / (np.pi * (r_recv ** 2) * float(room.c) * hist_bin_size)
-        lo_rays = 4000 if is_robot else 3000
-        if is_semi_outdoor:
-            hi_rays = 30000 if is_robot else 20000
-        elif vol > 1500.0:
-            hi_rays = 25000 if is_robot else 15000
-        else:
-            hi_rays = 10000 if is_robot else 8500
-        n_rays = int(np.clip(round(raw_rays), lo_rays, hi_rays))
-
-    rt_kwargs: dict = {
-        "n_rays": n_rays,
-        "receiver_radius": r_recv,
-        "energy_thres": float(energy_thres),
-        "time_thres": time_thres,
-        "hist_bin_size": hist_bin_size,
-    }
-    if has_directional_mics:
-        rt_kwargs["receiver_n_directions"] = 64
-    room.set_ray_tracing(**rt_kwargs)
-
-
-def rebuild_room_engine(room: pra.Room) -> None:
-    """Rebuild `room.room_engine` from `room.walls` with non-convex wall detection.
-
-    Preserves any already-attached `room.mic_array` microphones and resets
-    simulation-done flags so `room.compute_rir()` cleanly re-runs after wall
-    or object edits.
-    """
-    obstructing = find_non_convex_walls(room.walls)
-    room.room_engine = libroom.Room(
-        room.walls,
-        obstructing,
-        [],
-        room.c,
-        room.max_order,
-        room.rt_args["energy_thres"],
-        room.rt_args["time_thres"],
-        room.rt_args["receiver_radius"],
-        room.rt_args["hist_bin_size"],
-        room.simulator_state["ism_needed"] and room.simulator_state["rt_needed"],
-    )
-    room._wall_mapping()
-    if getattr(room, "mic_array", None) is not None:
-        for m in range(len(room.mic_array)):
-            room.room_engine.add_mic(room.mic_array.R[:, None, m])
-    room.simulator_state["ism_done"] = False
-    room.simulator_state["rt_done"] = False
-    room.simulator_state["rir_done"] = False
 
 
 def build_extruded_room(
@@ -578,10 +588,19 @@ def build_extruded_room(
 
     if ray_tracing:
         if rt_params:
-            r2d.set_ray_tracing(**dict(rt_params))
+            populate_rt_args(
+                r2d,
+                is_semi_outdoor=is_semi_outdoor,
+                is_robot=False,
+                n_rays_override=rt_params.get("n_rays"),
+                receiver_radius_override=rt_params.get("receiver_radius"),
+                hist_bin_size_override=rt_params.get("hist_bin_size"),
+                energy_thres=float(rt_params.get("energy_thres", 1e-6)),
+                time_thres_override=rt_params.get("time_thres"),
+            )
         else:
             spans = poly.max(axis=0) - poly.min(axis=0)
-            configure_room_ray_tracing(
+            populate_rt_args(
                 r2d,
                 is_semi_outdoor=is_semi_outdoor,
                 is_robot=False,
@@ -682,7 +701,7 @@ def append_obstacle_to_room(
 class OrientedPrism:
     """Regular n-sided vertical prism for cylindrical robots, columns, and tree trunks.
 
-    Follows the same `libroom` inward-normal (= air-outward) convention as `OrientedBox`.
+    Follows the same inward-normal (= air-outward) convention as `OrientedBox`.
     """
 
     name: str
@@ -831,109 +850,6 @@ def append_prism_to_room(
     return spec
 
 
-def append_mesh_to_room(
-    room: pra.Room,
-    name: str,
-    triangles: np.ndarray,
-    material: pra.Material,
-    wall_tags: list[WallTag],
-    obstacles: list[ObstacleSpec],
-    *,
-    kind: str = "robot_chassis",
-    role: str = "robot_chassis",
-    material_name: str = "robot_chassis_metal",
-    yaw_rad: float = 0.0,
-    center_override: tuple[float, float, float] | None = None,
-    size_override: tuple[float, float, float] | None = None,
-    object_id: str | None = None,
-) -> ObstacleSpec:
-    """Append a closed inward-normal `(T, 3, 3)` triangle mesh directly to `room.walls`.
-
-    Resamples `material` safely, tags every triangle wall with `obstacle_name=name`,
-    and records an `ObstacleSpec` with the yaw-aligned bounding box and exact enclosed
-    volume (`volume_m3`).
-    """
-    tris = np.asarray(triangles, dtype=np.float64)
-    if tris.ndim != 3 or tris.shape[1:] != (3, 3) or len(tris) == 0:
-        raise ValueError(f"Expected non-empty (T, 3, 3) triangles for {name!r}, got {tris.shape}")
-
-    if room.is_multi_band:
-        safe_resample_material(material, room.octave_bands, is_open=False)
-
-    abs_c = material.energy_absorption["coeffs"]
-    scat_c = material.scattering["coeffs"]
-    start_idx = len(room.walls)
-    for t_i, tri in enumerate(tris):
-        room.walls.append(
-            pra.wall_factory(tri.T, abs_c, scat_c, name=f"{name}_tri_{t_i}")
-        )
-    wall_indices = list(range(start_idx, len(room.walls)))
-
-    mean_abs = material_mean_absorption(material)
-    mean_scat = material_mean_scattering(material)
-    for wi in wall_indices:
-        wall_tags.append(
-            WallTag(
-                wall_index=wi,
-                wall_name=str(room.walls[wi].name),
-                role=role,
-                material_name=str(material_name),
-                mean_absorption=mean_abs,
-                mean_scattering=mean_scat,
-                obstacle_name=name,
-                is_open=False,
-            )
-        )
-
-    verts = tris.reshape(-1, 3)
-    if center_override is not None and size_override is not None:
-        ctr = tuple(float(v) for v in center_override)
-        sz = tuple(float(v) for v in size_override)
-    else:
-        # Compute tight yaw-aligned OBB in the obstacle's yaw frame
-        R_inv = rot2d(-yaw_rad)
-        xy_rot = verts[:, :2] @ R_inv.T
-        lo_xy, hi_xy = np.min(xy_rot, axis=0), np.max(xy_rot, axis=0)
-        z_lo, z_hi = float(np.min(verts[:, 2])), float(np.max(verts[:, 2]))
-        ctr_xy_rot = 0.5 * (lo_xy + hi_xy)
-        ctr_xy_w = ctr_xy_rot @ rot2d(yaw_rad).T
-        ctr = (float(ctr_xy_w[0]), float(ctr_xy_w[1]), 0.5 * (z_lo + z_hi))
-        sz = (
-            max(1e-4, float(hi_xy[0] - lo_xy[0])),
-            max(1e-4, float(hi_xy[1] - lo_xy[1])),
-            max(1e-4, float(z_hi - z_lo)),
-        )
-
-    obb = OrientedBox(
-        name=name,
-        kind=kind,
-        center=ctr,
-        size=sz,
-        yaw_rad=float(yaw_rad),
-        material_name=str(material_name),
-    )
-    v0, v1, v2 = tris[:, 0], tris[:, 1], tris[:, 2]
-    vol_m3 = abs(float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))))) / 6.0
-
-    spec = ObstacleSpec(
-        name=name,
-        kind=kind,
-        center=ctr,
-        size=sz,
-        yaw_rad=float(yaw_rad),
-        material_name=str(material_name),
-        mean_absorption=mean_abs,
-        mean_scattering=mean_scat,
-        wall_indices=wall_indices,
-        footprint_xy=obb.footprint_xy.copy(),
-        z_range=(float(np.min(verts[:, 2])), float(np.max(verts[:, 2]))),
-        object_id=object_id,
-        volume_m3=vol_m3,
-    )
-    obstacles.append(spec)
-    return spec
-
-
 # ---------------------------------------------------------------------------
 # Obstacle- & polygon-aware free-space placement
 # ---------------------------------------------------------------------------
@@ -949,6 +865,32 @@ def _spec_to_box(obs: ObstacleSpec | OrientedBox) -> OrientedBox:
         yaw_rad=obs.yaw_rad,
         material_name=obs.material_name,
     )
+
+
+def point_in_room_air(
+    pt_3d: tuple[float, float, float] | np.ndarray,
+    footprint_xy: np.ndarray,
+    height: float,
+    obstacles: Sequence[ObstacleSpec | OrientedBox],
+    *,
+    pad: float = 0.0,
+    robot_boxes: Sequence[OrientedBox] = (),
+) -> bool:
+    """Exact pure-NumPy free-air test (inside room polygon & height, outside all obstacles/robot)."""
+    x, y, z = float(pt_3d[0]), float(pt_3d[1]), float(pt_3d[2])
+    if z <= pad or z >= float(height) - pad:
+        return False
+    if not point_in_polygon_2d((x, y), footprint_xy):
+        return False
+    if pad > 0.0 and signed_distance_to_polygon_2d((x, y), footprint_xy) < pad:
+        return False
+    for obs in obstacles:
+        if _spec_to_box(obs).contains_point((x, y, z), pad=pad):
+            return False
+    for rbox in robot_boxes:
+        if rbox.contains_point((x, y, z), pad=pad):
+            return False
+    return True
 
 
 def is_point_free(

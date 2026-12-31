@@ -16,6 +16,17 @@ try:
 except PackageNotFoundError:
     __version__ = "0.1.0"
 
+from hlrir.sim import (
+    DEVICES,
+    SceneGeometryPacket,
+    SimConfig,
+    TraceResult,
+    TraceTimings,
+    is_cuda_available,
+    pack_scene_geometry,
+    resolve_device,
+    trace_scene,
+)
 from hlrir.envs import (
     ALL_ENVS,
     ALL_OBJECT_TYPES,
@@ -54,6 +65,16 @@ from hlrir.viz import (
 
 __all__ = [
     "__version__",
+    # NVIDIA Warp simulation engine
+    "DEVICES",
+    "SceneGeometryPacket",
+    "SimConfig",
+    "TraceResult",
+    "TraceTimings",
+    "is_cuda_available",
+    "pack_scene_geometry",
+    "resolve_device",
+    "trace_scene",
     # Environments, objects & robot array
     "ALL_ENVS",
     "ALL_OBJECT_TYPES",

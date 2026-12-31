@@ -3,7 +3,7 @@
 Provides 20 acoustically calibrated, watertight multi-part object templates
 built strictly from inward-normal `OrientedBox` and 8-sided `OrientedPrism`
 sub-parts with >= 4 mm inter-part clearances (eliminating coplanar face
-artifacts and guaranteeing exact `libroom` air-volume conservation).
+artifacts and guaranteeing exact air-volume conservation).
 
 Objects can be placed inside environment builders via `append_object_to_room(...)`
 or added dynamically to any live `EnvironmentScene` via `add_object(...)` /
@@ -23,14 +23,13 @@ from hlrir.envs.geometry import (
     OrientedPrism,
     append_obstacle_to_room,
     append_prism_to_room,
-    rebuild_room_engine,
     rect_inside_polygon_2d,
     sample_free_box_pose,
 )
 from hlrir.envs.materials import make_material
 from hlrir.envs.schema import EnvironmentScene, ObjectSpec, ObstacleSpec, WallTag
 
-# Minimum inter-part and floor clearance in meters (prevents coplanar faces in libroom)
+# Minimum inter-part and floor clearance in meters (prevents coplanar faces)
 PART_GAP_M: float = 0.004
 FLOOR_GAP_M: float = 0.003
 
@@ -780,7 +779,10 @@ def add_object(
         scale=sc,
     )
     if rebuild:
-        rebuild_room_engine(scene.room)
+        scene.room._wall_mapping()
+        scene.room.simulator_state["ism_done"] = False
+        scene.room.simulator_state["rt_done"] = False
+        scene.room.simulator_state["rir_done"] = False
         scene.populate_geometry_acoustics()
     return obj_spec
 
@@ -829,6 +831,9 @@ def populate_objects(
             continue
 
     if added and rebuild:
-        rebuild_room_engine(scene.room)
+        scene.room._wall_mapping()
+        scene.room.simulator_state["ism_done"] = False
+        scene.room.simulator_state["rt_done"] = False
+        scene.room.simulator_state["rir_done"] = False
         scene.populate_geometry_acoustics()
     return added

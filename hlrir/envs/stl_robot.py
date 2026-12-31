@@ -1,10 +1,9 @@
 """General-purpose CAD STL / OBJ / MuJoCo Menagerie MJCF robot mesh loader.
 
 Loads any standalone `.stl` / `.obj` mesh or any MuJoCo Menagerie `.xml` robot
-directory (starting with the bundled Unitree G1 full CAD STLs) using pure NumPy
-and SciPy, preserving the complete CAD triangle mesh for visualization and
-future GPU BVH ray tracing while deriving watertight inward-normal triangle
-meshes compatible with `pyroomacoustics` / `libroom` on CPU.
+directory (starting with the bundled Unitree G1 full CAD STLs) using pure NumPy,
+preserving the complete CAD triangle mesh (393,270 triangles for Unitree G1) for
+native NVIDIA Warp BVH acoustic ray tracing and visualization.
 """
 
 from __future__ import annotations
@@ -14,10 +13,9 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
-from scipy.spatial import ConvexHull
 
 ASSETS_ROBOTS_DIR: Path = Path(__file__).resolve().parent.parent / "assets" / "robots"
 
@@ -25,12 +23,6 @@ ASSETS_ROBOTS_DIR: Path = Path(__file__).resolve().parent.parent / "assets" / "r
 BUILTIN_ROBOT_ASSETS: dict[str, str] = {
     "unitree_g1": "unitree_g1/g1.xml",
 }
-
-ACOUSTIC_MESH_MODES: tuple[str, ...] = (
-    "convex_links",
-    "decimated_stl",
-    "raw_stl",
-)
 
 
 @dataclass(frozen=True)
@@ -87,6 +79,27 @@ class RobotMeshAsset:
             return np.zeros((0, 3, 3), dtype=np.float64)
         return np.vstack([p.triangles for p in self.parts])
 
+    def full_triangles_with_parts(
+        self, *, dtype: Any = np.float32
+    ) -> tuple[np.ndarray, np.ndarray, list[str]]:
+        """Return `(local_triangles (T, 3, 3), part_ids (T,) int32, part_material_hints)`.
+
+        Preserves per-link material hints (`metal`, `black`, `rubber`, etc.) for
+        GPU BVH ray-tracing backends without duplicating vertex copies per room.
+        """
+        if not self.parts:
+            return (
+                np.zeros((0, 3, 3), dtype=dtype),
+                np.zeros((0,), dtype=np.int32),
+                [],
+            )
+        tris = np.vstack([p.triangles for p in self.parts]).astype(dtype, copy=False)
+        part_ids = np.concatenate(
+            [np.full(p.n_triangles, idx, dtype=np.int32) for idx, p in enumerate(self.parts)]
+        )
+        hints = [str(p.material_hint) for p in self.parts]
+        return np.ascontiguousarray(tris), part_ids, hints
+
     def world_triangles(
         self,
         center_xy: tuple[float, float],
@@ -95,6 +108,21 @@ class RobotMeshAsset:
     ) -> np.ndarray:
         """Transform full CAD STL triangles into world coordinates `(T_total, 3, 3)`."""
         return transform_triangles(self.full_triangles_local(), center_xy, yaw_rad, z_offset)
+
+    def world_triangles_with_parts(
+        self,
+        center_xy: tuple[float, float],
+        yaw_rad: float,
+        z_offset: float = 0.003,
+        *,
+        dtype: Any = np.float32,
+    ) -> tuple[np.ndarray, np.ndarray, list[str]]:
+        """Transform full CAD triangles into world coords while preserving per-part material hints."""
+        local_tris, part_ids, hints = self.full_triangles_with_parts(dtype=np.float64)
+        world_tris = transform_triangles(local_tris, center_xy, yaw_rad, z_offset).astype(
+            dtype, copy=False
+        )
+        return np.ascontiguousarray(world_tris), part_ids, hints
 
     def all_vertices_local(self) -> np.ndarray:
         """All local CAD vertices as `(V, 3)` float64."""
@@ -119,40 +147,6 @@ class RobotMeshAsset:
         ctr_xy = 0.5 * (xy_min + xy_max)
         max_r = float(np.max(np.linalg.norm(sub[:, :2] - ctr_xy[None, :], axis=1)))
         return xy_min, xy_max, max_r, ctr_xy
-
-    def build_acoustic_parts(
-        self,
-        *,
-        mode: str = "convex_links",
-        voxel_m: float = 0.055,
-    ) -> list[MeshPart]:
-        """Convert full CAD parts into inward-normal acoustic mesh parts for simulation.
-
-        Modes:
-          - `convex_links` (default): Watertight inward-normal `ConvexHull` per STL
-            link after `voxel_m` vertex subsampling. Fast (~1k-2k total tris) and
-            100% watertight for CPU `libroom`.
-          - `decimated_stl`: Pure-NumPy vertex-clustering decimation at `voxel_m`.
-          - `raw_stl`: Unmodified full CAD STL triangles (oriented inward) — ideal
-            for small custom STLs or the GPU BVH ray-tracing backend.
-        """
-        if mode not in ACOUSTIC_MESH_MODES:
-            raise ValueError(
-                f"Unknown acoustic mesh mode {mode!r}; expected one of {ACOUSTIC_MESH_MODES}"
-            )
-        out: list[MeshPart] = []
-        for part in self.parts:
-            if mode == "raw_stl":
-                tris = _orient_triangles_inward(part.triangles)
-            elif mode == "decimated_stl":
-                tris = _decimate_vertex_cluster(part.triangles, voxel_m=voxel_m)
-                if len(tris) > 0:
-                    tris = _orient_triangles_inward(tris)
-            else:  # convex_links
-                tris = _build_convex_hull_inward(part.triangles, voxel_m=voxel_m)
-            if len(tris) >= 4:
-                out.append(MeshPart(name=part.name, triangles=tris, material_hint=part.material_hint))
-        return out
 
 
 # ---------------------------------------------------------------------------
@@ -316,79 +310,6 @@ def signed_mesh_volume(triangles: np.ndarray) -> float:
     v2 = triangles[:, 2]
     vol6 = float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))))
     return abs(vol6) / 6.0
-
-
-def _orient_triangles_inward(triangles: np.ndarray) -> np.ndarray:
-    """Ensure triangle winding points INWARD into the solid (= air-outward for `libroom`)."""
-    if len(triangles) == 0:
-        return triangles.copy()
-    v0, v1, v2 = triangles[:, 0], triangles[:, 1], triangles[:, 2]
-    # Positive signed volume means outward normals -> reverse to point inward
-    signed_vol6 = float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))))
-    if signed_vol6 > 0.0:
-        return triangles[:, ::-1, :].copy()
-    return triangles.copy()
-
-
-def _decimate_vertex_cluster(triangles: np.ndarray, voxel_m: float = 0.04) -> np.ndarray:
-    """Pure-NumPy vertex-clustering mesh decimation preserving triangle shape."""
-    if len(triangles) == 0:
-        return triangles.copy()
-    v = triangles.reshape(-1, 3)
-    keys = np.round(v / max(float(voxel_m), 1e-4)).astype(np.int64)
-    uniq_keys, inv = np.unique(keys, axis=0, return_inverse=True)
-    new_v = np.zeros((len(uniq_keys), 3), dtype=np.float64)
-    counts = np.bincount(inv)
-    np.add.at(new_v, inv, v)
-    new_v /= counts[:, None]
-    f = inv.reshape(-1, 3)
-    keep = (f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 2] != f[:, 0])
-    f = f[keep]
-    if len(f) == 0:
-        return np.zeros((0, 3, 3), dtype=np.float64)
-    f_sorted = np.sort(f, axis=1)
-    _, uidx = np.unique(f_sorted, axis=0, return_index=True)
-    out = new_v[f[uidx]]
-    areas = 0.5 * np.linalg.norm(np.cross(out[:, 1] - out[:, 0], out[:, 2] - out[:, 0]), axis=1)
-    return out[areas > 1e-7]
-
-
-def _build_convex_hull_inward(triangles: np.ndarray, voxel_m: float = 0.055) -> np.ndarray:
-    """Build a closed, watertight, inward-normal convex hull from a link's CAD vertices."""
-    v = triangles.reshape(-1, 3)
-    if len(v) < 4:
-        return np.zeros((0, 3, 3), dtype=np.float64)
-    keys = np.round(v / max(float(voxel_m), 1e-3)).astype(np.int64)
-    _, idx = np.unique(keys, axis=0, return_index=True)
-    pts = v[idx]
-    if len(pts) < 8:
-        # Fall back to finer subsampling on very small links (ankles/wrists)
-        keys2 = np.round(v / max(0.35 * float(voxel_m), 1e-3)).astype(np.int64)
-        _, idx2 = np.unique(keys2, axis=0, return_index=True)
-        pts = v[idx2]
-    if len(pts) < 4:
-        pts = np.unique(v, axis=0)
-    if len(pts) < 4:
-        return np.zeros((0, 3, 3), dtype=np.float64)
-    try:
-        hull = ConvexHull(pts)
-    except Exception:
-        return np.zeros((0, 3, 3), dtype=np.float64)
-
-    ctr = np.mean(pts[hull.vertices], axis=0)
-    out_tris: list[np.ndarray] = []
-    for simp in hull.simplices:
-        tri = pts[simp]
-        n = np.cross(tri[1] - tri[0], tri[2] - tri[0])
-        if float(np.linalg.norm(n)) < 1e-10:
-            continue
-        # Inward normal must point toward hull interior (`dot(n, tri_ctr - ctr) < 0`)
-        if float(np.dot(n, np.mean(tri, axis=0) - ctr)) > 0.0:
-            tri = tri[::-1]
-        out_tris.append(tri)
-    if not out_tris:
-        return np.zeros((0, 3, 3), dtype=np.float64)
-    return np.asarray(out_tris, dtype=np.float64)
 
 
 # ---------------------------------------------------------------------------

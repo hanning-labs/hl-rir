@@ -17,8 +17,8 @@ Covers four major architectural and acoustic regimes:
    10. urban_street_canyon   — Urban street / loading dock with facades, canopy & parked truck
 
 All internal 3D obstacles use closed 6-face `OrientedBox` solids with inward
-(= air-outward) normals per `libroom` physics, dynamic volume/RT60-calibrated
-ray tracing (`configure_room_ray_tracing`), flat 16 kHz high-frequency material
+(= air-outward) normals, dynamic volume/RT60-calibrated
+Warp ray tracing (`populate_rt_args`), flat 16 kHz high-frequency material
 clamping, and true anechoic sky (`alpha=1.0`).
 """
 
@@ -29,14 +29,13 @@ from typing import Callable
 import numpy as np
 import pyroomacoustics as pra
 
+from hlrir.sim.config import populate_rt_args
 from hlrir.envs.geometry import (
     OrientedBox,
     append_obstacle_to_room,
     build_extruded_room,
-    configure_room_ray_tracing,
     ensure_ccw,
     polygon_is_convex,
-    rebuild_room_engine,
     rect_inside_polygon_2d,
 )
 from hlrir.envs.materials import RoleMaterials, make_material
@@ -252,16 +251,15 @@ def _finalize_scene(
 ) -> EnvironmentScene:
     poly = ensure_ccw(footprint_xy)
     spans = poly.max(axis=0) - poly.min(axis=0)
-    # Configure dynamic ray tracing AFTER all obstacles are added (exact air volume & RT60!)
-    configure_room_ray_tracing(
+    # Configure dynamic Warp ray tracing AFTER all obstacles are added (exact air volume & RT60)
+    populate_rt_args(
         room,
         is_semi_outdoor=env_info.is_semi_outdoor,
         is_robot=False,
         min_room_span=float(min(spans[0], spans[1], height)),
         energy_thres=1e-6,
     )
-    if obstacles:
-        rebuild_room_engine(room)
+    room._wall_mapping()
     xmin, ymin = poly.min(axis=0)
     xmax, ymax = poly.max(axis=0)
     spec = SceneSpec(

@@ -16,12 +16,13 @@ import sys
 import time
 import traceback
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from typing import Sequence
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from typing import Any, Sequence
 
 import numpy as np
 import pyroomacoustics as pra
 
+from hlrir.sim import DEVICES, SimConfig, resolve_device
 from hlrir.envs import (
     ALL_ENVS,
     CENTER_FREQS,
@@ -80,31 +81,140 @@ def process_rir(
     return process_mono_rir(raw_rir, fs, t_min_s=t_min_s)
 
 
-def generate_synth_task(task):
-    """One mono RIR task: (rid, env_type, idx, fs, out_dir, base_seed) -> manifest row."""
-    rid, env_type, idx, fs, out_dir, base_seed = task
-    seed_used = int(base_seed) + int(ENV_OFFSETS[env_type]) + int(idx)
+def add_sim_args(parser: argparse.ArgumentParser, *, ray_flag_conflict: bool = False) -> None:
+    """Attach shared NVIDIA Warp simulation flags to a CLI parser."""
+    parser.add_argument(
+        "--device",
+        choices=list(DEVICES),
+        default="auto",
+        help=(
+            "Compute device for NVIDIA Warp BVH simulation: 'auto' (default: "
+            "uses CUDA GPU if available, otherwise CPU), 'cpu', or 'cuda'."
+        ),
+    )
+    ray_flags = ("--rt-n-rays", "--rt_n_rays") if ray_flag_conflict else ("--n-rays", "--n_rays", "--rt-n-rays", "--rt_n_rays")
+    parser.add_argument(
+        *ray_flags,
+        dest="sim_n_rays",
+        type=int,
+        default=None,
+        help="Optional acoustic ray count override (e.g. 100000 on RTX 3090)",
+    )
+    parser.add_argument(
+        "--receiver-radius",
+        "--receiver_radius",
+        dest="sim_receiver_radius",
+        type=float,
+        default=None,
+        help="Optional receiver sphere radius override in meters (e.g. 0.05 on GPU)",
+    )
+    parser.add_argument(
+        "--directivity-mode",
+        "--directivity_mode",
+        dest="directivity_mode",
+        choices=["analytic", "fibonacci"],
+        default="analytic",
+        help=(
+            "Directional mic mode: 'analytic' (exact continuous CardioidFamily, "
+            "64x less RAM, default) or 'fibonacci' (64-dir grid)."
+        ),
+    )
 
+
+def sim_config_from_args(args: argparse.Namespace) -> SimConfig | None:
+    """Build a `SimConfig` from parsed CLI args (or None if defaults only)."""
+    n_rays = getattr(args, "sim_n_rays", None)
+    r_recv = getattr(args, "sim_receiver_radius", None)
+    dir_mode = getattr(args, "directivity_mode", "analytic")
+    if n_rays is None and r_recv is None and dir_mode == "analytic":
+        return None
+    return SimConfig(
+        n_rays=n_rays,
+        receiver_radius=r_recv,
+        directivity_mode=dir_mode,
+    )
+
+
+def _compact_sim_meta(extra: dict[str, Any]) -> dict[str, Any] | None:
+    sim = extra.get("sim")
+    if not isinstance(sim, dict):
+        return None
+    timings = sim.get("timings") or {}
+    return {
+        "device": sim.get("device"),
+        "n_cad_triangles": int(sim.get("n_cad_triangles", 0)),
+        "n_rays": int(sim.get("n_rays", 0)),
+        "receiver_radius_m": round(float(sim.get("receiver_radius_m", 0.0)), 4),
+        "directivity_mode": sim.get("directivity_mode"),
+        "ism_ms": round(float(timings.get("ism_ms", 0.0)), 2),
+        "ray_trace_ms": round(float(timings.get("ray_trace_ms", 0.0)), 2),
+    }
+
+
+def _unpack_synth_task(task) -> tuple[str, str, int, int, str, int, str, SimConfig | None]:
+    if len(task) == 8:
+        rid, env_type, idx, fs, out_dir, base_seed, device, sim_cfg = task
+    elif len(task) == 7:
+        rid, env_type, idx, fs, out_dir, base_seed, device = task
+        sim_cfg = None
+    else:
+        rid, env_type, idx, fs, out_dir, base_seed = task
+        device = "auto"
+        sim_cfg = None
+    return rid, env_type, int(idx), int(fs), str(out_dir), int(base_seed), str(device), sim_cfg
+
+
+def _build_and_trace_synth(task) -> dict[str, Any]:
+    rid, env_type, idx, fs, out_dir, base_seed, device, sim_cfg = _unpack_synth_task(task)
+    seed_used = int(base_seed) + int(ENV_OFFSETS[env_type]) + int(idx)
     scene = build_scene(
         env_type,
         seed=seed_used,
         fs=fs,
         robot=False,
         compute_rir=True,
+        device=device,
+        sim_config=sim_cfg,
     )
     room = scene.room
     spec = scene.spec
-    room_dim = spec.room_dim
-    mic_pos = spec.mic_array.positions[0].tolist()
-    event_src = list(spec.sources[0].position)
-    noise_src = list(spec.sources[1].position)
+    return {
+        "rid": rid,
+        "env_type": env_type,
+        "idx": idx,
+        "fs": fs,
+        "out_dir": out_dir,
+        "seed_used": seed_used,
+        "room_dim": list(spec.room_dim),
+        "footprint_xy": np.array(spec.footprint_xy, dtype=np.float32),
+        "category": spec.category,
+        "materials_used": dict(spec.materials_used),
+        "is_convex": bool(spec.is_convex),
+        "n_obstacles": len(spec.obstacles),
+        "mic_pos": spec.mic_array.positions[0].tolist(),
+        "event_src": list(spec.sources[0].position),
+        "noise_src": list(spec.sources[1].position),
+        "t_event_s": scene.min_propagation_time_s(0),
+        "t_noise_s": scene.min_propagation_time_s(1),
+        "raw_event": np.array(room.rir[0][0], dtype=np.float64, copy=True),
+        "raw_noise": np.array(room.rir[0][1], dtype=np.float64, copy=True),
+        "rt60": float(spec.acoustics.rt60_s or 0.0),
+        "sim_meta": _compact_sim_meta(spec.extra),
+    }
 
-    t_event_s = scene.min_propagation_time_s(0)
-    t_noise_s = scene.min_propagation_time_s(1)
-    event_rir, event_drr_db = process_rir(room.rir[0][0], fs, t_min_s=t_event_s)
-    noise_rir, noise_drr_db = process_rir(room.rir[0][1], fs, t_min_s=t_noise_s)
 
-    rt60 = float(spec.acoustics.rt60_s or 0.0)
+def _finalize_synth_outputs(traced: dict[str, Any]) -> dict[str, Any]:
+    env_type = traced["env_type"]
+    idx = traced["idx"]
+    fs = traced["fs"]
+    out_dir = traced["out_dir"]
+    room_dim = traced["room_dim"]
+    mic_pos = traced["mic_pos"]
+    event_src = traced["event_src"]
+    noise_src = traced["noise_src"]
+
+    event_rir, event_drr_db = process_rir(traced["raw_event"], fs, t_min_s=traced["t_event_s"])
+    noise_rir, noise_drr_db = process_rir(traced["raw_noise"], fs, t_min_s=traced["t_noise_s"])
 
     wav_rel = os.path.join("wav", env_type, f"{env_type}_{idx:05d}.wav")
     wav_path = os.path.join(out_dir, wav_rel)
@@ -120,7 +230,7 @@ def generate_synth_task(task):
             npz_path,
             noise_rir=noise_rir,
             room_dim=np.array(room_dim, dtype=np.float32),
-            footprint_xy=np.array(spec.footprint_xy, dtype=np.float32),
+            footprint_xy=traced["footprint_xy"],
             mic_pos=np.array(mic_pos, dtype=np.float32),
             event_src=np.array(event_src, dtype=np.float32),
             noise_src=np.array(noise_src, dtype=np.float32),
@@ -148,33 +258,41 @@ def generate_synth_task(task):
         }
 
     event_dist = float(np.linalg.norm(np.array(mic_pos) - np.array(event_src)))
-    return {
+    row = {
         "id": f"{env_type}_{idx:05d}",
         "design_version": SYNTH_DESIGN_VERSION,
         "env": env_type,
-        "category": spec.category,
+        "category": traced["category"],
         "wav": wav_rel,
         "npz": npz_rel_out,
         "fs": fs,
-        "materials": spec.materials_used,
+        "materials": traced["materials_used"],
         "length_m": round(room_dim[0], 2),
         "width_m": round(room_dim[1], 2),
         "height_m": round(room_dim[2], 2),
-        "is_convex": bool(spec.is_convex),
-        "n_obstacles": len(spec.obstacles),
+        "is_convex": traced["is_convex"],
+        "n_obstacles": traced["n_obstacles"],
         "mic_pos": [round(float(v), 3) for v in mic_pos],
         "event_src": [round(float(v), 3) for v in event_src],
         "noise_src": [round(float(v), 3) for v in noise_src],
         "event_doa": _mono_doa_dict(ev_doa),
         "noise_doa": _mono_doa_dict(nz_doa),
         "event_dist_m": round(event_dist, 2),
-        "rt60_s": round(rt60, 3),
+        "rt60_s": round(traced["rt60"], 3),
         "event_drr_db": round(event_drr_db, 2),
         "noise_drr_db": round(noise_drr_db, 2),
         "n_samples": len(event_rir),
         "duration_s": round(len(event_rir) / fs, 3),
-        "seed": seed_used,
+        "seed": traced["seed_used"],
     }
+    if traced["sim_meta"] is not None:
+        row["sim"] = traced["sim_meta"]
+    return row
+
+
+def generate_synth_task(task):
+    """One mono RIR task: (rid, env_type, idx, fs, out_dir, base_seed[, backend[, be_cfg]]) -> manifest row."""
+    return _finalize_synth_outputs(_build_and_trace_synth(task))
 
 
 def _synth_task_wrapper(task):
@@ -334,6 +452,7 @@ def add_synth_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     parser.add_argument("--seed", type=int, default=2026)
+    add_sim_args(parser)
 
 
 def run_synth(args: argparse.Namespace, parser: argparse.ArgumentParser | None = None) -> None:
@@ -369,6 +488,10 @@ def run_synth(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
 
     _check_synth_design_version(args.out_dir)
 
+    device_req = getattr(args, "device", "auto")
+    resolved_device = resolve_device(device_req)
+    sim_cfg = sim_config_from_args(args)
+
     tasks = []
     skipped = 0
     for env_type, count in counts.items():
@@ -385,12 +508,17 @@ def run_synth(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
             if wav_ok and npz_ok:
                 skipped += 1
                 continue
-            tasks.append((rid, env_type, idx, args.fs, args.out_dir, args.seed))
+            tasks.append(
+                (rid, env_type, idx, args.fs, args.out_dir, args.seed, resolved_device, sim_cfg)
+            )
 
     total = sum(counts.values())
+    use_gpu_pipeline = resolved_device.startswith("cuda") or args.workers <= 1
     print(
-        f"[start] pra {pra.__version__} design v{SYNTH_DESIGN_VERSION} | total={total} "
-        f"to_generate={len(tasks)} already_present={skipped} workers={args.workers} "
+        f"[start] warp device={resolved_device} "
+        f"pipeline={'single_ctx_threaded_io' if use_gpu_pipeline else f'mp({args.workers})'} "
+        f"design v{SYNTH_DESIGN_VERSION} | total={total} "
+        f"to_generate={len(tasks)} already_present={skipped} "
         f"fs={args.fs} seed={args.seed} envs={len(counts)}"
     )
 
@@ -399,27 +527,64 @@ def run_synth(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
     failures = []
     done = 0
     t0 = time.time()
-    with open(manifest_path, "a") as mf, ProcessPoolExecutor(max_workers=args.workers) as ex:
-        futures = {ex.submit(_synth_task_wrapper, t): t for t in tasks}
-        for fut in as_completed(futures):
-            row, err = fut.result()
-            done += 1
-            if row is None:
-                t = futures[fut]
-                failures.append((t[0], err))
-                print(f"[fail] {t[0]}: {err.splitlines()[0]}", file=sys.stderr)
-            else:
-                mf.write(json.dumps(row) + "\n")
-                new_rows.append(row)
-            if done % 25 == 0 or done == len(tasks):
-                elapsed = time.time() - t0
-                rate = done / max(elapsed, 1e-9)
-                eta = (len(tasks) - done) / max(rate, 1e-9)
-                print(
-                    f"[progress] {done}/{len(tasks)} done, {len(failures)} failures, "
-                    f"{rate:.2f} RIR/s, ETA {eta / 60:.1f} min",
-                    flush=True,
-                )
+
+    def _record(rid_name: str, row: dict | None, err: str | None, mf_handle) -> None:
+        nonlocal done
+        done += 1
+        if row is None:
+            failures.append((rid_name, err))
+            print(f"[fail] {rid_name}: {str(err).splitlines()[0]}", file=sys.stderr)
+        else:
+            mf_handle.write(json.dumps(row) + "\n")
+            new_rows.append(row)
+        if done % 25 == 0 or done == len(tasks):
+            elapsed = time.time() - t0
+            rate = done / max(elapsed, 1e-9)
+            eta = (len(tasks) - done) / max(rate, 1e-9)
+            print(
+                f"[progress] {done}/{len(tasks)} done, {len(failures)} failures, "
+                f"{rate:.2f} RIR/s, ETA {eta / 60:.1f} min",
+                flush=True,
+            )
+
+    def _finalize_wrapped(traced_obj):
+        try:
+            return _finalize_synth_outputs(traced_obj), None
+        except Exception as e:  # noqa: BLE001
+            return None, f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}"
+
+    with open(manifest_path, "a") as mf:
+        if use_gpu_pipeline:
+            # Single CUDA / Warp context on main thread + background thread pool for DSP & disk I/O
+            io_workers = min(4, max(1, os.cpu_count() or 2))
+            max_in_flight = io_workers * 2
+            in_flight: list[tuple[str, Any]] = []
+            with ThreadPoolExecutor(max_workers=io_workers) as io_ex:
+                for t in tasks:
+                    try:
+                        traced = _build_and_trace_synth(t)
+                        fut = io_ex.submit(_finalize_wrapped, traced)
+                        in_flight.append((t[0], fut))
+                    except Exception as e:  # noqa: BLE001
+                        _record(
+                            t[0],
+                            None,
+                            f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}",
+                            mf,
+                        )
+                    while len(in_flight) >= max_in_flight:
+                        rid_done, fut_done = in_flight.pop(0)
+                        row, err = fut_done.result()
+                        _record(rid_done, row, err, mf)
+                for rid_done, fut_done in in_flight:
+                    row, err = fut_done.result()
+                    _record(rid_done, row, err, mf)
+        else:
+            with ProcessPoolExecutor(max_workers=args.workers) as ex:
+                futures = {ex.submit(_synth_task_wrapper, t): t for t in tasks}
+                for fut in as_completed(futures):
+                    row, err = fut.result()
+                    _record(futures[fut][0], row, err, mf)
         mf.flush()
         os.fsync(mf.fileno())
 
@@ -508,9 +673,15 @@ def parse_n_mics_spec(spec: str | int | Sequence[int] | None) -> tuple[int, ...]
     return tuple(vals)
 
 
-def generate_robot_task(task):
-    """One robot-room task -> manifest row (supports 6..10-element task tuples)."""
-    if len(task) == 10:
+def _unpack_robot_task(task):
+    """Unpack 6..12-element robot task tuples cleanly (backward compatible)."""
+    device = "auto"
+    sim_cfg = None
+    if len(task) == 12:
+        rid, idx, fs, out_dir, base_seed, envs, form_factors, n_mics_choices, n_events, layout, device, sim_cfg = task
+    elif len(task) == 11:
+        rid, idx, fs, out_dir, base_seed, envs, form_factors, n_mics_choices, n_events, layout, device = task
+    elif len(task) == 10:
         rid, idx, fs, out_dir, base_seed, envs, form_factors, n_mics_choices, n_events, layout = task
     elif len(task) == 9:
         rid, idx, fs, out_dir, base_seed, envs, form_factors, n_mics_choices, n_events = task
@@ -530,7 +701,17 @@ def generate_robot_task(task):
         n_mics_choices = None
         n_events = 1
         layout = None
-    n_events = int(n_events)
+    return (
+        rid, int(idx), int(fs), str(out_dir), int(base_seed),
+        envs, form_factors, n_mics_choices, int(n_events), layout, str(device), sim_cfg,
+    )
+
+
+def _build_and_trace_robot(task) -> dict[str, Any]:
+    (
+        rid, idx, fs, out_dir, base_seed,
+        envs, form_factors, n_mics_choices, n_events, layout, device, sim_cfg,
+    ) = _unpack_robot_task(task)
     if n_events < 1:
         raise ValueError(f"n_events must be >= 1, got {n_events}")
     seed_used = int(base_seed) + int(idx)
@@ -557,6 +738,8 @@ def generate_robot_task(task):
         form_factor=form_factor,
         n_events=n_events,
         compute_rir=True,
+        device=device,
+        sim_config=sim_cfg,
         rng=rng,
     )
     room = scene.room
@@ -564,40 +747,90 @@ def generate_robot_task(task):
     mic_arr = spec.mic_array
     assert mic_arr is not None
 
-    mic_coords = np.asarray(mic_arr.positions, dtype=float)
-    yaw_rad = float(mic_arr.yaw_rad or 0.0)
-    mic_centroid = (
-        list(mic_arr.centroid)
-        if mic_arr.centroid is not None
-        else np.mean(mic_coords, axis=0).tolist()
-    )
-    z_aperture_m = (
-        float(mic_arr.z_aperture_m)
-        if mic_arr.z_aperture_m is not None
-        else float(np.max(mic_coords[:, 2]) - np.min(mic_coords[:, 2]))
-    )
-
     event_specs = [s for s in spec.sources if s.role == "event"]
     noise_specs = [s for s in spec.sources if s.role == "noise"]
     ego_specs = [s for s in spec.sources if s.role == "ego"]
-
-    event_srcs = [list(s.position) for s in event_specs]
-    event_src = event_srcs[0]
-    noise_spec = noise_specs[0]
-    noise_src = list(noise_spec.position)
-    ego_indices = [s.index for s in ego_specs]
-    ego_labels = [s.label for s in ego_specs]
-    ego_src = list(ego_specs[0].position) if ego_specs else [0.0, 0.0, 0.0]
-
     filter_spec = sample_housing_filter(n_mics, fs, rng, preset=mic_arr.housing_filter)
-    c_speed = float(room.c)
-    ap_m = mic_arr.aperture_m
+
+    return {
+        "rid": rid,
+        "fs": fs,
+        "out_dir": out_dir,
+        "seed_used": seed_used,
+        "env": env,
+        "form_factor": form_factor,
+        "n_mics": n_mics,
+        "category": spec.category,
+        "materials_used": dict(spec.materials_used),
+        "room_dim": list(spec.room_dim),
+        "footprint_xy": np.array(spec.footprint_xy, dtype=np.float32),
+        "is_convex": bool(spec.is_convex),
+        "n_obstacles": len(spec.obstacles),
+        "rt60": float(spec.acoustics.rt60_s or 0.0),
+        "c_speed": float(room.c),
+        "mic_coords": np.asarray(mic_arr.positions, dtype=float).copy(),
+        "yaw_rad": float(mic_arr.yaw_rad or 0.0),
+        "mic_centroid": (
+            list(mic_arr.centroid)
+            if mic_arr.centroid is not None
+            else np.mean(mic_arr.positions, axis=0).tolist()
+        ),
+        "z_aperture_m": (
+            float(mic_arr.z_aperture_m)
+            if mic_arr.z_aperture_m is not None
+            else float(np.max(mic_arr.positions[:, 2]) - np.min(mic_arr.positions[:, 2]))
+        ),
+        "aperture_m": mic_arr.aperture_m,
+        "layout": mic_arr.layout,
+        "housing_filter": mic_arr.housing_filter,
+        "filter_spec": filter_spec,
+        "robot_center": list(mic_arr.robot_center_xy or (0.0, 0.0)),
+        "chassis_lwh": mic_arr.chassis_lwh,
+        "chassis_z_clearance": mic_arr.chassis_z_clearance,
+        "turret_w": mic_arr.turret_w,
+        "turret_h": mic_arr.turret_h,
+        "ring_radius": mic_arr.ring_radius,
+        "event_srcs": [list(s.position) for s in event_specs],
+        "noise_src": list(noise_specs[0].position),
+        "ego_labels": [s.label for s in ego_specs],
+        "ego_src": list(ego_specs[0].position) if ego_specs else [0.0, 0.0, 0.0],
+        "raw_events": [
+            ([np.array(room.rir[m][ev_s.index], dtype=np.float64, copy=True) for m in range(n_mics)], scene.min_propagation_time_s(ev_s.index))
+            for ev_s in event_specs
+        ],
+        "raw_noise": (
+            [np.array(room.rir[m][noise_specs[0].index], dtype=np.float64, copy=True) for m in range(n_mics)],
+            scene.min_propagation_time_s(noise_specs[0].index),
+        ),
+        "raw_egos": [
+            ([np.array(room.rir[m][eg_s.index], dtype=np.float64, copy=True) for m in range(n_mics)], scene.min_propagation_time_s(eg_s.index))
+            for eg_s in ego_specs
+        ],
+        "sim_meta": _compact_sim_meta(spec.extra),
+    }
+
+
+def _finalize_robot_outputs(traced: dict[str, Any]) -> dict[str, Any]:
+    rid = traced["rid"]
+    fs = traced["fs"]
+    out_dir = traced["out_dir"]
+    n_mics = traced["n_mics"]
+    mic_coords = traced["mic_coords"]
+    yaw_rad = traced["yaw_rad"]
+    mic_centroid = traced["mic_centroid"]
+    z_aperture_m = traced["z_aperture_m"]
+    filter_spec = traced["filter_spec"]
+    c_speed = traced["c_speed"]
+    ap_m = traced["aperture_m"]
+    event_srcs = traced["event_srcs"]
+    event_src = event_srcs[0]
+    noise_src = traced["noise_src"]
+    ego_labels = traced["ego_labels"]
+    ego_src = traced["ego_src"]
 
     # Process every event source through the shared per-robot housing filter
     event_processed: list[np.ndarray] = []
-    for ev_s in event_specs:
-        ev_raw = [room.rir[m][ev_s.index] for m in range(n_mics)]
-        t_ev = scene.min_propagation_time_s(ev_s.index)
+    for ev_raw, t_ev in traced["raw_events"]:
         event_processed.append(
             process_n_ch_rir(
                 ev_raw, fs, apply_cavity=True, cavity_spec=filter_spec,
@@ -607,8 +840,7 @@ def generate_robot_task(task):
     event_rir = event_processed[0]
     event_rir_lengths = [int(r.shape[1]) for r in event_processed]
 
-    noise_raw = [room.rir[m][noise_spec.index] for m in range(n_mics)]
-    t_nz = scene.min_propagation_time_s(noise_spec.index)
+    noise_raw, t_nz = traced["raw_noise"]
     noise_rir = process_n_ch_rir(
         noise_raw, fs, apply_cavity=True, cavity_spec=filter_spec,
         aperture_m=ap_m, c=c_speed, t_min_s=t_nz,
@@ -616,9 +848,7 @@ def generate_robot_task(task):
 
     # Process each ego source individually & sum coherently into legacy `ego_rir (N, L)`
     ego_processed: list[np.ndarray] = []
-    for e_idx in ego_indices:
-        e_raw = [room.rir[m][e_idx] for m in range(n_mics)]
-        t_eg = scene.min_propagation_time_s(e_idx)
+    for e_raw, t_eg in traced["raw_egos"]:
         ego_processed.append(
             process_n_ch_rir(
                 e_raw, fs, apply_cavity=True, cavity_spec=filter_spec,
@@ -659,9 +889,8 @@ def generate_robot_task(task):
         [[d["azimuth_rad"], d["elevation_rad"]] for d in event_doas_raw], dtype=np.float32
     )
 
-    rt60 = float(spec.acoustics.rt60_s or 0.0)
-    room_dim = spec.room_dim
-    robot_center = list(mic_arr.robot_center_xy or (0.0, 0.0))
+    room_dim = traced["room_dim"]
+    robot_center = traced["robot_center"]
 
     npz_rel = os.path.join("npz", f"{rid}.npz")
     npz_payload = {
@@ -669,7 +898,7 @@ def generate_robot_task(task):
         "noise_rir": noise_rir,
         "ego_rir": ego_rir,
         "room_dim": np.array(room_dim, dtype=np.float32),
-        "footprint_xy": np.array(spec.footprint_xy, dtype=np.float32),
+        "footprint_xy": traced["footprint_xy"],
         "mic_coords": np.array(mic_coords, dtype=np.float32),
         "mic_centroid": np.array(mic_centroid, dtype=np.float32),
         "z_aperture_m": np.float32(z_aperture_m),
@@ -691,8 +920,8 @@ def generate_robot_task(task):
             [ego_doa_raw["azimuth_rad"], ego_doa_raw["elevation_rad"]], dtype=np.float32
         ),
         "robot_center": np.array(robot_center, dtype=np.float32),
-        "array_layout": np.array(mic_arr.layout),
-        "form_factor": np.array(form_factor),
+        "array_layout": np.array(traced["layout"]),
+        "form_factor": np.array(traced["form_factor"]),
         "ego_labels": np.array(ego_labels),
     }
     if len(event_processed) > 1:
@@ -711,38 +940,38 @@ def generate_robot_task(task):
         return round(float(np.min(d)), 2), round(float(np.median(d)), 2)
 
     ev_dmin, ev_dmed = dist(event_src)
-    return {
+    row = {
         "id": rid,
         "generator": GENERATOR_TAG,
         "design_version": ROBOT_DESIGN_VERSION,
-        "env": env,
-        "category": spec.category,
-        "form_factor": form_factor,
-        "housing_filter": mic_arr.housing_filter,
+        "env": traced["env"],
+        "category": traced["category"],
+        "form_factor": traced["form_factor"],
+        "housing_filter": traced["housing_filter"],
         "ego_labels": ego_labels,
         "npz": npz_rel,
         "fs": fs,
         "n_mics": n_mics,
-        "n_events": len(event_specs),
-        "array_layout": mic_arr.layout,
+        "n_events": len(event_srcs),
+        "array_layout": traced["layout"],
         "z_aperture_m": round(z_aperture_m, 4),
         "mic_centroid": [round(float(v), 4) for v in mic_centroid],
-        "chassis_lwh": [round(float(v), 3) for v in (mic_arr.chassis_lwh or (0.0, 0.0, 0.0))],
+        "chassis_lwh": [round(float(v), 3) for v in (traced["chassis_lwh"] or (0.0, 0.0, 0.0))],
         "chassis_z_clearance": (
-            round(float(mic_arr.chassis_z_clearance), 3)
-            if mic_arr.chassis_z_clearance is not None
+            round(float(traced["chassis_z_clearance"]), 3)
+            if traced["chassis_z_clearance"] is not None
             else None
         ),
-        "turret_w": round(float(mic_arr.turret_w), 3) if mic_arr.turret_w is not None else None,
-        "turret_h": round(float(mic_arr.turret_h), 3) if mic_arr.turret_h is not None else None,
+        "turret_w": round(float(traced["turret_w"]), 3) if traced["turret_w"] is not None else None,
+        "turret_h": round(float(traced["turret_h"]), 3) if traced["turret_h"] is not None else None,
         "ring_radius": (
-            round(float(mic_arr.ring_radius), 3) if mic_arr.ring_radius is not None else None
+            round(float(traced["ring_radius"]), 3) if traced["ring_radius"] is not None else None
         ),
         "yaw_deg": round(float(np.degrees(yaw_rad)), 1),
-        "materials": spec.materials_used,
+        "materials": traced["materials_used"],
         "room_dim": [round(float(v), 2) for v in room_dim],
-        "is_convex": bool(spec.is_convex),
-        "n_obstacles": len(spec.obstacles),
+        "is_convex": traced["is_convex"],
+        "n_obstacles": traced["n_obstacles"],
         "mic_coords": [[round(float(v), 3) for v in m] for m in mic_coords],
         "robot_center": [round(float(v), 3) for v in robot_center],
         "event_src": [round(float(v), 3) for v in event_src],
@@ -753,15 +982,23 @@ def generate_robot_task(task):
         "event_doas": [_doa_dict(pos) for pos in event_srcs],
         "noise_doa": _doa_dict(noise_src),
         "event_dist_m": {"min": ev_dmin, "median": ev_dmed},
-        "rt60_s": round(rt60, 3),
+        "rt60_s": round(traced["rt60"], 3),
         "rir_lengths": {
             "event": int(event_rir.shape[1]),
             "events": event_rir_lengths,
             "noise": int(noise_rir.shape[1]),
             "ego": int(ego_rir.shape[1]),
         },
-        "seed": seed_used,
+        "seed": traced["seed_used"],
     }
+    if traced["sim_meta"] is not None:
+        row["sim"] = traced["sim_meta"]
+    return row
+
+
+def generate_robot_task(task):
+    """One robot-room task -> manifest row (supports 6..12-element task tuples)."""
+    return _finalize_robot_outputs(_build_and_trace_robot(task))
 
 
 def _robot_task_wrapper(task):
@@ -826,19 +1063,20 @@ def write_robot_readme(rows, out_dir, seed, fs):
         if el_degs
         else "n/a"
     )
+    devices_used = Counter(
+        (r.get("sim") or {}).get("device", "cpu") for r in rows
+    )
+    device_str = ", ".join(f"{k}: {v}" for k, v in sorted(devices_used.items()))
     lines = [
         f"# Robot mic-array RIR bank (`{GENERATOR_TAG}`)",
         "",
         f"- **Generated**: {time.strftime('%Y-%m-%d %H:%M', time.localtime())} "
         "(rewritten from full manifest on every run)",
         "- **Generator**: `hl-rir gen-robot` (`hlrir.banks`) via `hlrir.envs` "
-        "(realistic architectural environments; rotated oriented-box chassis/turret "
-        "with inward air-outward normals, raised underbody clearance for open-air ego "
-        "radiation, shared per-robot cavity/mesh filter bank, geometric onset alignment "
+        "(realistic architectural environments; full CAD STL robot mesh, "
+        "shared per-robot cavity/mesh filter bank, geometric onset alignment "
         "preserving full `fdl2` pre-ringing).",
-        f"- **pyroomacoustics**: {pra.__version__} (polygonal `libroom.Room` hybrid "
-        "ISM + ray tracing: both ISM visibility/reflections and RT scattering see "
-        "oriented room obstacles, robot chassis, and turret).",
+        f"- **Warp device(s)**: {device_str}",
         f"- **fs**: {fs} Hz | **base seed**: {seed} (per-room seed = seed + idx)",
         f"- **Rooms**: {len(rows)}",
         "",
@@ -962,6 +1200,7 @@ def add_robot_args(parser: argparse.ArgumentParser) -> None:
         default=0,
         help="First room id index for disjoint multi-batch runs",
     )
+    add_sim_args(parser)
 
 
 def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None = None) -> None:
@@ -1000,6 +1239,10 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
     _check_robot_design_version(args.out_dir)
     os.makedirs(os.path.join(args.out_dir, "npz"), exist_ok=True)
 
+    device_req = getattr(args, "device", "auto")
+    resolved_device = resolve_device(device_req)
+    sim_cfg = sim_config_from_args(args)
+
     tasks = []
     skipped = 0
     for idx in range(args.idx_start, args.idx_start + args.rooms):
@@ -1010,6 +1253,7 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
         tasks.append((
             rid, idx, args.fs, args.out_dir, args.seed,
             envs, form_factors, n_mics_choices, n_events, layout,
+            resolved_device, sim_cfg,
         ))
 
     n_mics_desc = (
@@ -1017,9 +1261,12 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
         if n_mics_choices is not None
         else "per_form_factor_default"
     )
+    use_gpu_pipeline = resolved_device.startswith("cuda") or args.workers <= 1
     print(
-        f"[start] pra {pra.__version__} generator {GENERATOR_TAG} | rooms={args.rooms} "
-        f"to_generate={len(tasks)} already_present={skipped} workers={args.workers} "
+        f"[start] warp device={resolved_device} "
+        f"pipeline={'single_ctx_threaded_io' if use_gpu_pipeline else f'mp({args.workers})'} "
+        f"generator {GENERATOR_TAG} | rooms={args.rooms} "
+        f"to_generate={len(tasks)} already_present={skipped} "
         f"fs={args.fs} seed={args.seed} envs={len(envs)} n_mics={n_mics_desc} "
         f"n_events={n_events}" + (f" layout={layout}" if layout else "")
     )
@@ -1028,25 +1275,62 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
     done = 0
     failures = []
     t0 = time.time()
-    with open(manifest_path, "a") as mf, ProcessPoolExecutor(max_workers=args.workers) as ex:
-        futures = {ex.submit(_robot_task_wrapper, t): t for t in tasks}
-        for fut in as_completed(futures):
-            row, err = fut.result()
-            done += 1
-            if row is None:
-                t = futures[fut]
-                failures.append((t[0], err))
-                print(f"[fail] {t[0]}: {err.splitlines()[0]}", file=sys.stderr)
-            else:
-                mf.write(json.dumps(row) + "\n")
-            if done % 10 == 0 or done == len(tasks):
-                elapsed = time.time() - t0
-                rate = done / max(elapsed, 1e-9)
-                print(
-                    f"[progress] {done}/{len(tasks)} done, {len(failures)} failures, "
-                    f"{rate:.2f} rooms/s",
-                    flush=True,
-                )
+
+    def _record_robot(rid_name: str, row: dict | None, err: str | None, mf_handle) -> None:
+        nonlocal done
+        done += 1
+        if row is None:
+            failures.append((rid_name, err))
+            print(f"[fail] {rid_name}: {str(err).splitlines()[0]}", file=sys.stderr)
+        else:
+            mf_handle.write(json.dumps(row) + "\n")
+        if done % 10 == 0 or done == len(tasks):
+            elapsed = time.time() - t0
+            rate = done / max(elapsed, 1e-9)
+            print(
+                f"[progress] {done}/{len(tasks)} done, {len(failures)} failures, "
+                f"{rate:.2f} rooms/s",
+                flush=True,
+            )
+
+    def _finalize_robot_wrapped(traced_obj):
+        try:
+            return _finalize_robot_outputs(traced_obj), None
+        except Exception as e:  # noqa: BLE001
+            return None, f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}"
+
+    with open(manifest_path, "a") as mf:
+        if use_gpu_pipeline:
+            # Single RTX 3090 CUDA / Warp context owning cached 393k G1 BVH + background DSP/NPZ threads
+            io_workers = min(4, max(1, os.cpu_count() or 2))
+            max_in_flight = io_workers * 2
+            in_flight: list[tuple[str, Any]] = []
+            with ThreadPoolExecutor(max_workers=io_workers) as io_ex:
+                for t in tasks:
+                    try:
+                        traced = _build_and_trace_robot(t)
+                        fut = io_ex.submit(_finalize_robot_wrapped, traced)
+                        in_flight.append((t[0], fut))
+                    except Exception as e:  # noqa: BLE001
+                        _record_robot(
+                            t[0],
+                            None,
+                            f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}",
+                            mf,
+                        )
+                    while len(in_flight) >= max_in_flight:
+                        rid_done, fut_done = in_flight.pop(0)
+                        row, err = fut_done.result()
+                        _record_robot(rid_done, row, err, mf)
+                for rid_done, fut_done in in_flight:
+                    row, err = fut_done.result()
+                    _record_robot(rid_done, row, err, mf)
+        else:
+            with ProcessPoolExecutor(max_workers=args.workers) as ex:
+                futures = {ex.submit(_robot_task_wrapper, t): t for t in tasks}
+                for fut in as_completed(futures):
+                    row, err = fut.result()
+                    _record_robot(futures[fut][0], row, err, mf)
         mf.flush()
         os.fsync(mf.fileno())
 
@@ -1096,6 +1380,7 @@ __all__ = [
     "SURFACE_PRESETS",
     "SYNTH_DESIGN_VERSION",
     "add_robot_args",
+    "add_sim_args",
     "add_synth_args",
     "generate_robot_task",
     "generate_synth_task",
@@ -1106,6 +1391,7 @@ __all__ = [
     "process_rir",
     "run_robot",
     "run_synth",
+    "sim_config_from_args",
     "write_float_wav",
     "write_robot_readme",
     "write_summary",

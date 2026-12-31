@@ -348,10 +348,9 @@ class RobotMeshSpec:
     z_offset: float
     size_lwh: tuple[float, float, float]
     total_cad_triangles: int
-    acoustic_triangles: int
-    acoustic_mode: str = "convex_links"
     keyframe: str = "stand"
     part_names: list[str] = field(default_factory=list)
+    part_materials: dict[str, dict[str, Any]] = field(default_factory=dict)
     asset: Any = field(default=None, repr=False)  # Live `RobotMeshAsset` holding full CAD STL triangles
 
     def world_triangles(self) -> np.ndarray:
@@ -359,6 +358,20 @@ class RobotMeshSpec:
         if self.asset is None:
             return np.zeros((0, 3, 3), dtype=np.float64)
         return self.asset.world_triangles(self.center_xy, self.yaw_rad, self.z_offset)
+
+    def world_triangles_with_parts(
+        self, *, dtype: Any = np.float32
+    ) -> tuple[np.ndarray, np.ndarray, list[str]]:
+        """Return `(world_triangles (T, 3, 3), part_ids (T,) int32, part_material_hints)`."""
+        if self.asset is None:
+            return (
+                np.zeros((0, 3, 3), dtype=dtype),
+                np.zeros((0,), dtype=np.int32),
+                [],
+            )
+        return self.asset.world_triangles_with_parts(
+            self.center_xy, self.yaw_rad, self.z_offset, dtype=dtype
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -370,8 +383,6 @@ class RobotMeshSpec:
             "z_offset": round(float(self.z_offset), 4),
             "size_lwh": [round(float(v), 4) for v in self.size_lwh],
             "total_cad_triangles": int(self.total_cad_triangles),
-            "acoustic_triangles": int(self.acoustic_triangles),
-            "acoustic_mode": self.acoustic_mode,
             "keyframe": self.keyframe,
             "part_names": list(self.part_names),
         }
@@ -788,6 +799,40 @@ class EnvironmentScene:
     def rirs_computed(self) -> bool:
         return bool(self.room.simulator_state.get("rir_done", False))
 
+    def is_inside_air(
+        self, pt: tuple[float, float, float] | np.ndarray, *, pad: float = 0.0
+    ) -> bool:
+        """Pure-NumPy exact check that `pt` is inside free room air (outside obstacles/robot)."""
+        from hlrir.envs.geometry import OrientedBox, point_in_room_air, rot2d
+
+        robot_boxes: list[OrientedBox] = []
+        rm = self.spec.robot_mesh
+        if rm is not None and rm.asset is not None:
+            R = rot2d(rm.yaw_rad)
+            cxy = np.asarray(rm.center_xy, dtype=float)
+            for part in rm.asset.parts:
+                lo, hi = part.bounds_min, part.bounds_max
+                ctr_loc = 0.5 * (lo + hi)
+                sz = np.maximum(hi - lo, 1e-4)
+                ctr_xy = ctr_loc[:2] @ R.T + cxy
+                robot_boxes.append(
+                    OrientedBox(
+                        name=part.name,
+                        kind="robot_chassis",
+                        center=(float(ctr_xy[0]), float(ctr_xy[1]), float(ctr_loc[2] + rm.z_offset)),
+                        size=(float(sz[0]), float(sz[1]), float(sz[2])),
+                        yaw_rad=float(rm.yaw_rad),
+                    )
+                )
+        return point_in_room_air(
+            pt,
+            self.spec.footprint_xy,
+            self.spec.height,
+            self.spec.obstacles,
+            pad=pad,
+            robot_boxes=robot_boxes,
+        )
+
     def min_propagation_time_s(self, src_idx: int) -> float | None:
         """Exact geometric earliest travel time `min_m ||mic_m - src|| / c` in seconds."""
         if (
@@ -855,10 +900,22 @@ class EnvironmentScene:
             self.spec.acoustics.event_dist_median_m = float(np.median(dists))
             self.spec.acoustics.event_dist_m = float(np.median(dists))
 
-    def compute_rir(self, force: bool = False) -> None:
-        """Compute RIRs on `self.room` (if not already done) and populate `spec.acoustics`."""
+    def compute_rir(
+        self,
+        force: bool = False,
+        *,
+        device: str = "auto",
+        sim_config: Any = None,
+    ) -> None:
+        """Compute RIRs on `self.room` via NVIDIA Warp BVH and populate `spec.acoustics`."""
         if force or not self.rirs_computed:
-            self.room.compute_rir()
+            from hlrir.sim import trace_scene
+
+            trace_res = trace_scene(self, device=device, config=sim_config)
+            self.spec.extra["sim"] = {
+                **trace_res.metadata,
+                "timings": trace_res.timings.to_dict(),
+            }
             _apply_optical_shadow_diffraction_floor(self)
         self.populate_geometry_acoustics()
 

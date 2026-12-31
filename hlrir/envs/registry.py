@@ -66,10 +66,9 @@ def get_env_info(env_name: str) -> EnvInfo:
 
 
 def _seed_pra(seed: int) -> None:
-    """Seed pyroomacoustics / libroom RNG deterministically and pin 1 thread."""
+    """Seed NumPy / pyroomacoustics tail-synthesis RNG deterministically."""
     s32 = int(seed) % (2**31 - 1)
-    pra_random.seed(numpy=s32, libroom=s32)
-    pra.constants.set("num_threads", 1)
+    pra_random.seed(numpy=s32)
 
 
 def _sample_on_support(
@@ -130,12 +129,12 @@ def build_scene(
     directivity: str | None = None,
     housing_filter: str | None = None,
     n_events: int = 1,
-    acoustic_mesh_mode: str = "convex_links",
-    acoustic_voxel_m: float = 0.055,
     mesh_scale: float = 1.0,
     keyframe: str = "stand",
     compute_rir: bool = True,
     add_default_sources: bool = True,
+    device: str = "auto",
+    sim_config: object | None = None,
     rng: np.random.Generator | None = None,
     **builder_kwargs,
 ) -> EnvironmentScene:
@@ -143,7 +142,7 @@ def build_scene(
 
     Args:
         env_name: Registered environment key (see `list_envs()`).
-        seed: Deterministic RNG seed for room geometry, materials, and libroom.
+        seed: Deterministic RNG seed for room geometry, materials, and Warp ray tracing.
         fs: Sample rate in Hz (default 32000).
         robot: If True, attaches an STL / MuJoCo Menagerie robot + N-mic array + ego source.
         n_mics: Optional mic count when `robot=True` (default Uniform{2..8}).
@@ -181,8 +180,6 @@ def build_scene(
             directivity=directivity,
             housing_filter=housing_filter,
             n_events=n_events,
-            acoustic_mesh_mode=acoustic_mesh_mode,
-            acoustic_voxel_m=acoustic_voxel_m,
             mesh_scale=mesh_scale,
             keyframe=keyframe,
         )
@@ -276,7 +273,7 @@ def build_scene(
         scene.populate_geometry_acoustics()
 
     if compute_rir and add_default_sources:
-        scene.compute_rir()
+        scene.compute_rir(device=device, sim_config=sim_config)
 
     return scene
 
@@ -294,6 +291,8 @@ def build_robot_scene(
     housing_filter: str | None = None,
     n_events: int = 1,
     compute_rir: bool = True,
+    device: str = "auto",
+    sim_config: object | None = None,
     **kwargs,
 ) -> EnvironmentScene:
     """Convenience wrapper for `build_scene(..., robot=True)`."""
@@ -310,5 +309,7 @@ def build_robot_scene(
         housing_filter=housing_filter,
         n_events=n_events,
         compute_rir=compute_rir,
+        device=device,
+        sim_config=sim_config,
         **kwargs,
     )
