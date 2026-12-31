@@ -1368,6 +1368,164 @@ def _from_manifest_or_npz(
 
 
 # ---------------------------------------------------------------------------
+# Adapter 4: CompiledAcousticScene (`hlrir.usd`)
+# ---------------------------------------------------------------------------
+
+def _from_compiled_usd_scene(compiled: Any) -> VizScene:
+    """Convert a `CompiledAcousticScene` into a snappy `VizScene` for 3D HTML/sheet inspection."""
+    rm = compiled.room_mesh
+    mats = compiled.materials
+    wp = compiled.wall_planes
+    obj_by_id = {int(o.obj_id): o for o in compiled.objects}
+
+    bmin = np.asarray(compiled.qa.bounds_min, dtype=float)
+    bmax = np.asarray(compiled.qa.bounds_max, dtype=float)
+    bbox = np.vstack([bmin, bmax])
+    dims = bmax - bmin
+
+    walls: list[WallMesh] = []
+    # 1. Extracted major ISM planar patches (compact, exact structural/portal geometry)
+    seen_patches: set[int] = set()
+    for p_row in range(wp.n_walls):
+        pid = int(wp.wall_ids[p_row])
+        if pid in seen_patches:
+            continue
+        seen_patches.add(pid)
+        t_idx = np.where(rm.tri_wall_ids == pid)[0]
+        if t_idx.size == 0:
+            continue
+        # Cap per-patch triangles for snappy browser rendering on high-poly scans
+        if t_idx.size > 600:
+            t_idx = t_idx[np.linspace(0, t_idx.size - 1, 600, dtype=int)]
+        sub_f = rm.indices[t_idx]
+        uniq_v, inv = np.unique(sub_f.reshape(-1), return_inverse=True)
+        verts_p = rm.vertices[uniq_v].astype(float)
+        tris_p = inv.reshape(-1, 3).astype(np.int32)
+        mid = int(rm.tri_mat_ids[t_idx[0]])
+        oid = int(rm.tri_obj_ids[t_idx[0]]) if rm.tri_obj_ids is not None else -1
+        obj = obj_by_id.get(oid)
+        label = obj.label if obj is not None else "wall"
+        role = (
+            "floor" if label == "floor"
+            else ("ceiling" if label == "ceiling"
+                  else ("open_boundary" if obj is not None and obj.portal_state == "semi_open" else "room_wall"))
+        )
+        walls.append(
+            WallMesh(
+                name=f"plane_{pid}_{label}",
+                vertices=verts_p,
+                normal=wp.normals[p_row].astype(float),
+                absorption=mats.absorption[mid].astype(float),
+                scattering=mats.scattering[mid].astype(float),
+                role=role,
+                material_tag=mats.names[mid] if mid < len(mats.names) else label,
+                group_id=obj.name if obj is not None else f"plane_{pid}",
+                triangles=tris_p,
+            )
+        )
+
+    # 2. Key semantic objects (portals, appliances, fixtures, major furniture) as crisp 3D boxes
+    obstacles: list[ObstacleSpec] = []
+    for o in compiled.objects:
+        if o.role in ("shell", "clutter"):
+            continue
+        o_min = np.asarray(o.bbox_min, dtype=float)
+        o_max = np.asarray(o.bbox_max, dtype=float)
+        o_sz = o_max - o_min
+        if float(np.max(o_sz)) < 0.15:
+            continue
+        # Look up representative material absorption
+        alpha_v = np.array([_guess_material_alpha(o.material_preset, 0.25)], dtype=float)
+        scat_v = np.array([0.12], dtype=float)
+        if rm.tri_obj_ids is not None:
+            ot = np.where(rm.tri_obj_ids == o.obj_id)[0]
+            if ot.size > 0:
+                mid_o = int(rm.tri_mat_ids[ot[0]])
+                alpha_v = mats.absorption[mid_o].astype(float)
+                scat_v = mats.scattering[mid_o].astype(float)
+
+        box_role = "open_boundary" if o.portal_state in ("open", "semi_open") else o.role
+        w_start = len(walls)
+        for face_v, face_n in box_mesh_faces(
+            0.5 * (o_min[0] + o_max[0]),
+            0.5 * (o_min[1] + o_max[1]),
+            o_sz[0],
+            o_sz[1],
+            o_min[2],
+            o_max[2],
+            yaw_rad=0.0,
+        ):
+            walls.append(
+                WallMesh(
+                    name=f"{o.label}:{o.name}",
+                    vertices=face_v,
+                    normal=face_n,
+                    absorption=alpha_v,
+                    scattering=scat_v,
+                    role=box_role,
+                    material_tag=o.material_preset,
+                    group_id=o.name,
+                )
+            )
+        fp = np.array(
+            [[o_min[0], o_min[1]], [o_max[0], o_min[1]], [o_max[0], o_max[1]], [o_min[0], o_max[1]]],
+            dtype=float,
+        )
+        obstacles.append(
+            ObstacleSpec(
+                name=f"{o.label} ({o.name})",
+                kind=o.role,
+                material_tag=o.material_preset,
+                bbox=np.vstack([o_min, o_max]),
+                footprint_xy=fp,
+                mean_absorption=float(np.mean(alpha_v)),
+                wall_indices=list(range(w_start, len(walls))),
+                object_id=str(o.obj_id),
+            )
+        )
+
+    floor_poly = np.array(
+        [[bmin[0], bmin[1]], [bmax[0], bmin[1]], [bmax[0], bmax[1]], [bmin[0], bmax[1]]],
+        dtype=float,
+    )
+    lv = compiled.primary_level
+    if lv is not None and np.any(lv.walkable_mask):
+        rr, cc = np.where(lv.walkable_mask)
+        pts_w = np.column_stack(
+            [
+                lv.grid_origin_xy[0] + (cc + 0.5) * lv.cell_size_m,
+                lv.grid_origin_xy[1] + (rr + 0.5) * lv.cell_size_m,
+            ]
+        )
+        hull = _convex_hull_2d(pts_w)
+        if len(hull) >= 3:
+            floor_poly = hull
+
+    title = f"USD · {compiled.scene_id} ({compiled.profile})"
+    subtitle = (
+        f"{dims[0]:.1f} × {dims[1]:.1f} × {dims[2]:.1f} m · "
+        f"{compiled.volume_m3:.0f} m³ · {wp.n_walls} ISM planes · "
+        f"{compiled.qa.walkable_area_m2:.1f} m² walkable"
+    )
+    return VizScene(
+        title=title,
+        subtitle=subtitle,
+        env_type=f"usd_{compiled.profile}",
+        walls=walls,
+        obstacles=obstacles,
+        sources=[],
+        mics=MicSpec(positions=np.zeros((0, 3))),
+        robot=None,
+        rirs=None,
+        bbox=bbox,
+        volume_m3=compiled.volume_m3,
+        floor_polygon_xy=floor_poly,
+        sound_speed=float(compiled.c),
+        metadata={"qa": compiled.qa.to_dict(), **dict(compiled.metadata)},
+    )
+
+
+# ---------------------------------------------------------------------------
 # Public normalizer & manifest convenience loader
 # ---------------------------------------------------------------------------
 
@@ -1404,6 +1562,8 @@ def normalize_scene(
         scene = _from_manifest_or_npz(env[0], npz_path=env[1], base_dir=base_dir)
     elif isinstance(env, Mapping):
         scene = _from_manifest_or_npz(env, npz_path=npz_path, base_dir=base_dir)
+    elif hasattr(env, "room_mesh") and hasattr(env, "wall_planes") and hasattr(env, "objects"):
+        scene = _from_compiled_usd_scene(env)
     elif hasattr(env, "room") and hasattr(getattr(env, "room"), "walls"):
         scene = _from_env_scene(env)
     elif hasattr(env, "walls") and hasattr(env, "sources"):
