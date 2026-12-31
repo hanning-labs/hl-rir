@@ -3,7 +3,7 @@
 Provides 20 acoustically calibrated, watertight multi-part object templates
 built strictly from inward-normal `OrientedBox` and 8-sided `OrientedPrism`
 sub-parts with >= 4 mm inter-part clearances (eliminating coplanar face
-artifacts and guaranteeing exact `libroom` air-volume conservation).
+artifacts and guaranteeing exact air-volume conservation).
 
 Objects can be placed inside environment builders via `append_object_to_room(...)`
 or added dynamically to any live `EnvironmentScene` via `add_object(...)` /
@@ -29,7 +29,7 @@ from hlrir.envs.geometry import (
 from hlrir.envs.materials import make_material
 from hlrir.envs.schema import EnvironmentScene, ObjectSpec, ObstacleSpec, WallTag
 
-# Minimum inter-part and floor clearance in meters (prevents coplanar faces in libroom)
+# Minimum inter-part and floor clearance in meters (prevents coplanar faces)
 PART_GAP_M: float = 0.004
 FLOOR_GAP_M: float = 0.003
 

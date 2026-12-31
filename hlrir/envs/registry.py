@@ -142,7 +142,7 @@ def build_scene(
 
     Args:
         env_name: Registered environment key (see `list_envs()`).
-        seed: Deterministic RNG seed for room geometry, materials, and libroom.
+        seed: Deterministic RNG seed for room geometry, materials, and Warp ray tracing.
         fs: Sample rate in Hz (default 32000).
         robot: If True, attaches an STL / MuJoCo Menagerie robot + N-mic array + ego source.
         n_mics: Optional mic count when `robot=True` (default Uniform{2..8}).

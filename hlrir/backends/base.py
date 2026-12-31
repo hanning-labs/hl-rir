@@ -24,10 +24,10 @@ def populate_warp_rt_args(
     energy_thres: float = 1e-6,
     time_thres_override: float | None = None,
 ) -> dict[str, Any]:
-    """Compute physically sound dynamic ray-tracing parameters directly for Warp (zero `libroom`).
+    """Compute physically sound dynamic ray-tracing parameters directly for Warp.
 
     Populates `room.rt_args` and `room.simulator_state["rt_needed"] = True` without
-    invoking `libroom` or rebuilding any C++ room engine.
+    rebuilding any legacy C++ room engine.
     """
     if len(getattr(room, "walls", ())) > 10 and getattr(room, "max_order", 2) > 2:
         room.max_order = 2

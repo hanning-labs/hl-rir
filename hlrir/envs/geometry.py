@@ -454,7 +454,7 @@ class OrientedBox:
     ) -> list[pra.Wall]:
         """Build 6 quad `pra.Wall` faces (already resampled material expected).
 
-        When `inward=True` (default, required by libroom), face normals point INTO
+        When `inward=True` (default), face normals point INTO
         the box (away from the room air volume).
         """
         verts = self.vertices_3d
@@ -522,7 +522,7 @@ def make_oriented_box_walls(
 
 
 # ---------------------------------------------------------------------------
-# Room construction (pure geometry + Warp RT defaults, zero libroom engine)
+# Room construction (pure geometry + Warp RT defaults)
 # ---------------------------------------------------------------------------
 
 
@@ -701,7 +701,7 @@ def append_obstacle_to_room(
 class OrientedPrism:
     """Regular n-sided vertical prism for cylindrical robots, columns, and tree trunks.
 
-    Follows the same `libroom` inward-normal (= air-outward) convention as `OrientedBox`.
+    Follows the same inward-normal (= air-outward) convention as `OrientedBox`.
     """
 
     name: str

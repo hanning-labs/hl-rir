@@ -59,7 +59,7 @@ class RoomMeshPacket:
 
     vertices: np.ndarray  # (V, 3) float32
     indices: np.ndarray  # (T, 3) int32
-    normals: np.ndarray  # (T, 3) float32 (air-outward, matching libroom convention)
+    normals: np.ndarray  # (T, 3) float32 (air-outward convention)
     tri_mat_ids: np.ndarray  # (T,) int32 -> MaterialTable row
     tri_flags: np.ndarray  # (T,) uint32
     tri_wall_ids: np.ndarray  # (T,) int32 -> original room.walls index
@@ -301,7 +301,7 @@ def pack_scene_geometry(
         if len(local_tris) == 0:
             continue
 
-        # Enforce triangle winding aligns with libroom wall.normal (air-outward)
+        # Enforce triangle winding aligns with wall.normal (air-outward)
         v0 = corners[local_tris[:, 0]]
         v1 = corners[local_tris[:, 1]]
         v2 = corners[local_tris[:, 2]]

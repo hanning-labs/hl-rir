@@ -1,4 +1,4 @@
-"""Standalone exact analytical Image Source Method (orders 0..2) with zero `libroom`.
+"""Standalone exact analytical Image Source Method (orders 0..2) on NVIDIA Warp BVH.
 
 Enumerates exact `float64` direct (order 0) and planar mirror reflections
 (orders 1 and 2) off architectural room walls and obstacles, pairs them with
@@ -378,7 +378,7 @@ def synthesize_ism_rirs_for_source(
 ) -> list[np.ndarray]:
     """Synthesize exact sub-sample fractional-delay ISM RIRs for all mics of one source.
 
-    Pure NumPy/SciPy (zero `libroom`): uses exact analytical Hann-windowed sinc
+    Pure NumPy/SciPy: uses exact analytical Hann-windowed sinc
     kernels (`fdl = 81`, `fdl2 = 40`), `1 / dist` spreading, `exp(-0.5 * alpha_air * d)`
     air attenuation, signed mic directivity, and `octave_bands.combine_bands()`.
     """

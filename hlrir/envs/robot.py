@@ -69,8 +69,8 @@ def make_mic_directivity(
 ):
     """Build a `pra.directivities.CardioidFamily` or `None` for fast omni path.
 
-    Passing `None` instead of `Omnidirectional()` keeps `libroom`'s fast
-    omnidirectional histogram (~5x faster in hybrid RT+ISM).
+    Passing `None` instead of `Omnidirectional()` keeps the fast omnidirectional
+    histogram path in hybrid RT+ISM.
     """
     if pattern is None or pattern == "omni":
         return None
@@ -732,7 +732,7 @@ def attach_robot_array(
         else None
     )
 
-    # 3. Configure Warp ray-tracing parameters (zero libroom engine rebuild)
+    # 3. Configure Warp ray-tracing parameters
     if adapt_ray_tracing:
         populate_warp_rt_args(
             scene.room,

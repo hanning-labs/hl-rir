@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Physics & numerical accuracy tests for the NVIDIA Warp BVH backend (`warp-cpu` / `warp-gpu`).
 
-Verifies (zero `libroom` dependency):
+Verifies:
   1. Analytic 1/d^2 direct energy, Eyring RT60 agreement, & total energy conservation across s in {0.0, 0.3, 0.7, 1.0}.
   2. Multi-band (8-band) frequency-dependent absorption & scattering monotonic per-band energy & RT60 ordering.
   3. Analytic CardioidFamily directivity exact polar ratios (subcardioid, cardioid, hypercardioid, figure8)

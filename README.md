@@ -131,14 +131,25 @@ hl-rir viz l_shaped_apartment --robot --n-mics 6 --layout head_and_chest \
 hl-rir html domestic_kitchen --robot -o kitchen_viewer.html
 ```
 
-### 3. Profiling (`scripts/profile_backends.py`)
+### 3. Profiling & RTX 3090 Benchmarks (`scripts/profile_backends.py`)
+
+Measured on **AMD Ryzen 5 9600X + NVIDIA GeForce RTX 3090 (24 GB)** at 32 kHz, tracing all **393,270** Unitree G1 CAD STL triangles (`benchmarks/step5_3090_profile.md` & `benchmarks/step5_3090_bank_profile.md`):
+
+| Case | `warp-cpu` (393k CAD tris) | `warp-gpu` (393k CAD tris) | `warp-gpu` RT | Peak VRAM |
+|---|---:|---:|---:|---:|
+| `shoebox_parity` (50k rays) | 582.9 ms | **6.4 ms** | **4.2 ms** (12.0 M rays/s) | 0.8 MB |
+| `kitchen_g1` | 6,329.0 ms | **1,069.8 ms** | 784.5 ms | 78.1 MB |
+| `apt_g1_dir` (analytic `subcardioid`) | 8,549.7 ms | **823.2 ms** | 516.2 ms | 78.1 MB |
+| `warehouse_g1` | 23,477.0 ms | **1,467.2 ms** | 882.1 ms | 78.1 MB |
+| `canyon_g1` (open sky) | 1,476.4 ms | **473.3 ms** | 164.2 ms | 78.1 MB |
+| `g1_shadow_ild` (`ILD = 8.59 dB`) | 2,181.3 ms | **240.5 ms** | **95.5 ms** | 78.1 MB |
+| 50-room `gen-robot` bank (6-mic, 17 envs) | — | **57.2 s** (**0.87 rooms/s**) | 525.5 ms median | 312.2 MB |
 
 ```bash
-# Single-scene 6-case suite (compare against archived Step 0 libroom baseline)
-python scripts/profile_backends.py --step step5_3090 --backends warp-cpu,warp-gpu \
-  --baseline benchmarks/step0_m4_profile.json --out-dir benchmarks
+# Single-scene 6-case suite (warp-cpu vs warp-gpu)
+python scripts/profile_backends.py --step rtx3090 --backends warp-cpu,warp-gpu --out-dir benchmarks
 
 # End-to-end 50-room gen-robot throughput benchmark
-python scripts/profile_backends.py --step step5_3090_bank --backends warp-gpu \
+python scripts/profile_backends.py --step rtx3090_bank --backends warp-gpu \
   --bank-rooms 50 --out-dir benchmarks
 ```

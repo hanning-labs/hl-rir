@@ -3,7 +3,7 @@
 Implements:
   1. Standalone exact analytical Image Source Method (orders 0..max_order <= 2)
      validated with Warp BVH shadow/reflection rays against BOTH room walls AND
-     all 393,270 full Unitree G1 CAD STL triangles (zero `libroom` calls).
+     all 393,270 full Unitree G1 CAD STL triangles.
   2. Simultaneous 8-band Schröder & Vorländer (2011) acoustic ray tracing with
      diffuse rain (next-event estimation), unbiased O(1)-variance frequency-
      dependent scattering, exact `1/d^2` energy normalization, and two-mesh BVH:
@@ -13,7 +13,7 @@ Implements:
   3. Analytic `CardioidFamily` directivity mode (exact continuous `g(theta)^2`
      power weighting inside the kernel, 64x smaller histogram buffer, zero
      angular quantization) alongside 64-bin Fibonacci grid mode for
-     `MeasuredDirectivity` / HRTF / `libroom` parity.
+     `MeasuredDirectivity` / HRTF patterns.
 
 Runs the exact same `@wp.kernel` source on `device="cpu"` (`warp-cpu`) and
 `device="cuda:0"` (`warp-gpu`).
@@ -887,7 +887,7 @@ def _prepare_directional_setup(
             ps,
         )
 
-    # Fibonacci-sphere directional histogram mode (strict libroom parity & MeasuredDirectivity/HRTF)
+    # Fibonacci-sphere directional histogram mode (MeasuredDirectivity / HRTF support)
     default_dirs = fibonacci_spherical_sampling(int(n_dirs)).T
     responses = []
     for directivity in mic_dirs:

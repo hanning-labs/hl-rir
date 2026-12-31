@@ -58,7 +58,7 @@ class TestBackendsGeometry(unittest.TestCase):
                 else:
                     self.assertGreaterEqual(float(np.min(abs_row)), 0.0099)
 
-            # Verify every room triangle geometric normal matches libroom wall.normal
+            # Verify every room triangle geometric normal matches wall.normal
             v = pkt_m.room_mesh.vertices
             idx = pkt_m.room_mesh.indices
             cross = np.cross(v[idx[:, 1]] - v[idx[:, 0]], v[idx[:, 2]] - v[idx[:, 0]])
@@ -190,10 +190,9 @@ class TestBackendsGeometry(unittest.TestCase):
             self.assertEqual(pkt.robot_mesh.n_triangles, 12)
             self.assertEqual(len(pkt.room_mesh.excluded_wall_indices), 0)
 
-    def test_raw_shoebox_pack_and_bit_exact_synthesis_parity(self):
+    def test_raw_shoebox_pack_and_deterministic_histogram_synthesis(self):
         # 1. Pack raw ShoeBox (single-band)
-        pra_random.seed(numpy=42, libroom=42)
-        pra.constants.set("num_threads", 1)
+        pra_random.seed(numpy=42)
         r1 = pra.ShoeBox(
             [6.0, 5.0, 3.0],
             fs=16000,
@@ -211,27 +210,30 @@ class TestBackendsGeometry(unittest.TestCase):
         self.assertEqual(pkt.n_bands, 1)
         self.assertAlmostEqual(pkt.volume_m3, 90.0, places=3)
 
-        # 2. Verify `histograms_to_rirs` matches `pra.Room.compute_rir()` bit-for-bit
-        r1.ray_tracing()
-        pra_random.seed(numpy=999, libroom=999)
-        r1.compute_rir()
-        ref_ir = np.asarray(r1.rir[0][0], dtype=np.float64)
-
-        pra_random.seed(numpy=999, libroom=999)
-        syn_rirs = histograms_to_rirs(
+        # 2. Trace with Warp and verify `histograms_to_rirs` is bit-for-bit deterministic
+        be = get_backend("warp-cpu")
+        res = be.compute_rir(r1)
+        pra_random.seed(numpy=999)
+        syn1 = histograms_to_rirs(
             r1,
-            r1.rt_histograms,
-            r1.rt_directional_responses,
+            res.rt_histograms,
+            res.rt_directional_responses,
             volume_m3=r1.get_volume(),
         )
-        self.assertTrue(
-            np.array_equal(syn_rirs[0][0], ref_ir),
-            f"max abs diff = {float(np.max(np.abs(syn_rirs[0][0] - ref_ir)))}",
+        pra_random.seed(numpy=999)
+        syn2 = histograms_to_rirs(
+            r1,
+            res.rt_histograms,
+            res.rt_directional_responses,
+            volume_m3=r1.get_volume(),
         )
+        self.assertTrue(np.array_equal(syn1[0][0], syn2[0][0]))
+        self.assertTrue(bool(np.isfinite(syn1[0][0]).all()))
+        self.assertGreater(float(np.max(np.abs(syn1[0][0]))), 1e-4)
 
     def test_backend_registry_and_scene_metadata(self):
         sc = build_scene(
-            "domestic_kitchen", seed=12, fs=16000, robot=True, n_mics=4, backend="auto"
+            "domestic_kitchen", seed=12, fs=16000, robot=True, n_mics=4
         )
         self.assertTrue(sc.rirs_computed)
         self.assertIn("backend", sc.spec.extra)
@@ -241,8 +243,6 @@ class TestBackendsGeometry(unittest.TestCase):
 
         self.assertEqual(get_backend("warp-cpu").name, "warp-cpu")
         self.assertEqual(get_backend("warp-gpu").name, "warp-gpu")
-        with self.assertRaises(ValueError):
-            get_backend("libroom")
         with self.assertRaises(ValueError):
             get_backend("does-not-exist")
 

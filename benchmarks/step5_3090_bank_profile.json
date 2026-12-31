@@ -1,0 +1,43 @@
+{
+  "step": "step5_3090_bank",
+  "mode": "bank",
+  "host": {
+    "timestamp": "2026-12-30 18:04:47 PST",
+    "git_commit": "6b8b06b-dirty",
+    "platform": "Linux 6.18.7-76061807-generic (x86_64)",
+    "cpu": "AMD Ryzen 5 9600X 6-Core Processor",
+    "gpu": "NVIDIA GeForce RTX 3090, 24576 MiB",
+    "python": "3.12.3",
+    "pra_version": "0.11.1",
+    "warp_version": "1.20.1",
+    "fs": 32000,
+    "bank_rooms": 50,
+    "bank_workers": 4
+  },
+  "bank_profiles": [
+    {
+      "backend": "warp-gpu",
+      "n_rooms": 50,
+      "workers": 1,
+      "fs": 32000,
+      "n_mics": 6,
+      "layout": "head_and_chest",
+      "directivity_mode": "analytic",
+      "n_rays_override": null,
+      "receiver_radius_override": null,
+      "wall_s": 57.226,
+      "rooms_per_s": 0.874,
+      "ms_per_room": 1144.5,
+      "median_ism_ms": 12.96,
+      "median_rt_ms": 525.46,
+      "n_cad_tris": 393270,
+      "peak_rss_mb": 1041.3,
+      "peak_vram_mb": 312.2,
+      "npz_verified": 50,
+      "failures": 0,
+      "dead_channels": 0,
+      "nonfinite_channels": 0,
+      "total_npz_mb": 128.22
+    }
+  ]
+}

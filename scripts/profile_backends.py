@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Standardized multi-backend acoustic profiler (`warp-cpu` / `warp-gpu` vs archived `libroom` baseline).
+"""Standardized NVIDIA Warp acoustic profiler (`warp-cpu` & `warp-gpu`).
 
 Benchmarks wall-clock stage timings, peak host/GPU memory, ray throughput, and
-physical acoustic metrics across a fixed deterministic suite of scenes so every
-implementation step can be compared apples-to-apples against the archived Step 0
-`libroom` baseline (`--baseline benchmarks/step0_m4_profile.json`) and across
-machines (local macOS dev vs. homelab RTX 3090).
+physical acoustic metrics across a fixed deterministic suite of scenes (and
+end-to-end `gen-robot` banks), with optional comparison against an archived
+baseline JSON (`--baseline`).
 
 Usage:
     .venv/bin/python scripts/profile_backends.py --step step5_m4 --backends warp-cpu --baseline benchmarks/step0_m4_profile.json
@@ -500,7 +499,7 @@ def profile_case(
             r_recv_override=r_recv_override,
             directivity_mode=directivity_mode,
         )
-        if w == 0 and backend != "libroom":
+        if w == 0:
             compile_cold_ms = float(w_res.get("compile_cold_ms", 0.0)) or (
                 (time.perf_counter() - t_w0) * 1000.0
             )
@@ -622,10 +621,10 @@ def format_markdown(
         ]
     )
 
-    # Allow in-run `libroom` profiles to act as baseline automatically if no external baseline given
+    # Allow in-run `warp-cpu` profiles to act as baseline automatically if no external baseline given
     ref_map: dict[str, dict[str, Any]] = dict(baseline_map or {})
     for p in profiles:
-        if p.backend == "libroom" and p.case_id not in ref_map:
+        if p.backend == "warp-cpu" and p.case_id not in ref_map:
             ref_map[p.case_id] = asdict(p)
 
     for p in profiles:
@@ -637,7 +636,7 @@ def format_markdown(
 
         delta_str = "baseline"
         ref = ref_map.get(p.case_id)
-        if ref is not None and not (p.backend == "libroom" and baseline_map is None):
+        if ref is not None and not (p.backend == "warp-cpu" and baseline_map is None):
             spd = ref["total_ms"] / max(p.total_ms, 1e-6)
             rt_pct = (
                 f"{100.0 * (p.rt60_s - ref['rt60_s']) / ref['rt60_s']:+.2f}%"
@@ -847,14 +846,16 @@ def format_bank_markdown(
         "",
         "## End-to-End `gen-robot` Throughput & Verification",
         "",
-        "| Backend | Workers | CAD Tris | Wall (s) | Throughput (rooms/s) | ms / room | Median ISM (ms) | Median RT (ms) | Peak RSS (MB) | Peak VRAM (MB) | Verified NPZ | Dead/NaN | Speedup vs libroom |",
+        "| Backend | Workers | CAD Tris | Wall (s) | Throughput (rooms/s) | ms / room | Median ISM (ms) | Median RT (ms) | Peak RSS (MB) | Peak VRAM (MB) | Verified NPZ | Dead/NaN | Speedup |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    ref = next((p for p in bank_profiles if p.backend == "libroom"), None)
+    ref = next((p for p in bank_profiles if p.backend == "warp-cpu"), None) or (
+        bank_profiles[0] if bank_profiles else None
+    )
     for p in bank_profiles:
         spd = (
             "baseline"
-            if (ref is None or p.backend == "libroom")
+            if (ref is None or p is ref)
             else f"{ref.wall_s / max(p.wall_s, 1e-6):.2f}x"
         )
         lines.append(
@@ -871,7 +872,7 @@ def format_bank_markdown(
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        description="Standardized hl-rir backend profiler (libroom -> warp-cpu -> warp-gpu)."
+        description="Standardized hl-rir NVIDIA Warp backend profiler (warp-cpu & warp-gpu)."
     )
     parser.add_argument("--step", type=str, default="step0", help="Step tag for output files")
     parser.add_argument(
@@ -995,11 +996,13 @@ def main(argv: list[str] | None = None) -> None:
     baseline_map: dict[str, dict[str, Any]] | None = None
     if args.baseline:
         raw = json.loads(Path(args.baseline).read_text())
-        baseline_map = {
-            row["case_id"]: row
-            for row in raw.get("profiles", [])
-            if row.get("backend") == "libroom"
-        }
+        rows_b = raw.get("profiles", [])
+        # Use first matching backend per case in the archived baseline file
+        baseline_map = {}
+        for row in rows_b:
+            cid = row.get("case_id")
+            if cid and cid not in baseline_map:
+                baseline_map[cid] = row
 
     host_info = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime()),
