@@ -329,10 +329,31 @@ def load_mjcf_robot(
     root = tree.getroot()
 
     compiler = root.find("compiler")
-    meshdir_rel = compiler.attrib.get("meshdir", ".") if compiler is not None else "."
+    meshdir_rel = (
+        compiler.attrib.get("meshdir") or compiler.attrib.get("assetdir") or "."
+        if compiler is not None
+        else "."
+    )
     angle_unit = compiler.attrib.get("angle", "radian") if compiler is not None else "radian"
     angle_scale = float(np.pi / 180.0) if angle_unit == "degree" else 1.0
     meshdir = (xp.parent / meshdir_rel).resolve()
+
+    # Collect default `<mesh scale="..."/>` inherited via `<default class="...">`
+    default_mesh_scales: dict[str, np.ndarray] = {}
+
+    def _walk_defaults(el: ET.Element, inherited_scale: np.ndarray) -> None:
+        cur_scale = inherited_scale
+        m_def = el.find("mesh")
+        if m_def is not None and "scale" in m_def.attrib:
+            cur_scale = np.asarray([float(v) for v in m_def.attrib["scale"].split()], dtype=np.float64)
+        cls_name = el.attrib.get("class")
+        if cls_name:
+            default_mesh_scales[cls_name] = cur_scale
+        for child in el.findall("default"):
+            _walk_defaults(child, cur_scale)
+
+    for top_def in root.findall("default"):
+        _walk_defaults(top_def, np.ones(3, dtype=np.float64))
 
     mesh_specs: dict[str, tuple[Path, np.ndarray]] = {}
     for m in root.findall(".//asset/mesh"):
@@ -340,11 +361,12 @@ def load_mjcf_robot(
             continue
         f_rel = m.attrib["file"]
         m_name = m.attrib.get("name", Path(f_rel).stem)
-        m_scale = (
-            np.asarray([float(v) for v in m.attrib["scale"].split()], dtype=np.float64)
-            if "scale" in m.attrib
-            else np.ones(3, dtype=np.float64)
-        )
+        if "scale" in m.attrib:
+            m_scale = np.asarray([float(v) for v in m.attrib["scale"].split()], dtype=np.float64)
+        elif "class" in m.attrib and m.attrib["class"] in default_mesh_scales:
+            m_scale = default_mesh_scales[m.attrib["class"]]
+        else:
+            m_scale = np.ones(3, dtype=np.float64)
         mesh_specs[m_name] = (meshdir / f_rel, m_scale)
 
     # Parse keyframe qpos (maps sequentially across freejoint / hinge / slide joints)
@@ -488,19 +510,26 @@ def load_mjcf_robot(
 
 
 def _resolve_robot_source(source: str | Path) -> tuple[str, Path]:
-    """Resolve a built-in robot name, `menagerie:<name>`, `.stl`/`.obj`, `.xml` MJCF, or directory."""
+    """Resolve a MuJoCo Menagerie robot name, `menagerie:<name>`, `.stl`/`.obj`, `.xml`, or dir."""
+    from hlrir.envs.menagerie import (
+        MENAGERIE_CATALOG,
+        fetch_menagerie_robot,
+        infer_menagerie_archetype,
+    )
+
     s = str(source).strip()
     if s in BUILTIN_ROBOT_ASSETS:
         p = ASSETS_ROBOTS_DIR / BUILTIN_ROBOT_ASSETS[s]
         if not p.exists():
-            raise FileNotFoundError(f"Built-in robot asset {s!r} missing at {p}")
+            raise FileNotFoundError(f"Bundled robot asset {s!r} missing at {p}")
         return s, p
 
     if s.startswith("menagerie:"):
-        from hlrir.envs.menagerie import fetch_menagerie_robot
-
         model_key = s.split(":", 1)[1].strip()
         return model_key, fetch_menagerie_robot(model_key)
+
+    if s in MENAGERIE_CATALOG:
+        return s, fetch_menagerie_robot(s)
 
     p = Path(s).expanduser().resolve()
     if p.is_dir():
@@ -511,29 +540,22 @@ def _resolve_robot_source(source: str | Path) -> tuple[str, Path]:
             if not x.name.startswith("scene") and "mjx" not in x.name and "mjlab" not in x.name and "with_hands" not in x.name
         ]
         if preferred:
-            return p.name, preferred[0]
+            return infer_menagerie_archetype(p) or p.name, preferred[0]
         if xmls:
-            return p.name, xmls[0]
+            return infer_menagerie_archetype(p) or p.name, xmls[0]
         stls = sorted(list(p.glob("*.stl")) + list(p.glob("*.STL")) + list(p.glob("*.obj")))
         if len(stls) == 1:
             return p.name, stls[0]
         raise FileNotFoundError(f"No MJCF .xml or single .stl/.obj found in directory: {p}")
 
     if p.is_file():
-        return p.stem, p
+        return infer_menagerie_archetype(p) or p.stem, p
 
     raise FileNotFoundError(
         f"Unknown robot model or missing path {source!r}. "
-        f"Built-in models: {list_builtin_robots()}; "
-        "or pass any .stl, .obj, MuJoCo .xml, mujoco_menagerie path, or 'menagerie:<name>'."
+        f"MuJoCo Menagerie models: {sorted(MENAGERIE_CATALOG.keys())}; "
+        "or pass any local .stl, .obj, MuJoCo .xml, or mujoco_menagerie directory path."
     )
-
-
-@lru_cache(maxsize=32)
-def _load_parametric_cached(name: str, scale: float) -> RobotMeshAsset:
-    from hlrir.envs.robot_meshes import PARAMETRIC_ROBOT_BUILDERS
-
-    return PARAMETRIC_ROBOT_BUILDERS[name](float(scale))
 
 
 @lru_cache(maxsize=16)
@@ -569,18 +591,11 @@ def load_robot_mesh(
     keyframe: str = "stand",
     scale: float = 1.0,
 ) -> RobotMeshAsset:
-    """Load any built-in robot, parametric CAD model, `.stl`/`.obj`, or MuJoCo Menagerie `.xml`."""
-    from hlrir.envs.robot_meshes import PARAMETRIC_ROBOT_BUILDERS
-
-    s = str(source).strip()
-    if s in PARAMETRIC_ROBOT_BUILDERS:
-        return _load_parametric_cached(s, float(scale))
+    """Load any MuJoCo Menagerie robot model or local `.stl`/`.obj`/`.xml` CAD asset."""
     r_name, r_path = _resolve_robot_source(source)
     return _load_robot_mesh_cached(r_name, str(r_path), str(keyframe), float(scale))
 
 
 def list_builtin_robots() -> list[str]:
-    """Return sorted names of all built-in STL/MJCF and parametric CAD robot models."""
-    from hlrir.envs.robot_meshes import PARAMETRIC_ROBOT_BUILDERS
-
-    return sorted(set(BUILTIN_ROBOT_ASSETS.keys()) | set(PARAMETRIC_ROBOT_BUILDERS.keys()))
+    """Return sorted names of locally bundled MuJoCo Menagerie robot models."""
+    return sorted(BUILTIN_ROBOT_ASSETS.keys())

@@ -120,44 +120,36 @@ def _cmd_list(args: argparse.Namespace) -> None:
 
 
 def _cmd_list_robots(args: argparse.Namespace) -> None:
+    from hlrir.envs.menagerie import is_menagerie_cached
+
     if args.json:
-        payload = {
-            "builtin": [
-                {
-                    "name": p.name,
-                    "title": p.title,
-                    "category": p.category,
-                    "placement_mode": p.placement_mode,
-                    "default_layout": p.default_3d_layout,
-                    "default_directivity": p.default_directivity,
-                    "housing_filter": p.housing_filter,
-                    "z_clearance_range": list(p.z_clearance_range),
-                    "description": p.description,
-                }
-                for p in ROBOT_PROFILES.values()
-            ],
-            "menagerie": [
-                {
-                    "spec": f"menagerie:{m.name}",
-                    "profile_archetype": m.profile_archetype,
-                    "keyframe": m.keyframe,
-                    "description": m.description,
-                }
-                for m in MENAGERIE_CATALOG.values()
-            ],
-        }
+        payload = [
+            {
+                "name": p.name,
+                "title": p.title,
+                "category": p.category,
+                "placement_mode": p.placement_mode,
+                "default_layout": p.default_3d_layout,
+                "default_directivity": p.default_directivity,
+                "housing_filter": p.housing_filter,
+                "z_clearance_range": list(p.z_clearance_range),
+                "bundled": bool(MENAGERIE_CATALOG[p.name].bundled) if p.name in MENAGERIE_CATALOG else False,
+                "cached": is_menagerie_cached(p.name),
+                "description": p.description,
+            }
+            for p in ROBOT_PROFILES.values()
+        ]
         print(json.dumps(payload, indent=2))
         return
-    print("Built-in Robot Form Factors:")
+    print("MuJoCo Menagerie Robot Models (bundled or auto-downloaded on first use):")
     for p in ROBOT_PROFILES.values():
+        spec = MENAGERIE_CATALOG.get(p.name)
+        status = "bundled" if (spec and spec.bundled) else ("cached " if is_menagerie_cached(p.name) else "remote ")
         print(
-            f"  {p.name:22s} [{p.category:11s} | {p.placement_mode:8s}]  "
+            f"  {p.name:22s} [{status} | {p.category:11s} | {p.placement_mode:8s}]  "
             f"layout={p.default_3d_layout:14s} dir={p.default_directivity:11s} "
-            f"filter={p.housing_filter:14s}  {p.title}"
+            f"filter={p.housing_filter:14s}"
         )
-    print("\nOptional MuJoCo Menagerie Real-CAD Models (auto-downloaded on use):")
-    for m in MENAGERIE_CATALOG.values():
-        print(f"  menagerie:{m.name:22s} -> {m.profile_archetype:20s}  {m.description}")
 
 
 def _cmd_viz(args: argparse.Namespace) -> None:

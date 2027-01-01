@@ -115,7 +115,7 @@ class RobotProfile:
 ROBOT_PROFILES: dict[str, RobotProfile] = {
     "unitree_g1": RobotProfile(
         name="unitree_g1",
-        title="Unitree G1 Humanoid (CAD STL)",
+        title="Unitree G1 Humanoid (MuJoCo Menagerie)",
         n_mics_range=(2, 8),
         layouts=("head_ring", "head_and_chest", "perimeter", "front_linear"),
         default_3d_layout="head_and_chest",
@@ -128,12 +128,12 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         min_clearance_m=0.36,
         description=(
             "Full CAD STL Unitree G1 29-DOF humanoid from google-deepmind/mujoco_menagerie "
-            "(35 link STLs, 1.32 m stand pose) with rear torso fan and pelvis actuator ego sources."
+            "(bundled locally, 35 link STLs, 1.32 m stand pose)."
         ),
     ),
-    "tall_humanoid": RobotProfile(
-        name="tall_humanoid",
-        title="Full-Size Humanoid (1.75 m H1/Optimus Class)",
+    "unitree_h1": RobotProfile(
+        name="unitree_h1",
+        title="Unitree H1 Humanoid (MuJoCo Menagerie)",
         n_mics_range=(4, 8),
         layouts=("head_and_chest", "head_ring", "perimeter", "front_linear"),
         default_3d_layout="head_and_chest",
@@ -144,14 +144,11 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         placement_mode="floor",
         z_clearance_range=(0.003, 0.003),
         min_clearance_m=0.40,
-        description=(
-            "Full-size 1.75 m bipedal humanoid (H1/Optimus/Figure class) with elevated head/chest "
-            "mic array and rear torso compute fan + pelvis actuator ego sources."
-        ),
+        description="Full-size 1.80 m Unitree H1 humanoid CAD model from MuJoCo Menagerie.",
     ),
-    "quadruped_dog": RobotProfile(
-        name="quadruped_dog",
-        title="Quadruped Robot (Go2/Spot Class)",
+    "unitree_go2": RobotProfile(
+        name="unitree_go2",
+        title="Unitree Go2 Quadruped (MuJoCo Menagerie)",
         n_mics_range=(4, 8),
         layouts=("dorsal_ring", "perimeter", "front_linear"),
         default_3d_layout="dorsal_ring",
@@ -162,50 +159,71 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         placement_mode="floor",
         z_clearance_range=(0.003, 0.003),
         min_clearance_m=0.42,
-        description=(
-            "0.44 m tall quadruped robot (Unitree Go2 / Boston Dynamics Spot class) with dorsal "
-            "payload mic ring, IP67 acoustic membrane, and rear fan + hip actuator ego sources."
-        ),
+        description="Unitree Go2 quadruped CAD model with dorsal mic ring & hip actuator egos.",
     ),
-    "warehouse_amr": RobotProfile(
-        name="warehouse_amr",
-        title="Industrial Warehouse AMR / AGV",
+    "boston_dynamics_spot": RobotProfile(
+        name="boston_dynamics_spot",
+        title="Boston Dynamics Spot (MuJoCo Menagerie)",
+        n_mics_range=(4, 8),
+        layouts=("dorsal_ring", "perimeter", "front_linear"),
+        default_3d_layout="dorsal_ring",
+        default_directivity="subcardioid",
+        housing_filter="ip67_membrane",
+        keyframe="home",
+        category="quadruped",
+        placement_mode="floor",
+        z_clearance_range=(0.003, 0.003),
+        min_clearance_m=0.46,
+        description="Boston Dynamics Spot quadruped CAD model with dorsal payload mic array.",
+    ),
+    "anybotics_anymal_c": RobotProfile(
+        name="anybotics_anymal_c",
+        title="ANYbotics ANYmal C (MuJoCo Menagerie)",
+        n_mics_range=(4, 8),
+        layouts=("dorsal_ring", "perimeter", "front_linear"),
+        default_3d_layout="dorsal_ring",
+        default_directivity="subcardioid",
+        housing_filter="ip67_membrane",
+        keyframe="standing",
+        category="quadruped",
+        placement_mode="floor",
+        z_clearance_range=(0.003, 0.003),
+        min_clearance_m=0.46,
+        description="ANYbotics ANYmal C industrial quadruped CAD model.",
+    ),
+    "hello_robot_stretch_3": RobotProfile(
+        name="hello_robot_stretch_3",
+        title="Hello Robot Stretch 3 (MuJoCo Menagerie)",
+        n_mics_range=(4, 8),
+        layouts=("mast_ring", "perimeter", "head_ring"),
+        default_3d_layout="mast_ring",
+        default_directivity="omni",
+        housing_filter="metal_cavity",
+        keyframe="home",
+        category="amr",
+        placement_mode="floor",
+        z_clearance_range=(0.003, 0.003),
+        min_clearance_m=0.38,
+        description="Hello Robot Stretch 3 wheeled domestic/indoor mobile manipulator.",
+    ),
+    "google_robot": RobotProfile(
+        name="google_robot",
+        title="Google Robot Mobile Manipulator (MuJoCo Menagerie)",
         n_mics_range=(4, 8),
         layouts=("mast_ring", "perimeter", "head_ring"),
         default_3d_layout="mast_ring",
         default_directivity="omni",
         housing_filter="ip67_membrane",
-        keyframe="stand",
+        keyframe="home",
         category="amr",
         placement_mode="floor",
         z_clearance_range=(0.003, 0.003),
-        min_clearance_m=0.50,
-        description=(
-            "Heavy industrial autonomous mobile robot (0.84 x 0.60 x 0.92 m) with rear LiDAR mast "
-            "mic ring and dual drive-wheel motor + rear compute fan ego sources."
-        ),
+        min_clearance_m=0.48,
+        description="Google Robot wheeled mobile manipulator with elevated head/mast mic array.",
     ),
-    "home_rover": RobotProfile(
-        name="home_rover",
-        title="Compact Domestic Home Rover",
-        n_mics_range=(2, 6),
-        layouts=("top_ring", "perimeter"),
-        default_3d_layout="top_ring",
-        default_directivity="omni",
-        housing_filter="flush_boundary",
-        keyframe="stand",
-        category="rover",
-        placement_mode="floor",
-        z_clearance_range=(0.003, 0.003),
-        min_clearance_m=0.26,
-        description=(
-            "Low-profile 0.16 m domestic wheeled companion/floor robot with flush boundary top "
-            "mic ring and wheel-drive + blower ego sources."
-        ),
-    ),
-    "quadrotor_uav": RobotProfile(
-        name="quadrotor_uav",
-        title="Hovering Quadrotor UAV (Skydio/Inspection Class)",
+    "skydio_x2": RobotProfile(
+        name="skydio_x2",
+        title="Skydio X2 Quadrotor UAV (MuJoCo Menagerie)",
         n_mics_range=(4, 8),
         layouts=("bottom_ring", "top_ring", "perimeter"),
         default_3d_layout="bottom_ring",
@@ -216,14 +234,26 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         placement_mode="hover",
         z_clearance_range=(1.15, 2.40),
         min_clearance_m=0.40,
-        description=(
-            "Hovering shrouded X-frame quadrotor UAV with foam-windscreen mic ring and 4 spatial "
-            "rotor ego sources (FL/FR/RL/RR) operating at 3D mid-air altitudes."
-        ),
+        description="Skydio X2 hovering quadrotor UAV with foam windscreen & 4 spatial rotor egos.",
     ),
-    "tabletop_manipulator": RobotProfile(
-        name="tabletop_manipulator",
-        title="Tabletop Manipulator + Smart Base",
+    "bitcraze_crazyflie_2": RobotProfile(
+        name="bitcraze_crazyflie_2",
+        title="Bitcraze Crazyflie 2 Nano-UAV (MuJoCo Menagerie)",
+        n_mics_range=(4, 6),
+        layouts=("bottom_ring", "top_ring"),
+        default_3d_layout="bottom_ring",
+        default_directivity="cardioid",
+        housing_filter="foam_windscreen",
+        keyframe="hover",
+        category="uav",
+        placement_mode="hover",
+        z_clearance_range=(1.00, 2.20),
+        min_clearance_m=0.25,
+        description="Bitcraze Crazyflie 2 micro indoor quadrotor UAV with 4 spatial rotor egos.",
+    ),
+    "franka_emika_panda": RobotProfile(
+        name="franka_emika_panda",
+        title="Franka Emika Panda Arm (MuJoCo Menagerie)",
         n_mics_range=(4, 6),
         layouts=("base_ring", "front_linear"),
         default_3d_layout="base_ring",
@@ -234,10 +264,7 @@ ROBOT_PROFILES: dict[str, RobotProfile] = {
         placement_mode="tabletop",
         z_clearance_range=(0.76, 0.90),
         min_clearance_m=0.30,
-        description=(
-            "Desk/counter robotic manipulator with flush-boundary base mic ring, anchored on "
-            "table/counter surfaces in USD scenes or pedestal height in procedural rooms."
-        ),
+        description="Franka Emika Panda 7-DOF manipulator anchored on USD tabletop surfaces or pedestal.",
     ),
 }
 

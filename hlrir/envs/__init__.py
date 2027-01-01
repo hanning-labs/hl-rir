@@ -90,6 +90,7 @@ from hlrir.envs.menagerie import (
     MenagerieSpec,
     fetch_menagerie_robot,
     infer_menagerie_archetype,
+    is_menagerie_cached,
     list_menagerie_robots,
 )
 from hlrir.envs.stl_robot import (
@@ -209,6 +210,7 @@ __all__ = [
     "attach_robot_array",
     "fetch_menagerie_robot",
     "infer_menagerie_archetype",
+    "is_menagerie_cached",
     "list_builtin_robots",
     "list_menagerie_robots",
     "load_mesh_file",
