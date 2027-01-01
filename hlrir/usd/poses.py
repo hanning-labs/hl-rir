@@ -13,6 +13,7 @@ from hlrir.envs.robot import (
     _compute_stl_ego_local_sources,
     _compute_stl_mic_local_coords,
     make_mic_directivity,
+    resolve_robot_profile,
 )
 from hlrir.envs.stl_robot import RobotMeshAsset
 from hlrir.sim.geometry import (
@@ -41,10 +42,12 @@ class RobotPoseSample:
     ring_radius: float | None
     ego_positions: np.ndarray  # (E, 3) float32
     ego_labels: list[str]
+    z_clearance: float = 0.003
+    form_factor: str = ""
 
     @property
     def z_offset(self) -> float:
-        return float(self.floor_z + 0.003)
+        return float(self.floor_z + self.z_clearance)
 
     @property
     def mic_centroid(self) -> np.ndarray:
@@ -121,6 +124,25 @@ def sample_robot_poses(
     pts_room = [r for grp in cand_room for r in grp]
     n_cands = len(pts_xy)
 
+    # Resolve form-factor profile, native layout/directivity, and footprint clearance
+    profile = resolve_robot_profile(robot_asset.name)
+    eff_layout = (
+        profile.default_3d_layout
+        if (layout in ("auto", "3d") and profile is not None)
+        else ("head_and_chest" if layout in ("auto", "3d") else layout)
+    )
+    eff_dir = (
+        profile.default_directivity
+        if (directivity == "auto" and profile is not None)
+        else ("subcardioid" if directivity == "auto" else directivity)
+    )
+    placement_mode = profile.placement_mode if profile is not None else "floor"
+    eff_pref_clr = (
+        max(float(preferred_clearance_m), float(profile.min_clearance_m) + 0.12)
+        if profile is not None
+        else float(preferred_clearance_m)
+    )
+
     # Emitter clearance filter: keep robot away from emitter anchors when possible
     if emitter_positions is not None and len(emitter_positions) > 0:
         em_xy = np.asarray(emitter_positions, dtype=np.float64).reshape(-1, 3)[:, :2]
@@ -128,7 +150,7 @@ def sample_robot_poses(
         em_clear = em_d2 >= float(min_emitter_dist_m) ** 2
     else:
         em_clear = np.ones(n_cands, dtype=bool)
-    pref_clr = pts_clr >= float(preferred_clearance_m)
+    pref_clr = pts_clr >= eff_pref_clr
 
     # Round-robin across rooms with clearance-weighted interior spacing (avoids dead-end corners)
     by_room: dict[str, np.ndarray] = {}
@@ -172,12 +194,26 @@ def sample_robot_poses(
         d2_new = np.sum((pts_xy - pts_xy[pick]) ** 2, axis=1)
         d2_all = np.minimum(d2_all, d2_new)
 
-    # Precompute robot-local CAD mic & ego coordinates once
-    local_mics, ring_r = _compute_stl_mic_local_coords(robot_asset, n_mics, layout, mic_offset_m)
-    local_az = _mic_local_azimuths(local_mics, layout)
-    ego_local = _compute_stl_ego_local_sources(robot_asset)
+    # Precompute robot-local CAD mic & ego coordinates once (profile-aware)
+    local_mics, ring_r = _compute_stl_mic_local_coords(robot_asset, n_mics, eff_layout, mic_offset_m)
+    local_az = _mic_local_azimuths(local_mics, eff_layout)
+    ego_local = _compute_stl_ego_local_sources(robot_asset, profile=profile)
     ego_labels = [lbl for lbl, _ in ego_local]
     ego_local_xyz = np.asarray([pos for _, pos in ego_local], dtype=np.float64)
+
+    # Optional tabletop surfaces (table / desk / counter) for tabletop manipulators in USD scenes
+    primary_floor_z = float(compiled.levels[0].floor_z)
+    mean_ceil = max(2.2, float(compiled.qa.mean_ceiling_height_m))
+    tabletop_anchors: list[tuple[float, float, float, str]] = []
+    if placement_mode == "tabletop":
+        for o in compiled.objects:
+            if o.label not in ("table", "desk", "counter"):
+                continue
+            sx, sy = float(o.size[0]), float(o.size[1])
+            top_z = float(o.bbox_max[2])
+            rel_z = top_z - primary_floor_z
+            if sx >= 0.35 and sy >= 0.35 and 0.50 <= rel_z <= 1.25 and (mean_ceil - rel_z) >= (robot_asset.height + 0.15):
+                tabletop_anchors.append((float(o.center[0]), float(o.center[1]), rel_z + 0.005, o.room))
 
     # Subsample walkable points once for fast local open-sightline yaw estimation
     stride = max(1, n_cands // 1500)
@@ -186,9 +222,27 @@ def sample_robot_poses(
 
     poses: list[RobotPoseSample] = []
     for pid, ci in enumerate(chosen_idx):
-        cx, cy = float(pts_xy[ci, 0]), float(pts_xy[ci, 1])
-        fz = float(pts_z[ci])
-        z0 = fz + 0.003
+        if placement_mode == "tabletop" and pid < len(tabletop_anchors):
+            cx, cy, z_clr, room_name = tabletop_anchors[pid]
+            fz = primary_floor_z
+            lvl_id = 0
+        else:
+            cx, cy = float(pts_xy[ci, 0]), float(pts_xy[ci, 1])
+            fz = float(pts_z[ci])
+            lvl_id = int(pts_lvl[ci])
+            room_name = pts_room[ci]
+            if placement_mode == "hover" and profile is not None:
+                z_lo = float(profile.z_clearance_range[0])
+                z_hi = min(4.5, max(z_lo, mean_ceil - robot_asset.height - 0.55))
+                z_clr = float(rng.uniform(z_lo, z_hi)) if z_hi > z_lo + 1e-4 else z_lo
+            elif placement_mode == "tabletop" and profile is not None:
+                z_lo, z_hi = profile.z_clearance_range
+                z_cap = max(0.003, mean_ceil - robot_asset.height - 0.25)
+                z_clr = float(rng.uniform(min(z_lo, z_cap), min(z_hi, z_cap)))
+            else:
+                z_clr = 0.003
+
+        z0 = fz + z_clr
         if yaw_policy == "open_space":
             diffs = ref_xy - np.array([cx, cy])
             d2_ref = np.einsum("ij,ij->i", diffs, diffs)
@@ -211,7 +265,7 @@ def sample_robot_poses(
         m_xy = local_mics[:, :2] @ R.T + np.array([cx, cy])
         m_world = np.column_stack([m_xy, local_mics[:, 2] + z0]).astype(np.float32)
         m_dirs = [
-            make_mic_directivity(directivity, azimuth_rad=yaw + az_i, colatitude_rad=math.pi / 2.0)
+            make_mic_directivity(eff_dir, azimuth_rad=yaw + az_i, colatitude_rad=math.pi / 2.0)
             for az_i in local_az
         ]
 
@@ -224,15 +278,17 @@ def sample_robot_poses(
                 center_xy=(cx, cy),
                 yaw_rad=yaw,
                 floor_z=fz,
-                level_id=int(pts_lvl[ci]),
-                room=pts_room[ci],
+                level_id=lvl_id,
+                room=room_name,
                 mic_positions=np.ascontiguousarray(m_world, dtype=np.float32),
                 mic_directivities=m_dirs,
-                layout=layout,
-                directivity_pattern=directivity,
+                layout=eff_layout,
+                directivity_pattern=eff_dir,
                 ring_radius=ring_r,
                 ego_positions=np.ascontiguousarray(e_world, dtype=np.float32),
                 ego_labels=list(ego_labels),
+                z_clearance=float(z_clr),
+                form_factor=robot_asset.name,
             )
         )
     return poses

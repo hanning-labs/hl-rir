@@ -34,6 +34,7 @@ from hlrir.envs import (
     ENV_CATEGORIES,
     ENV_INFOS,
     ENV_OFFSETS,
+    MENAGERIE_CATALOG,
     ROBOT_FORM_FACTORS,
     ROBOT_PROFILES,
     SURFACE_PRESETS,
@@ -44,6 +45,7 @@ from hlrir.envs import (
     pick,
     process_mono_rir,
     process_n_ch_rir,
+    resolve_robot_profile,
     sample_housing_filter,
     sample_perimeter_points,
 )
@@ -719,7 +721,7 @@ def _build_and_trace_robot(task) -> dict[str, Any]:
 
     env = str(rng.choice(list(envs)))
     form_factor = str(rng.choice(list(form_factors)))
-    profile = ROBOT_PROFILES.get(form_factor)
+    profile = resolve_robot_profile(form_factor)
     if n_mics_choices is not None:
         choices = parse_n_mics_spec(n_mics_choices)
         assert choices is not None
@@ -1220,7 +1222,9 @@ def run_robot(args: argparse.Namespace, parser: argparse.ArgumentParser | None =
         form_factors = tuple(x.strip() for x in ff_raw.split(",") if x.strip())
         bad_ff = [
             x for x in form_factors
-            if x not in ROBOT_PROFILES and not os.path.exists(os.path.expanduser(x))
+            if x not in ROBOT_PROFILES
+            and not (x.startswith("menagerie:") and x.split(":", 1)[1].strip() in MENAGERIE_CATALOG)
+            and not os.path.exists(os.path.expanduser(x))
         ]
         if bad_ff:
             _err(f"unknown robot models or missing STL/MJCF paths: {bad_ff} (built-in: {list(ROBOT_FORM_FACTORS)})")

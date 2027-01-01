@@ -42,6 +42,11 @@ from hlrir.envs.stl_robot import (
 ROBOT_LAYOUTS: tuple[str, ...] = (
     "head_ring",
     "head_and_chest",
+    "dorsal_ring",
+    "mast_ring",
+    "top_ring",
+    "bottom_ring",
+    "base_ring",
     "perimeter",
     "front_linear",
 )
@@ -90,7 +95,7 @@ def make_mic_directivity(
 
 @dataclass(frozen=True)
 class RobotProfile:
-    """Metadata descriptor for a built-in STL / MuJoCo Menagerie robot model."""
+    """Metadata descriptor for a built-in STL / parametric / MuJoCo Menagerie robot model."""
 
     name: str
     title: str
@@ -100,28 +105,182 @@ class RobotProfile:
     default_directivity: str = "omni"
     housing_filter: str = "metal_cavity"
     keyframe: str = "stand"
+    category: str = "humanoid"  # humanoid | quadruped | amr | rover | uav | manipulator
+    placement_mode: str = "floor"  # floor | hover | tabletop
+    z_clearance_range: tuple[float, float] = (0.003, 0.003)
+    min_clearance_m: float = 0.36
     description: str = ""
 
 
 ROBOT_PROFILES: dict[str, RobotProfile] = {
     "unitree_g1": RobotProfile(
         name="unitree_g1",
-        title="Unitree G1 Humanoid (CAD STL)",
+        title="Unitree G1 Humanoid (MuJoCo Menagerie)",
         n_mics_range=(2, 8),
-        layouts=ROBOT_LAYOUTS,
+        layouts=("head_ring", "head_and_chest", "perimeter", "front_linear"),
         default_3d_layout="head_and_chest",
         default_directivity="subcardioid",
         housing_filter="metal_cavity",
         keyframe="stand",
+        category="humanoid",
+        placement_mode="floor",
+        z_clearance_range=(0.003, 0.003),
+        min_clearance_m=0.36,
         description=(
             "Full CAD STL Unitree G1 29-DOF humanoid from google-deepmind/mujoco_menagerie "
-            "(35 link STLs, 1.32 m stand pose) with rear torso fan and pelvis actuator ego sources."
+            "(bundled locally, 35 link STLs, 1.32 m stand pose)."
         ),
+    ),
+    "unitree_h1": RobotProfile(
+        name="unitree_h1",
+        title="Unitree H1 Humanoid (MuJoCo Menagerie)",
+        n_mics_range=(4, 8),
+        layouts=("head_and_chest", "head_ring", "perimeter", "front_linear"),
+        default_3d_layout="head_and_chest",
+        default_directivity="subcardioid",
+        housing_filter="metal_cavity",
+        keyframe="stand",
+        category="humanoid",
+        placement_mode="floor",
+        z_clearance_range=(0.003, 0.003),
+        min_clearance_m=0.40,
+        description="Full-size 1.80 m Unitree H1 humanoid CAD model from MuJoCo Menagerie.",
+    ),
+    "unitree_go2": RobotProfile(
+        name="unitree_go2",
+        title="Unitree Go2 Quadruped (MuJoCo Menagerie)",
+        n_mics_range=(4, 8),
+        layouts=("dorsal_ring", "perimeter", "front_linear"),
+        default_3d_layout="dorsal_ring",
+        default_directivity="subcardioid",
+        housing_filter="ip67_membrane",
+        keyframe="home",
+        category="quadruped",
+        placement_mode="floor",
+        z_clearance_range=(0.003, 0.003),
+        min_clearance_m=0.42,
+        description="Unitree Go2 quadruped CAD model with dorsal mic ring & hip actuator egos.",
+    ),
+    "boston_dynamics_spot": RobotProfile(
+        name="boston_dynamics_spot",
+        title="Boston Dynamics Spot (MuJoCo Menagerie)",
+        n_mics_range=(4, 8),
+        layouts=("dorsal_ring", "perimeter", "front_linear"),
+        default_3d_layout="dorsal_ring",
+        default_directivity="subcardioid",
+        housing_filter="ip67_membrane",
+        keyframe="home",
+        category="quadruped",
+        placement_mode="floor",
+        z_clearance_range=(0.003, 0.003),
+        min_clearance_m=0.46,
+        description="Boston Dynamics Spot quadruped CAD model with dorsal payload mic array.",
+    ),
+    "anybotics_anymal_c": RobotProfile(
+        name="anybotics_anymal_c",
+        title="ANYbotics ANYmal C (MuJoCo Menagerie)",
+        n_mics_range=(4, 8),
+        layouts=("dorsal_ring", "perimeter", "front_linear"),
+        default_3d_layout="dorsal_ring",
+        default_directivity="subcardioid",
+        housing_filter="ip67_membrane",
+        keyframe="standing",
+        category="quadruped",
+        placement_mode="floor",
+        z_clearance_range=(0.003, 0.003),
+        min_clearance_m=0.46,
+        description="ANYbotics ANYmal C industrial quadruped CAD model.",
+    ),
+    "hello_robot_stretch_3": RobotProfile(
+        name="hello_robot_stretch_3",
+        title="Hello Robot Stretch 3 (MuJoCo Menagerie)",
+        n_mics_range=(4, 8),
+        layouts=("mast_ring", "perimeter", "head_ring"),
+        default_3d_layout="mast_ring",
+        default_directivity="omni",
+        housing_filter="metal_cavity",
+        keyframe="home",
+        category="amr",
+        placement_mode="floor",
+        z_clearance_range=(0.003, 0.003),
+        min_clearance_m=0.38,
+        description="Hello Robot Stretch 3 wheeled domestic/indoor mobile manipulator.",
+    ),
+    "google_robot": RobotProfile(
+        name="google_robot",
+        title="Google Robot Mobile Manipulator (MuJoCo Menagerie)",
+        n_mics_range=(4, 8),
+        layouts=("mast_ring", "perimeter", "head_ring"),
+        default_3d_layout="mast_ring",
+        default_directivity="omni",
+        housing_filter="ip67_membrane",
+        keyframe="home",
+        category="amr",
+        placement_mode="floor",
+        z_clearance_range=(0.003, 0.003),
+        min_clearance_m=0.48,
+        description="Google Robot wheeled mobile manipulator with elevated head/mast mic array.",
+    ),
+    "skydio_x2": RobotProfile(
+        name="skydio_x2",
+        title="Skydio X2 Quadrotor UAV (MuJoCo Menagerie)",
+        n_mics_range=(4, 8),
+        layouts=("bottom_ring", "top_ring", "perimeter"),
+        default_3d_layout="bottom_ring",
+        default_directivity="cardioid",
+        housing_filter="foam_windscreen",
+        keyframe="hover",
+        category="uav",
+        placement_mode="hover",
+        z_clearance_range=(1.15, 2.40),
+        min_clearance_m=0.40,
+        description="Skydio X2 hovering quadrotor UAV with foam windscreen & 4 spatial rotor egos.",
+    ),
+    "bitcraze_crazyflie_2": RobotProfile(
+        name="bitcraze_crazyflie_2",
+        title="Bitcraze Crazyflie 2 Nano-UAV (MuJoCo Menagerie)",
+        n_mics_range=(4, 6),
+        layouts=("bottom_ring", "top_ring"),
+        default_3d_layout="bottom_ring",
+        default_directivity="cardioid",
+        housing_filter="foam_windscreen",
+        keyframe="hover",
+        category="uav",
+        placement_mode="hover",
+        z_clearance_range=(1.00, 2.20),
+        min_clearance_m=0.25,
+        description="Bitcraze Crazyflie 2 micro indoor quadrotor UAV with 4 spatial rotor egos.",
+    ),
+    "franka_emika_panda": RobotProfile(
+        name="franka_emika_panda",
+        title="Franka Emika Panda Arm (MuJoCo Menagerie)",
+        n_mics_range=(4, 6),
+        layouts=("base_ring", "front_linear"),
+        default_3d_layout="base_ring",
+        default_directivity="subcardioid",
+        housing_filter="flush_boundary",
+        keyframe="home",
+        category="manipulator",
+        placement_mode="tabletop",
+        z_clearance_range=(0.76, 0.90),
+        min_clearance_m=0.30,
+        description="Franka Emika Panda 7-DOF manipulator anchored on USD tabletop surfaces or pedestal.",
     ),
 }
 
 ROBOT_FORM_FACTORS: tuple[str, ...] = tuple(ROBOT_PROFILES.keys())
 DEFAULT_ROBOT_MODEL: str = "unitree_g1"
+
+
+def resolve_robot_profile(source: str | Path) -> RobotProfile | None:
+    """Resolve a built-in `RobotProfile` directly or via MuJoCo Menagerie archetype mapping."""
+    s = str(source).strip()
+    if s in ROBOT_PROFILES:
+        return ROBOT_PROFILES[s]
+    from hlrir.envs.menagerie import infer_menagerie_archetype
+
+    arch = infer_menagerie_archetype(s)
+    return ROBOT_PROFILES.get(arch) if arch else None
 
 
 def sample_perimeter_points(n_mics: int, L: float, W: float, offset: float) -> np.ndarray:
@@ -436,6 +595,39 @@ def _compute_stl_mic_local_coords(
     mid_w = max(0.08, float(mid_hi[1] - mid_lo[1]))
     top_w = max(0.06, float(top_hi[1] - top_lo[1]))
 
+    if layout == "dorsal_ring":
+        d_lo, d_hi, _, d_ctr = asset.slice_bounds(0.60, 0.98)
+        d_l = max(0.08, float(d_hi[0] - d_lo[0]))
+        d_w = max(0.08, float(d_hi[1] - d_lo[1]))
+        r = max(0.055, min(0.11, 0.42 * min(d_l, d_w)))
+        xy = _ring_xy(n_mics, r) + d_ctr[None, :]
+        return np.column_stack([xy, np.full(n_mics, z0 + H + offset + 0.008)]), round(r, 4)
+
+    if layout == "mast_ring":
+        m_lo, m_hi, m_r, m_ctr = asset.slice_bounds(0.84, 0.99)
+        r = max(0.055, m_r + offset + 0.012)
+        xy = _ring_xy(n_mics, r) + m_ctr[None, :]
+        return np.column_stack([xy, np.full(n_mics, z0 + 0.92 * H)]), round(r, 4)
+
+    if layout == "top_ring":
+        t_lo, t_hi, t_r, t_ctr = asset.slice_bounds(0.35, 0.80)
+        r = max(0.055, min(0.14, 0.72 * t_r))
+        xy = _ring_xy(n_mics, r) + t_ctr[None, :]
+        return np.column_stack([xy, np.full(n_mics, z0 + H + offset + 0.006)]), round(r, 4)
+
+    if layout == "bottom_ring":
+        # Underslung UAV array tucked beneath central avionics pod & clear of front gimbal
+        L, W, _ = asset.size_lwh
+        r = max(0.065, min(0.11, 0.20 * min(L, W)))
+        xy = _ring_xy(n_mics, r) + np.array([[-0.015, 0.0]])
+        return np.column_stack([xy, np.full(n_mics, z0 + 0.018)]), round(r, 4)
+
+    if layout == "base_ring":
+        b_lo, b_hi, b_r, b_ctr = asset.slice_bounds(0.04, 0.18)
+        r = max(0.08, 0.86 * b_r)
+        xy = _ring_xy(n_mics, r) + b_ctr[None, :]
+        return np.column_stack([xy, np.full(n_mics, z0 + 0.178 * H)]), round(r, 4)
+
     if layout == "front_linear":
         span = min(top_w * 0.85, max(0.025 * (n_mics - 1), 0.06))
         ys = np.array([top_ctr[1]]) if n_mics == 1 else np.linspace(
@@ -470,13 +662,53 @@ def _compute_stl_mic_local_coords(
     return np.column_stack([h_xy, np.full(n_mics, head_z)]), round(head_ring_r, 4)
 
 
-def _compute_stl_ego_local_sources(asset: RobotMeshAsset) -> list[tuple[str, list[float]]]:
-    """Place physically grounded ego-noise sources strictly outside any STL asset."""
-    H = asset.height
+def _compute_stl_ego_local_sources(
+    asset: RobotMeshAsset, profile: RobotProfile | None = None
+) -> list[tuple[str, list[float]]]:
+    """Place physically grounded form-factor ego-noise sources strictly outside the CAD mesh."""
+    prof = profile if profile is not None else resolve_robot_profile(asset.name)
+    cat = prof.category if prof is not None else "humanoid"
+    L, W, H = asset.size_lwh
     z0 = asset.bounds_min[2]
+
+    if cat == "quadruped":
+        b_lo, b_hi, _, b_ctr = asset.slice_bounds(0.55, 0.92)
+        return [
+            ("ego_body_fan", [float(b_lo[0]) - 0.028, float(b_ctr[1]), z0 + 0.80 * H]),
+            ("ego_hip_front", [float(b_hi[0]) - 0.06, float(b_hi[1]) + 0.028, z0 + 0.66 * H]),
+            ("ego_hip_rear", [float(b_lo[0]) + 0.06, float(b_lo[1]) - 0.028, z0 + 0.66 * H]),
+        ]
+    if cat == "amr":
+        l_lo, l_hi, _, l_ctr = asset.slice_bounds(0.08, 0.42)
+        return [
+            ("ego_drive_motor_l", [float(l_ctr[0]), float(l_hi[1]) + 0.028, z0 + 0.12]),
+            ("ego_drive_motor_r", [float(l_ctr[0]), float(l_lo[1]) - 0.028, z0 + 0.12]),
+            ("ego_compute_fan", [float(l_lo[0]) - 0.030, float(l_ctr[1]), z0 + 0.28 * H]),
+        ]
+    if cat == "rover":
+        l_lo, l_hi, _, l_ctr = asset.slice_bounds(0.05, 0.72)
+        return [
+            ("ego_drive_motor", [float(l_lo[0]) - 0.024, float(l_ctr[1]), z0 + 0.05]),
+            ("ego_vacuum_blower", [float(l_ctr[0]), float(l_hi[1]) + 0.024, z0 + 0.06]),
+        ]
+    if cat == "uav":
+        rx, ry = 0.34 * L, 0.34 * W
+        zr = z0 + H + 0.022
+        return [
+            ("ego_rotor_fl", [rx, ry, zr]),
+            ("ego_rotor_fr", [rx, -ry, zr]),
+            ("ego_rotor_rl", [-rx, ry, zr]),
+            ("ego_rotor_rr", [-rx, -ry, zr]),
+        ]
+    if cat == "manipulator":
+        b_lo, _, _, b_ctr = asset.slice_bounds(0.04, 0.18)
+        return [
+            ("ego_base_fan", [float(b_lo[0]) - 0.026, float(b_ctr[1]), z0 + 0.07]),
+            ("ego_arm_servo", [0.02, 0.095, z0 + 0.48 * H]),
+        ]
+
     upper_lo, _, _, upper_ctr = asset.slice_bounds(0.68, 0.84)
     lower_lo, _, _, lower_ctr = asset.slice_bounds(0.48, 0.62)
-
     return [
         (
             "ego_torso_fan",
@@ -584,10 +816,10 @@ def attach_robot_array(
         raise ValueError(f"n_events must be >= 1, got {n_events}")
 
     model_source = robot_stl if robot_stl is not None else form_factor
-    profile = ROBOT_PROFILES.get(str(model_source))
+    profile = resolve_robot_profile(model_source)
     eff_keyframe = profile.keyframe if (profile is not None and keyframe == "stand") else keyframe
 
-    # Load full CAD STL / MJCF asset (auto-scale down only if ceiling is lower than robot height)
+    # Load full CAD STL / parametric / MJCF asset (auto-scale down only if ceiling is lower than robot height)
     asset = load_robot_mesh(model_source, keyframe=eff_keyframe, scale=mesh_scale)
     max_allowed_h = max(0.30, scene.spec.height - 0.14)
     if asset.height > max_allowed_h:
@@ -609,7 +841,7 @@ def attach_robot_array(
             n_mics = int(rng.integers(lo_m, hi_m + 1))
         if n_mics < 1:
             raise ValueError("n_mics must be >= 1")
-        if layout == "3d":
+        if layout in ("3d", "auto"):
             layout = profile.default_3d_layout if profile is not None else "head_and_chest"
         elif layout is None:
             avail = profile.layouts if profile is not None else ROBOT_LAYOUTS
@@ -619,19 +851,25 @@ def attach_robot_array(
 
     eff_directivity = (
         directivity
-        if directivity is not None
+        if directivity not in (None, "auto")
         else (profile.default_directivity if profile is not None else "omni")
     )
     eff_filter = (
         housing_filter
-        if housing_filter is not None
+        if housing_filter not in (None, "auto")
         else (profile.housing_filter if profile is not None else "metal_cavity")
     )
     has_dir_mics = eff_directivity not in (None, "omni")
 
     offset = 0.015
-    floor_gap = 0.003
     L, W, H = asset.size_lwh
+    if profile is not None and profile.z_clearance_range[1] > 0.01:
+        z_hi_cap = max(0.003, scene.spec.height - H - 0.18)
+        z_lo = min(profile.z_clearance_range[0], z_hi_cap)
+        z_hi = min(profile.z_clearance_range[1], z_hi_cap)
+        floor_gap = float(rng.uniform(z_lo, z_hi)) if z_hi > z_lo + 1e-4 else float(z_lo)
+    else:
+        floor_gap = 0.003
     pad_xy = max(0.08, 2.0 * offset + 0.04)
     fp_lwh = (L + 2.0 * pad_xy, W + 2.0 * pad_xy, H + offset)
 
@@ -714,7 +952,7 @@ def attach_robot_array(
         ego_local_list = (
             [(str(lbl), [float(v) for v in pos]) for lbl, pos in ego_local_positions]
             if ego_local_positions is not None
-            else _compute_stl_ego_local_sources(asset)
+            else _compute_stl_ego_local_sources(asset, profile=profile)
         )
         ego_sources: list[tuple[str, list[float]]] = []
         for lbl, epos in ego_local_list:
